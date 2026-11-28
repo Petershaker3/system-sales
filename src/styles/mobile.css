@@ -28,8 +28,9 @@
   }
   .nav-btn.nav-icon { width: 46px; flex: none; height: 100%; }
   .nav-btn {
-    width: auto; min-width: 0; flex: 1 1 0; padding: 6px 4px 5px; gap: 2px; font-size: .7rem;
+    width: 60px; min-width: 60px; flex: 0 0 60px; padding: 6px 4px 5px; gap: 2px; font-size: .7rem;
   }
+  .nav-btn > span { white-space: nowrap; }
   .nav-btn svg.i { width: 21px; height: 21px; }
   .nav-btn .lock-badge { top: 2px; inset-inline-start: 8px; }
   .content { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
@@ -138,4 +139,11 @@
   /* ===== 8· معاينة الموبايل المساعد ===== */
   .phones { flex-direction: column; align-items: center; gap: 14px; }
   .phone { width: min(288px, 100%); }
+}
+
+@media (min-width: 761px) and (max-width: 1680px) {
+  .topbar {
+    height: auto; min-height: 58px; flex-wrap: wrap; gap: 6px 10px; padding-block: 8px;
+  }
+  .topbar > .sp { display: none; }
 }
