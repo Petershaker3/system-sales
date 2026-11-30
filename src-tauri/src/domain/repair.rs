@@ -185,6 +185,9 @@ pub struct RepairKindFinancialBucket {
     pub open_count: i64,
     pub ready_count: i64,
     pub delivered_count: i64,
+    pub cancelled_count: i64,
+    pub verified_refund_minor: i64,
+    pub unresolved_refund_count: i64,
     pub deposit_collected_minor: i64,
     pub delivery_collected_minor: i64,
     pub total_revenue_minor: i64,
@@ -204,6 +207,9 @@ impl RepairKindFinancialBucket {
             open_count: 0,
             ready_count: 0,
             delivered_count: 0,
+            cancelled_count: 0,
+            verified_refund_minor: 0,
+            unresolved_refund_count: 0,
             deposit_collected_minor: 0,
             delivery_collected_minor: 0,
             total_revenue_minor: 0,
@@ -231,6 +237,17 @@ pub struct RepairTechnicianSummary {
     pub net_profit_minor: Option<i64>,
 }
 
+/// A cancelled repair whose cancellation date has not been documented.
+/// `suggested_at` is only a review hint and is never written without explicit confirmation.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UndatedRepairCancellation {
+    pub id: String,
+    pub ticket_no: String,
+    pub created_at: i64,
+    pub suggested_at: i64,
+}
+
 /// Complete overview returned to the Repairs & Software screen.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepairsOverview {
@@ -239,6 +256,7 @@ pub struct RepairsOverview {
     pub software: RepairKindFinancialBucket,
     pub combined: RepairKindFinancialBucket,
     pub technicians: Vec<RepairTechnicianSummary>,
+    pub undated_cancellations: Vec<UndatedRepairCancellation>,
 }
 
 pub fn validate_customer(

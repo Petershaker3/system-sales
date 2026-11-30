@@ -138,6 +138,9 @@ const seededShop =
   !emptyDevice &&
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).has('shop');
+const includeUndatedRepairFixture =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).has('undatedRepair');
 const openShop = !seededShop && !emptyDevice;
 
 /** The open operator: a manager row with no password anybody knows and no PIN. */
@@ -1290,6 +1293,19 @@ interface DemoRepair {
   createdBy: string;
   createdAt: number;
   deliveredAt: number | null;
+  cancelledAt?: number | null;
+  cancelledPartsStatus?: string | null;
+}
+
+interface DemoRepairPartIssue {
+  id: string;
+  repairId: string;
+  productId: string;
+  productName: string;
+  unitCostMinor: number;
+  issuedAt: number;
+  disposition: 'sellable_return' | 'damaged' | 'consumed' | null;
+  evidence: string | null;
 }
 
 const DEMO_PAST_TS = Date.now() - 3 * 86_400_000;
@@ -1396,6 +1412,15 @@ const demoRepairs: DemoRepair[] = [
     deliveredAt: DEMO_PAST_TS + 14_400_000,
   },
 ];
+
+const demoRepairPartIssues: DemoRepairPartIssue[] = [];
+const demoRepairPartIssueRequests = new Map<string, { repairId: string; productId: string; issue: DemoRepairPartIssue }>();
+
+// Explicitly enabled by ?undatedRepair for the isolated browser review. The
+// fixture is synthetic and never appears in the ordinary demo or app database.
+let demoUndatedCancellations = includeUndatedRepairFixture
+  ? [{ id: 'repair-undated-fixture', ticketNo: 'R-TEST-UNDATED', createdAt: DEMO_PAST_TS, suggestedAt: DEMO_PAST_TS + 3_600_000 }]
+  : [];
 
 /** The first wallet that receives `method`, hidden ones only as a last resort. */
 function demoSalePayeeWalletId(method: string): string | null {
@@ -1995,6 +2020,8 @@ function repairTicketDto(rep: DemoRepair, includeCost: boolean) {
     createdByName: creator?.displayName ?? 'المالك',
     createdAt: rep.createdAt,
     deliveredAt: rep.deliveredAt,
+    cancelledAt: rep.cancelledAt ?? null,
+    cancelledPartsStatus: rep.cancelledPartsStatus ?? null,
   };
 }
 
@@ -2005,6 +2032,9 @@ function emptyDemoRepairBucket(serviceKind: string, includeCost: boolean) {
     openCount: 0,
     readyCount: 0,
     deliveredCount: 0,
+    cancelledCount: 0,
+    verifiedRefundMinor: 0,
+    unresolvedRefundCount: 0,
     depositCollectedMinor: 0,
     deliveryCollectedMinor: 0,
     totalRevenueMinor: 0,
@@ -2036,16 +2066,16 @@ function buildDemoRepairsOverview(
     rep: DemoRepair,
     createdInPeriod: boolean,
     deliveredInPeriod: boolean,
+    cancelledInPeriod: boolean,
     isOpen: boolean
   ) => {
     if (isOpen) {
       b.openCount += 1;
       if (rep.status === 'ready') b.readyCount += 1;
     }
-    if ((createdInPeriod || deliveredInPeriod || isOpen) && rep.status !== 'cancelled') {
+    if (createdInPeriod || deliveredInPeriod || cancelledInPeriod || isOpen) {
       b.ticketsCount += 1;
     }
-    if (rep.status === 'cancelled') return;
     const addPay = (m: string, amt: number) => {
       if (amt <= 0) return;
       if (m === 'vf') b.vfCollectedMinor += amt;
@@ -2058,17 +2088,27 @@ function buildDemoRepairsOverview(
       b.totalRevenueMinor += rep.depositMinor;
       addPay('cash', rep.depositMinor);
     }
-    if (rep.status === 'delivered' && deliveredInPeriod) {
+    if (rep.deliveredAt !== null && deliveredInPeriod) {
       b.deliveredCount += 1;
       const slice = Math.max(0, rep.finalPriceMinor - rep.depositMinor);
       b.deliveryCollectedMinor += slice;
       b.totalRevenueMinor += slice;
       addPay(rep.payMethod, slice);
       if (b.partsCostMinor !== null) b.partsCostMinor += rep.partsCostMinor;
-    } else if (rep.status !== 'delivered' && createdInPeriod && rep.partsCostMinor > 0) {
+    } else if (rep.status !== 'delivered' && rep.status !== 'cancelled' && createdInPeriod && rep.partsCostMinor > 0) {
       if (b.partsCostMinor !== null) b.partsCostMinor += rep.partsCostMinor;
     }
-    if (b.partsCostMinor !== null) {
+    if (rep.status === 'cancelled' && cancelledInPeriod) {
+      b.cancelledCount += 1;
+      if (Math.max(rep.finalPriceMinor, rep.depositMinor) > 0) {
+        b.unresolvedRefundCount += 1;
+        b.netProfitMinor = null;
+      }
+      if (b.partsCostMinor !== null) {
+        if (rep.cancelledPartsStatus !== 'no_parts') b.partsCostMinor = null;
+      }
+    }
+    if (b.partsCostMinor !== null && b.unresolvedRefundCount === 0) {
       b.netProfitMinor = b.totalRevenueMinor - b.partsCostMinor;
     }
   };
@@ -2094,13 +2134,14 @@ function buildDemoRepairsOverview(
       rep.status === 'ready';
     const createdIn = inWin(rep.createdAt);
     const deliveredIn = rep.deliveredAt !== null ? inWin(rep.deliveredAt) : false;
+    const cancelledIn = rep.cancelledAt != null ? inWin(rep.cancelledAt) : false;
 
     if (rep.serviceKind === 'software') {
-      addBucket(software, rep, createdIn, deliveredIn, isOpen);
+      addBucket(software, rep, createdIn, deliveredIn, cancelledIn, isOpen);
     } else {
-      addBucket(hardware, rep, createdIn, deliveredIn, isOpen);
+      addBucket(hardware, rep, createdIn, deliveredIn, cancelledIn, isOpen);
     }
-    addBucket(combined, rep, createdIn, deliveredIn, isOpen);
+    addBucket(combined, rep, createdIn, deliveredIn, cancelledIn, isOpen);
 
     if (rep.status !== 'cancelled' && (createdIn || deliveredIn || isOpen)) {
       const tech = (rep.technicianName ?? '').trim();
@@ -2128,7 +2169,8 @@ function buildDemoRepairsOverview(
       }
     }
 
-    if (isOpen || createdIn || deliveredIn) {
+    const pendingPartSettlement = rep.status === 'cancelled' && !rep.cancelledPartsStatus;
+    if (isOpen || createdIn || deliveredIn || pendingPartSettlement) {
       visibleTickets.push(repairTicketDto(rep, includeCost));
     }
   }
@@ -2157,6 +2199,7 @@ function buildDemoRepairsOverview(
     software,
     combined,
     technicians,
+    undatedCancellations: demoUndatedCancellations,
   };
 }
 
@@ -5445,6 +5488,25 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const includeCost = u.role === 'manager';
     return buildDemoRepairsOverview(fromTs, toTs, includeCost);
   },
+  record_manual_repair_cancellation_date: (args) => {
+    const user = requireUser();
+    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    const id = str(args, 'id');
+    const selectedDateAt = typeof args?.['selectedDateAt'] === 'number' ? args['selectedDateAt'] : 0;
+    const selectedLocalDate = str(args, 'selectedLocalDate');
+    const fixture = demoUndatedCancellations.find((row) => row.id === id) ?? fail('REPAIR_NOT_FOUND');
+    const localDate = (timestamp: number) => {
+      const date = new Date(timestamp);
+      return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+    };
+    if (selectedDateAt <= 0 || !Number.isFinite(selectedDateAt) ||
+        !/^\d{4}-\d{2}-\d{2}$/.test(selectedLocalDate) ||
+        localDate(selectedDateAt) !== selectedLocalDate || selectedLocalDate < localDate(fixture.createdAt) ||
+        selectedLocalDate > localDate(Date.now())) fail('REPAIR_AMOUNT_INVALID');
+    demoUndatedCancellations = demoUndatedCancellations.filter((row) => row.id !== fixture.id);
+    approvedOnce = false;
+    return { recordedBy: user.id, selectedDateAt };
+  },
   create_repair: (args) => {
     const u = requireUser();
     const serviceKind = str(args, 'serviceKind').trim() === 'software' ? 'software' : 'hardware';
@@ -5599,6 +5661,87 @@ const handlers: Record<string, (args: Args) => unknown> = {
     rep.deliveredAt = now();
     return repairTicketDto(rep, u.role === 'manager');
   },
+  repair_part_issues: (args) => {
+    requireManager();
+    const repairId = str(args, 'repairId').trim();
+    return demoRepairPartIssues.filter((issue) => issue.repairId === repairId);
+  },
+  repair_part_products: () => {
+    requireManager();
+    return products.filter((product) => product.disposition === 'quantity' && (product.tracking ?? 'none') === 'none');
+  },
+  repair_damaged_stock: () => {
+    requireManager();
+    return demoRepairPartIssues.filter((issue) => issue.disposition === 'damaged').map((issue) => ({
+      dispositionId: issue.id,
+      repairId: issue.repairId,
+      ticketNo: demoRepairs.find((repair) => repair.id === issue.repairId)?.ticketNo ?? issue.repairId,
+      productId: issue.productId,
+      productName: issue.productName,
+      quantity: 1,
+      unitCostMinor: issue.unitCostMinor,
+      evidence: issue.evidence ?? '',
+      recordedByName: 'مدير تجريبي',
+      recordedAt: issue.issuedAt,
+    }));
+  },
+  issue_repair_part: (args) => {
+    requireManager();
+    const repairId = str(args, 'repairId').trim();
+    const productId = str(args, 'productId').trim();
+    const requestKey = str(args, 'requestKey').trim();
+    const previous = demoRepairPartIssueRequests.get(requestKey);
+    if (previous) {
+      if (previous.repairId !== repairId || previous.productId !== productId) fail('REPAIR_AMOUNT_INVALID');
+      return previous.issue;
+    }
+    const repair = demoRepairs.find((item) => item.id === repairId) ?? fail('REPAIR_NOT_FOUND');
+    const product = products.find((item) => item.id === productId && item.disposition === 'quantity' && (item.tracking ?? 'none') === 'none')
+      ?? fail('REPAIR_AMOUNT_INVALID');
+    if (repair.status === 'cancelled' || repair.status === 'delivered') {
+      fail('REPAIR_AMOUNT_INVALID');
+    }
+    if ((repair.partName ?? '').trim() || (repair.partsCostMinor ?? 0) !== 0) {
+      fail('REPAIR_AMOUNT_INVALID');
+    }
+    const issue: DemoRepairPartIssue = {
+      id: newId('repair-part'),
+      repairId,
+      productId,
+      productName: product.name,
+      unitCostMinor: 50_000,
+      issuedAt: now(),
+      disposition: null,
+      evidence: null,
+    };
+    demoRepairPartIssues.push(issue);
+    demoRepairPartIssueRequests.set(requestKey, { repairId, productId, issue });
+    return issue;
+  },
+  record_repair_part_disposition: (args) => {
+    requireManager();
+    const issueId = str(args, 'issueId').trim();
+    const disposition = str(args, 'disposition').trim() as DemoRepairPartIssue['disposition'];
+    const evidence = str(args, 'evidence').trim();
+    const issue = demoRepairPartIssues.find((item) => item.id === issueId) ?? fail('REPAIR_NOT_FOUND');
+    const repair = demoRepairs.find((item) => item.id === issue.repairId) ?? fail('REPAIR_NOT_FOUND');
+    if (repair.status !== 'cancelled' || issue.disposition || !evidence ||
+        !['sellable_return', 'damaged', 'consumed'].includes(disposition ?? '')) {
+      fail('REPAIR_AMOUNT_INVALID');
+    }
+    issue.disposition = disposition;
+    issue.evidence = evidence.slice(0, 1000);
+    const issues = demoRepairPartIssues.filter((item) => item.repairId === repair.id);
+    if (issues.length > 0 && issues.every((item) => item.disposition)) {
+      repair.cancelledPartsStatus = issues.some((item) => item.disposition !== 'sellable_return')
+        ? 'used'
+        : 'no_parts';
+      repair.partsCostMinor = issues
+        .filter((item) => item.disposition !== 'sellable_return')
+        .reduce((total, item) => total + item.unitCostMinor, 0);
+    }
+    return issues;
+  },
   cancel_repair: (args) => {
     // The one-press undo (`ADR-046`): delivered tickets too, because every repair
     // number in the demo is summed from the row — leaving `delivered` is the refund.
@@ -5609,6 +5752,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
       fail('REPAIR_ALREADY_CANCELLED');
     }
     rep.status = 'cancelled';
+    rep.cancelledAt = now();
+    const issuedParts = demoRepairPartIssues.filter((issue) => issue.repairId === id);
+    if (issuedParts.length === 0 && rep.partsCostMinor === 0 && !rep.partName?.trim()) {
+      rep.cancelledPartsStatus = 'no_parts';
+    }
     if (typeof args?.['note'] === 'string' && args['note'].trim()) {
       rep.note = args['note'].trim();
     }

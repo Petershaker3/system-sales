@@ -595,6 +595,64 @@ pub(crate) async fn remove_in_tx(
     })
 }
 
+/// Restore one documented repair part at the exact cost removed when it was issued.
+/// The caller owns the transaction and records the disposition that authorizes this move.
+pub(crate) async fn restore_repair_part_in_tx(
+    conn: &mut sqlx::SqliteConnection,
+    acting_user: &UserId,
+    product_id: &str,
+    issue_movement_id: &str,
+    unit_cost_minor: i64,
+    now: Timestamp,
+) -> Result<String, StockServiceError> {
+    ensure_product(conn, product_id).await?;
+    collapse_legacy_in_tx(conn, acting_user, product_id, now).await?;
+    let position = load_position(conn, product_id).await?;
+    let current = average_position(product_id, position.as_ref())?;
+    let updated = current.receive(1, unit_cost_minor)?;
+    repo::upsert_position(
+        conn,
+        &repo::StockPosition {
+            product_id: product_id.to_owned(),
+            quantity: updated.on_hand,
+            total_cost_minor: Some(updated.total_cost_minor),
+        },
+        acting_user,
+        now.as_millis(),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+
+    let movement_id = uuid::Uuid::now_v7().to_string();
+    sales_repo::insert_movement(
+        conn,
+        &MovementRecord {
+            id: movement_id.clone(),
+            product_id: product_id.to_owned(),
+            kind: "adjustment".to_owned(),
+            quantity_delta: 1,
+            unit_cost_minor,
+            cost_delta_minor: unit_cost_minor,
+            occurred_at: now.as_millis(),
+            actor_id: acting_user.as_str().to_owned(),
+            sale_id: None,
+            sale_line_id: None,
+            fifo_layer_id: None,
+            fifo_received_at: None,
+            reverses_movement_id: Some(issue_movement_id.to_owned()),
+            supplier_name: None,
+            receipt_kind: None,
+            document_id: None,
+            document_ref: None,
+            purchase_date: None,
+            note: None,
+        },
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(movement_id)
+}
+
 /// What consuming a single IMEI unit inside a sale transaction returned.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnitSaleConsumption {

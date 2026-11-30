@@ -177,8 +177,12 @@ pub const SHORTAGE_DELETED: &str = "shortage_deleted";
     /// Repairs and software operations (`الصيانة والسوفت وير`, Plan item 2.1, ADR-031).
     pub const REPAIR_CREATED: &str = "repair_created";
     pub const REPAIR_UPDATED: &str = "repair_updated";
+    /// A manager recorded a previously undocumented cancellation day.
+    pub const REPAIR_CANCELLATION_DATE_CORRECTED: &str = "repair_cancellation_date_corrected";
     pub const REPAIR_DELIVERED: &str = "repair_delivered";
     pub const REPAIR_CANCELLED: &str = "repair_cancelled";
+    pub const REPAIR_PART_ISSUED: &str = "repair_part_issued";
+    pub const REPAIR_PART_DISPOSITION_RECORDED: &str = "repair_part_disposition_recorded";
 
     /// Used phone unit registration (`الموبايل المستعمل`, Plan item 2.2, ADR-032).
     pub const USED_PHONE_REGISTERED: &str = "used_phone_registered";

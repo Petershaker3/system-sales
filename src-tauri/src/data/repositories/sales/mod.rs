@@ -679,6 +679,7 @@ pub struct SaleHistoryLineRow {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaleHistoryPaymentRow {
     pub method: String,
+    pub wallet_id: Option<String>,
     pub amount_minor: i64,
     pub reference: Option<String>,
 }
@@ -1207,6 +1208,7 @@ pub async fn list_sales_history(
         let payments = if raw_payments.is_empty() {
             vec![SaleHistoryPaymentRow {
                 method: "cash".to_owned(),
+                wallet_id: None,
                 amount_minor: total_minor,
                 reference: None,
             }]
@@ -1215,6 +1217,7 @@ pub async fn list_sales_history(
                 .into_iter()
                 .map(|p| SaleHistoryPaymentRow {
                     method: p.method,
+                    wallet_id: p.wallet_id,
                     amount_minor: p.amount_minor,
                     reference: p.reference,
                 })

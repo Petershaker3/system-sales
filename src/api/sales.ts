@@ -450,6 +450,7 @@ export interface SaleHistoryLine {
 
 export interface SaleHistoryPayment {
   readonly method: string;
+  readonly walletId?: string | null;
   readonly amountMinor: number;
   readonly reference: string | null;
 }

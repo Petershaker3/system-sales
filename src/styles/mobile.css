@@ -28,7 +28,8 @@
   }
   .nav-btn.nav-icon { width: 46px; flex: none; height: 100%; }
   .nav-btn {
-    width: 60px; min-width: 60px; flex: 0 0 60px; padding: 6px 4px 5px; gap: 2px; font-size: .7rem;
+    width: var(--nav-mobile-item-inline-size); min-width: var(--nav-mobile-item-inline-size);
+    flex: 0 0 var(--nav-mobile-item-inline-size); padding: 6px 4px 5px; gap: 2px; font-size: .7rem;
   }
   .nav-btn > span { white-space: nowrap; }
   .nav-btn svg.i { width: 21px; height: 21px; }
@@ -141,9 +142,13 @@
   .phone { width: min(288px, 100%); }
 }
 
-@media (min-width: 761px) and (max-width: 1680px) {
+/* CSS custom properties cannot be used in media-query conditions. These rem bounds
+   pair with the mobile cutoff above and the tested topbar wrap range. */
+@media (min-width: 47.5625rem) and (max-width: 105rem) {
   .topbar {
-    height: auto; min-height: 58px; flex-wrap: wrap; gap: 6px 10px; padding-block: 8px;
+    height: auto; min-height: var(--topbar-wrap-min-block-size); flex-wrap: wrap;
+    gap: var(--topbar-wrap-row-gap) var(--topbar-wrap-column-gap);
+    padding-block: var(--topbar-wrap-padding-block);
   }
   .topbar > .sp { display: none; }
 }

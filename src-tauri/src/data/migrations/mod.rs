@@ -244,3 +244,10 @@ pub const REPAIR_CASH_REFUND_REVIEWS: &str = include_str!("0054_repair_cash_refu
 
 /// Repair cost basis, cancellation disposition and append-only cost history (0055).
 pub const REPAIR_COST_ACCOUNTING: &str = include_str!("0055_repair_cost_accounting.sql");
+
+/// Inventory-linked repair-part issues and evidence-backed cancellation dispositions (0056).
+pub const REPAIR_PART_DISPOSITIONS: &str = include_str!("0056_repair_part_dispositions.sql");
+
+/// Persistent request identities prevent duplicate repair-part stock issues after a retry (0057).
+pub const REPAIR_PART_ISSUE_IDEMPOTENCY: &str =
+    include_str!("0057_repair_part_issue_idempotency.sql");

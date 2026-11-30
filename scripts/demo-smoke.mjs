@@ -30,7 +30,7 @@ const URL = process.argv[2] || 'http://127.0.0.1:5173/';
 // The demo opens on a shop with no account (`ADR-039`). This suite is the fake-data
 // shop — three accounts, a lock card, stock — because most of its flows sign somebody
 // in, and `?shop=1` is the flag that still has people in it.
-const BASE = `${URL}${URL.includes('?') ? '&' : '?'}shop=1`;
+const BASE = `${URL}${URL.includes('?') ? '&' : '?'}shop=1&undatedRepair=1`;
 const OUT = process.argv[3] || '/tmp/demo-shots';
 fs.mkdirSync(OUT, { recursive: true });
 
@@ -40,14 +40,21 @@ function check(name, ok, detail = '') {
   console.log(`${ok ? 'ok  ' : 'FAIL'} ${name}${detail ? ` — ${detail}` : ''}`);
 }
 
+const errors = [];
+function watchPage(target) {
+  target.on('pageerror', (e) => errors.push(String(e)));
+  target.on('console', (m) => {
+    if (m.type() === 'error') errors.push(m.text());
+  });
+  target.on('response', (response) => {
+    if (response.status() === 404) errors.push(`HTTP 404: ${response.url()}`);
+  });
+}
+
 const browser = await launch();
 const page = await browser.newPage();
+watchPage(page);
 await page.setViewport({ width: 1366, height: 800 });
-const errors = [];
-page.on('pageerror', (e) => errors.push(String(e)));
-page.on('console', (m) => {
-  if (m.type() === 'error') errors.push(m.text());
-});
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const shot = (name) => page.screenshot({ path: path.join(OUT, `${name}.png`) });
@@ -662,6 +669,7 @@ if (handoff.active === 'stock-reveal') {
 // prove and no reveal button to stop at, so it goes the whole way into the quantity box.
 {
   const open = await browser.newPage();
+  watchPage(open);
   await open.setViewport({ width: 1366, height: 900 });
   await open.goto(URL, { waitUntil: 'networkidle0' });
   await open.waitForSelector('[data-open-mode-note]', { timeout: 5000 });
@@ -2397,6 +2405,36 @@ check(
 );
 
 // Record a walk-in Software operation (`+ عملية سوفت وير`, 300 EGP, delivered immediately by يوسف)
+const undatedReviewButton = '[data-undated-cancellation-review="R-TEST-UNDATED"]';
+check(
+  'the isolated synthetic undated cancellation is flagged for date review',
+  (await count('[data-undated-cancellation-alert]')) === 1 &&
+    (await count(undatedReviewButton)) === 1
+);
+await page.click(undatedReviewButton);
+await page.waitForSelector('[data-manual-cancellation-date]', { timeout: 3000 });
+const dateReview = await page.$eval('[data-manual-cancellation-date]', (el) => ({
+  value: el.value,
+  min: el.min,
+  max: el.max,
+  suggestedDateVisible: el.closest('.modal')?.textContent?.includes('تاريخ استرشادي') ?? false,
+}));
+check(
+  'the suggested cancellation date is only a hint and no date is preselected',
+  dateReview.value === '' && dateReview.min !== '' && dateReview.max !== '' && dateReview.suggestedDateVisible
+);
+await fill('[data-manual-cancellation-date]', dateReview.min);
+await page.click('[data-save-manual-cancellation-date]');
+await page.waitForSelector('.modal .approver', { timeout: 3000 });
+await page.keyboard.type('4321');
+await page.keyboard.press('Enter');
+await page.waitForSelector('[data-manual-cancellation-date]', { hidden: true, timeout: 3000 });
+await page.waitForSelector('[data-undated-cancellation-alert]', { hidden: true, timeout: 3000 });
+check(
+  'an owner-approved manual date clears the synthetic warning after confirmation',
+  (await count('[data-undated-cancellation-alert]')) === 0
+);
+
 await page.click('[data-repairs-new-software]');
 await page.waitForSelector('[data-intake-phone]', { timeout: 3000 });
 await page.type('[data-intake-phone]', '01066778899');
@@ -2516,8 +2554,9 @@ check(
   await text('[data-repairs-ok-banner]')
 );
 
-// The money half: a ticket collected in the same minute it was written leaves
-// the day's revenue when it is undone, and comes back to it when it is not.
+// The money half: cancelling a collected ticket must not pretend that a refund
+// happened. Keep the collected amount visible, mark its refund unresolved, and
+// withhold net profit until the refund is documented.
 const hwBeforeUndo = await text('[data-hw-revenue]');
 await page.click('[data-repairs-new]');
 await page.waitForSelector('[data-intake-device]', { timeout: 3000 });
@@ -2548,9 +2587,11 @@ await page.click('[data-undo-confirm]');
 await page.waitForSelector('[data-undo-confirm]', { hidden: true, timeout: 3000 });
 await sleep(300);
 check(
-  'undoing it takes the money back out of the hardware revenue and off the board',
-  (await text('[data-hw-revenue]')) === hwBeforeUndo &&
-    (await count(`[data-ticket-no="${paidTicketNo}"]`)) === 0,
+  'undoing a collected ticket removes it from the board without inventing a refund',
+  (await text('[data-hw-revenue]')) === hwAfterCollect &&
+    (await count(`[data-ticket-no="${paidTicketNo}"]`)) === 0 &&
+    (await text('[data-repair-cancellation-summary]')).includes('غير محسوم') &&
+    (await text('[data-hw-profit]')).includes('غير محسوم'),
   `${hwAfterCollect} → ${await text('[data-hw-revenue]')}`
 );
   await page.evaluate(() => {
@@ -2862,19 +2903,65 @@ check(
   check('Reports refuse actual demo history with returns or cancellations',
     guardText.includes('مرتجعات') && (await count('[data-reports-day-rating]')) === 0 &&
     (await page.$eval('[data-reports-export]', el => el.disabled)), guardText.replace(/\s+/g, ' '));
-  // Separately exercise the existing report UI against a deliberately reduced
-  // no-reversal fixture. This is not a complete-history financial report.
+  // Separately exercise the existing report UI against reduced sales and repair
+  // fixtures with no reversals. This is not a complete-history financial report.
   await page.evaluate(() => {
     const original = window.__TAURI_INTERNALS__.invoke;
     window.__smokeOriginalInvoke = original;
     window.__TAURI_INTERNALS__.invoke = async (cmd, ...args) => {
+      if (cmd === 'repairs_overview') {
+        const result = await original(cmd, ...args);
+        const emptyBucket = (serviceKind) => ({
+          serviceKind,
+          ticketsCount: 0,
+          openCount: 0,
+          readyCount: 0,
+          deliveredCount: 0,
+          cancelledCount: 0,
+          verifiedRefundMinor: 0,
+          unresolvedRefundCount: 0,
+          depositCollectedMinor: 0,
+          deliveryCollectedMinor: 0,
+          totalRevenueMinor: 0,
+          cashCollectedMinor: 0,
+          vfCollectedMinor: 0,
+          instapayCollectedMinor: 0,
+          cardCollectedMinor: 0,
+          partsCostMinor: 0,
+          netProfitMinor: 0,
+        });
+        return {
+          ...result,
+          tickets: result.tickets.filter((ticket) => ticket.status !== 'cancelled'),
+          hardware: emptyBucket('hardware'),
+          software: emptyBucket('software'),
+          combined: emptyBucket('all'),
+          technicians: [],
+          undatedCancellations: [],
+        };
+      }
+      if (cmd === 'sales_financial_event_totals') {
+        return {
+          saleCount: 0,
+          saleTotalMinor: 0,
+          saleCostMinor: 0,
+          returnCount: 0,
+          refundMinor: 0,
+          intactCostMinor: 0,
+          damagedCostMinor: 0,
+          cancellationCount: 0,
+          cancelledTotalMinor: 0,
+          cancelledCostMinor: 0,
+          inconsistentCancellationCount: 0,
+        };
+      }
       const result = await original(cmd, ...args);
       return cmd === 'list_sales_history' ? result.filter(s => !s.isCancelled && s.returnCount === 0 && s.alreadyRefundedMinor === 0) : result;
     };
   });
   await page.click('[data-reports-incomplete] button');
   await page.waitForSelector('[data-reports-day-rating]', { timeout: 5000 });
-  check('Isolated no-reversal report fixture is used only for UI rendering', (await count('[data-reports-incomplete]')) === 0);
+  check('Isolated no-reversal sales and repair fixture is used only for UI rendering', (await count('[data-reports-incomplete]')) === 0);
   check('Report marks profit and evaluations as unverified', (await text('[data-reports-unverified]')).includes('غير مُطابَقة'));
 
   check(
@@ -3396,6 +3483,7 @@ await shot('64-system-guide');
 // leave a person at the lock card with nobody to sign in as. It has to say something.
 {
   const dead = await browser.newPage();
+  watchPage(dead);
   await dead.setViewport({ width: 1366, height: 800 });
   await dead.goto(`${BASE}${BASE.includes('?') ? '&' : '?'}empty=1`, {
     waitUntil: 'networkidle0',

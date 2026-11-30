@@ -754,6 +754,7 @@ pub struct SaleHistoryLineDto {
 #[serde(rename_all = "camelCase")]
 pub struct SaleHistoryPaymentDto {
     pub method: String,
+    pub wallet_id: Option<String>,
     pub amount_minor: i64,
     pub reference: Option<String>,
 }
@@ -841,6 +842,7 @@ pub async fn list_sales_history(
                 .into_iter()
                 .map(|p| SaleHistoryPaymentDto {
                     method: p.method,
+                    wallet_id: p.wallet_id,
                     amount_minor: p.amount_minor,
                     reference: p.reference,
                 })

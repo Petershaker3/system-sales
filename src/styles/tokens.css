@@ -10,6 +10,11 @@
   --font-plate: 'Changa', 'Segoe UI', Tahoma, sans-serif;
   --font-box: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif;
   --mono: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
+  --nav-mobile-item-inline-size: 4rem;
+  --topbar-wrap-min-block-size: 3.875rem;
+  --topbar-wrap-row-gap: .375rem;
+  --topbar-wrap-column-gap: .625rem;
+  --topbar-wrap-padding-block: .5rem;
   /* ظل واحد بس، للحاجات اللي بتطلع فوق الشاشة (نوافذ وقوايم ورسايل) — الكروت من غير ظل */
   --shadow: 0 1px 2px rgba(17, 20, 26, .08), 0 16px 36px -12px rgba(17, 20, 26, .32);
 }

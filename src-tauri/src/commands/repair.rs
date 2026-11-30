@@ -7,10 +7,11 @@ use tauri::State;
 
 use crate::domain::repair::{
     RepairKindFinancialBucket, RepairTechnicianSummary, RepairTicket, RepairsOverview,
+    UndatedRepairCancellation,
 };
 use crate::services::identity::IdentityContext;
 use crate::services::repair::{
-    self as use_cases, CreateRepairInput, DeliverRepairInput, RepairServiceError,
+    self as use_cases, CreateRepairInput, DeliverRepairInput, RepairPartDisposition, RepairServiceError,
     UpdateRepairStatusInput,
 };
 
@@ -60,6 +61,81 @@ pub struct RepairTicketDto {
     pub created_by_name: String,
     pub created_at: i64,
     pub delivered_at: Option<i64>,
+    pub cancelled_at: Option<i64>,
+    pub cancelled_parts_status: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairPartIssueDto {
+    pub id: String,
+    pub repair_id: String,
+    pub product_id: String,
+    pub product_name: String,
+    pub unit_cost_minor: i64,
+    pub issued_at: i64,
+    pub disposition: Option<String>,
+    pub evidence: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairPartProductDto {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairDamagedStockEntryDto {
+    pub disposition_id: String,
+    pub repair_id: String,
+    pub ticket_no: String,
+    pub product_id: String,
+    pub product_name: String,
+    pub quantity: i64,
+    pub unit_cost_minor: i64,
+    pub evidence: String,
+    pub recorded_by_name: String,
+    pub recorded_at: i64,
+}
+
+impl From<crate::data::repositories::repair::RepairDamagedStockEntry> for RepairDamagedStockEntryDto {
+    fn from(entry: crate::data::repositories::repair::RepairDamagedStockEntry) -> Self {
+        Self {
+            disposition_id: entry.disposition_id,
+            repair_id: entry.repair_id,
+            ticket_no: entry.ticket_no,
+            product_id: entry.product_id,
+            product_name: entry.product_name,
+            quantity: entry.quantity,
+            unit_cost_minor: entry.unit_cost_minor,
+            evidence: entry.evidence,
+            recorded_by_name: entry.recorded_by_name,
+            recorded_at: entry.recorded_at,
+        }
+    }
+}
+
+impl From<crate::data::repositories::repair::RepairPartProduct> for RepairPartProductDto {
+    fn from(product: crate::data::repositories::repair::RepairPartProduct) -> Self {
+        Self { id: product.id, name: product.name }
+    }
+}
+
+impl From<crate::data::repositories::repair::RepairPartIssue> for RepairPartIssueDto {
+    fn from(issue: crate::data::repositories::repair::RepairPartIssue) -> Self {
+        Self {
+            id: issue.id,
+            repair_id: issue.repair_id,
+            product_id: issue.product_id,
+            product_name: issue.product_name,
+            unit_cost_minor: issue.unit_cost_minor,
+            issued_at: issue.issued_at,
+            disposition: issue.disposition,
+            evidence: issue.evidence,
+        }
+    }
 }
 
 impl From<RepairTicket> for RepairTicketDto {
@@ -94,6 +170,8 @@ impl From<RepairTicket> for RepairTicketDto {
             created_by_name: t.created_by_name,
             created_at: t.created_at,
             delivered_at: t.delivered_at,
+            cancelled_at: t.cancelled_at,
+            cancelled_parts_status: t.cancelled_parts_status,
         }
     }
 }
@@ -106,6 +184,9 @@ pub struct RepairKindFinancialBucketDto {
     pub open_count: i64,
     pub ready_count: i64,
     pub delivered_count: i64,
+    pub cancelled_count: i64,
+    pub verified_refund_minor: i64,
+    pub unresolved_refund_count: i64,
     pub deposit_collected_minor: i64,
     pub delivery_collected_minor: i64,
     pub total_revenue_minor: i64,
@@ -125,6 +206,9 @@ impl From<RepairKindFinancialBucket> for RepairKindFinancialBucketDto {
             open_count: b.open_count,
             ready_count: b.ready_count,
             delivered_count: b.delivered_count,
+            cancelled_count: b.cancelled_count,
+            verified_refund_minor: b.verified_refund_minor,
+            unresolved_refund_count: b.unresolved_refund_count,
             deposit_collected_minor: b.deposit_collected_minor,
             delivery_collected_minor: b.delivery_collected_minor,
             total_revenue_minor: b.total_revenue_minor,
@@ -176,6 +260,7 @@ pub struct RepairsOverviewDto {
     pub software: RepairKindFinancialBucketDto,
     pub combined: RepairKindFinancialBucketDto,
     pub technicians: Vec<RepairTechnicianSummaryDto>,
+    pub undated_cancellations: Vec<UndatedRepairCancellation>,
 }
 
 impl From<RepairsOverview> for RepairsOverviewDto {
@@ -190,8 +275,27 @@ impl From<RepairsOverview> for RepairsOverviewDto {
                 .into_iter()
                 .map(RepairTechnicianSummaryDto::from)
                 .collect(),
+            undated_cancellations: o.undated_cancellations,
         }
     }
+}
+
+#[tauri::command]
+pub async fn record_manual_repair_cancellation_date(
+    ctx: Ctx<'_>,
+    id: String,
+    selected_date_at: i64,
+    selected_local_date: String,
+) -> Result<(), RepairCommandError> {
+    use_cases::record_manual_cancellation_date(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &id,
+        selected_date_at,
+        &selected_local_date,
+    )
+    .await?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -203,6 +307,61 @@ pub async fn repairs_overview(
     let overview =
         use_cases::repairs_overview(&ctx.pool, ctx.tokens.as_ref(), from_ts, to_ts).await?;
     Ok(RepairsOverviewDto::from(overview))
+}
+
+#[tauri::command]
+pub async fn repair_part_issues(
+    ctx: Ctx<'_>,
+    repair_id: String,
+) -> Result<Vec<RepairPartIssueDto>, RepairCommandError> {
+    Ok(use_cases::repair_part_issues(&ctx.pool, ctx.tokens.as_ref(), &repair_id)
+        .await?.into_iter().map(RepairPartIssueDto::from).collect())
+}
+
+#[tauri::command]
+pub async fn repair_part_products(
+    ctx: Ctx<'_>,
+) -> Result<Vec<RepairPartProductDto>, RepairCommandError> {
+    Ok(use_cases::repair_part_products(&ctx.pool, ctx.tokens.as_ref())
+        .await?.into_iter().map(RepairPartProductDto::from).collect())
+}
+
+#[tauri::command]
+pub async fn repair_damaged_stock(
+    ctx: Ctx<'_>,
+) -> Result<Vec<RepairDamagedStockEntryDto>, RepairCommandError> {
+    Ok(use_cases::repair_damaged_stock(&ctx.pool, ctx.tokens.as_ref())
+        .await?.into_iter().map(RepairDamagedStockEntryDto::from).collect())
+}
+
+#[tauri::command]
+pub async fn issue_repair_part(
+    ctx: Ctx<'_>,
+    repair_id: String,
+    product_id: String,
+    request_key: String,
+) -> Result<RepairPartIssueDto, RepairCommandError> {
+    Ok(RepairPartIssueDto::from(use_cases::issue_repair_part(
+        &ctx.pool, ctx.tokens.as_ref(), &repair_id, &product_id, &request_key,
+    ).await?))
+}
+
+#[tauri::command]
+pub async fn record_repair_part_disposition(
+    ctx: Ctx<'_>,
+    issue_id: String,
+    disposition: String,
+    evidence: String,
+) -> Result<Vec<RepairPartIssueDto>, RepairCommandError> {
+    let disposition = match disposition.as_str() {
+        "sellable_return" => RepairPartDisposition::SellableReturn,
+        "damaged" => RepairPartDisposition::Damaged,
+        "consumed" => RepairPartDisposition::Consumed,
+        _ => return Err(RepairCommandError { code: "REPAIR_AMOUNT_INVALID" }),
+    };
+    Ok(use_cases::record_repair_part_disposition(
+        &ctx.pool, ctx.tokens.as_ref(), &issue_id, disposition, &evidence,
+    ).await?.into_iter().map(RepairPartIssueDto::from).collect())
 }
 
 #[tauri::command]
@@ -328,17 +487,13 @@ pub async fn cancel_repair(
     id: String,
     note: Option<String>,
     cash_payout_confirmed: Option<bool>,
-    parts_disposition: Option<String>,
-    cancellation_parts_cost_minor: Option<i64>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
-    let ticket = use_cases::cancel_repair_with_cash_confirmation_and_cost(
+    let ticket = use_cases::cancel_repair_with_cash_confirmation(
         &ctx.pool,
         ctx.tokens.as_ref(),
         &id,
         note.as_deref(),
         cash_payout_confirmed.unwrap_or(false),
-        parts_disposition.as_deref().unwrap_or("unknown"),
-        cancellation_parts_cost_minor,
     ).await?;
     Ok(RepairTicketDto::from(ticket))
 }

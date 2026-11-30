@@ -16,7 +16,7 @@ class LedgerReconciliation(unittest.TestCase):
         self.db = sqlite3.connect(':memory:')
         self.db.execute('PRAGMA foreign_keys=ON')
         paths = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
-        self.assertEqual(len(paths), 54)
+        self.assertEqual(len(paths), 57)
         for path in paths:
             self.db.executescript(path.read_text(encoding='utf-8'))
         self.db.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
@@ -40,6 +40,114 @@ class LedgerReconciliation(unittest.TestCase):
             self.assertEqual(restored.execute('SELECT total_minor,cost_total_minor FROM sales WHERE id=?', ('a',)).fetchone(), (100, 60))
         finally:
             restored.close()
+
+    def test_repair_part_dispositions_require_evidence_and_post_damaged_loss_once(self):
+        self.db.execute("INSERT INTO products(id,name,disposition,status,created_by,updated_by,created_at,updated_at) VALUES('part','Synthetic part','quantity','active','u','u',0,0)")
+        self.db.execute("INSERT INTO repairs(id,ticket_no,customer_name,customer_phone,device_name,issue,status,created_by,created_at,parts_cost_minor) VALUES('repair','R-SYN-1','Synthetic','01000000000','Synthetic phone','fixture','received','u',1,0)")
+        self.db.execute("INSERT INTO stock_movements(id,product_id,kind,quantity_delta,unit_cost_minor,cost_delta_minor,occurred_at,actor_id) VALUES('issue-move','part','adjustment',-1,120,-120,2,'u')")
+        self.db.execute("INSERT INTO repair_part_issues VALUES('issue','repair','part','issue-move',120,'u',2)")
+        self.db.execute("UPDATE repairs SET status='cancelled' WHERE id='repair'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO repair_part_dispositions(id,issue_id,disposition,evidence,unit_cost_minor,actor_id,occurred_at) VALUES('no-proof','issue','damaged','   ',120,'u',3)")
+        self.db.execute("INSERT INTO repair_part_dispositions(id,issue_id,disposition,evidence,unit_cost_minor,actor_id,occurred_at) VALUES('damaged','issue','damaged','photo reviewed by manager',120,'u',3)")
+        self.assertEqual(self.db.execute("SELECT quantity,unit_cost_minor FROM repair_damaged_stock WHERE disposition_id='damaged'").fetchone(), (1,120))
+        self.assertEqual(self.db.execute("SELECT amount_minor FROM repair_part_losses WHERE disposition_id='damaged'").fetchone(), (120,))
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO repair_part_dispositions(id,issue_id,disposition,evidence,unit_cost_minor,actor_id,occurred_at) VALUES('duplicate','issue','damaged','second posting',120,'u',4)")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE repair_part_losses SET amount_minor=0 WHERE disposition_id='damaged'")
+        self.assertEqual(self.db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+        self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_cancelled_repair_settlement_requires_complete_matching_dispositions(self):
+        self.db.execute("INSERT INTO products(id,name,disposition,status,created_by,updated_by,created_at,updated_at) VALUES('settle-part','Synthetic part','quantity','active','u','u',0,0)")
+        self.db.execute("INSERT INTO repairs(id,ticket_no,customer_name,customer_phone,device_name,issue,status,created_by,created_at,parts_cost_minor) VALUES('settle-repair','R-SYN-SETTLE','Synthetic','01000000000','Synthetic phone','fixture','received','u',1,0)")
+        self.db.execute("INSERT INTO stock_movements(id,product_id,kind,quantity_delta,unit_cost_minor,cost_delta_minor,occurred_at,actor_id) VALUES('settle-move','settle-part','adjustment',-1,120,-120,2,'u')")
+        self.db.execute("INSERT INTO repair_part_issues VALUES('settle-issue','settle-repair','settle-part','settle-move',120,'u',2)")
+        self.db.execute("UPDATE repairs SET status='cancelled' WHERE id='settle-repair'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE repairs SET cancelled_parts_status='no_parts',cancelled_parts_cost_minor=0 WHERE id='settle-repair'")
+        self.db.execute("INSERT INTO repair_part_dispositions(id,issue_id,disposition,evidence,unit_cost_minor,actor_id,occurred_at) VALUES('settle-disposition','settle-issue','damaged','inspected synthetic damage',120,'u',3)")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE repairs SET cancelled_parts_status='used',cancelled_parts_cost_minor=0 WHERE id='settle-repair'")
+        self.db.execute("UPDATE repairs SET cancelled_parts_status='used',cancelled_parts_cost_minor=120 WHERE id='settle-repair'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE repairs SET cancelled_parts_status='no_parts',cancelled_parts_cost_minor=0 WHERE id='settle-repair'")
+        self.assertEqual(self.db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+        self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_0057_issue_request_identity_prevents_duplicate_mapping_and_blocks_mixed_legacy_cost(self):
+        self.db.execute("INSERT INTO products(id,name,disposition,status,created_by,updated_by,created_at,updated_at) VALUES('idem-part','Synthetic part','quantity','active','u','u',0,0)")
+        self.db.execute("INSERT INTO repairs(id,ticket_no,device_name,issue,status,created_by,created_at,parts_cost_minor,part_name) VALUES('legacy-repair','R-LEGACY','phone','fixture','received','u',1,120,'old free-text part')")
+        self.db.execute("INSERT INTO stock_movements(id,product_id,kind,quantity_delta,unit_cost_minor,cost_delta_minor,occurred_at,actor_id) VALUES('legacy-move','idem-part','adjustment',-1,120,-120,2,'u')")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO repair_part_issues VALUES('legacy-issue','legacy-repair','idem-part','legacy-move',120,'u',2)")
+
+        self.db.execute("INSERT INTO repairs(id,ticket_no,device_name,issue,status,created_by,created_at,parts_cost_minor) VALUES('clean-repair','R-CLEAN','phone','fixture','received','u',1,0)")
+        self.db.execute("INSERT INTO stock_movements(id,product_id,kind,quantity_delta,unit_cost_minor,cost_delta_minor,occurred_at,actor_id) VALUES('clean-move','idem-part','adjustment',-1,120,-120,2,'u')")
+        self.db.execute("INSERT INTO repair_part_issues VALUES('clean-issue','clean-repair','idem-part','clean-move',120,'u',2)")
+        self.db.execute("INSERT INTO repair_part_issue_requests VALUES('request-1','clean-repair','idem-part','clean-issue',2)")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("INSERT INTO repair_part_issue_requests VALUES('request-1','clean-repair','idem-part','another-issue',3)")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE repair_part_issue_requests SET issue_id='another-issue' WHERE request_key='request-1'")
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.db.execute("UPDATE repairs SET parts_cost_minor=50 WHERE id='clean-repair'")
+        self.assertEqual(self.db.execute("SELECT issue_id FROM repair_part_issue_requests WHERE request_key='request-1'").fetchone(), ('clean-issue',))
+        self.assertEqual(self.db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+        self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_0057_repair_part_eligibility_excludes_serial_tracking_and_registered_units(self):
+        self.db.execute("INSERT INTO products(id,name,disposition,status,created_by,updated_by,created_at,updated_at,tracking) VALUES('serial-part','Synthetic phone','quantity','active','u','u',0,0,'serial_optional')")
+        eligible = self.db.execute("SELECT CASE WHEN p.disposition='quantity' AND p.tracking='none' AND NOT EXISTS (SELECT 1 FROM units u WHERE u.product_id=p.id) THEN 1 ELSE 0 END FROM products p WHERE p.id='serial-part'").fetchone()
+        self.assertEqual(eligible, (0,))
+
+    def test_0057_upgrade_preserves_populated_v56_repair_records(self):
+        prior = sqlite3.connect(':memory:')
+        prior.execute('PRAGMA foreign_keys=ON')
+        try:
+            paths = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
+            for path in paths[:-1]:
+                prior.executescript(path.read_text(encoding='utf-8'))
+            prior.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
+            prior.execute("INSERT INTO products(id,name,disposition,status,created_by,updated_by,created_at,updated_at) VALUES('part','Synthetic part','quantity','active','u','u',0,0)")
+            prior.execute("INSERT INTO repairs(id,ticket_no,device_name,issue,status,created_by,created_at,parts_cost_minor,part_name) VALUES('repair','R-V56','phone','fixture','received','u',1,120,'legacy part')")
+            prior.execute("INSERT INTO stock_movements(id,product_id,kind,quantity_delta,unit_cost_minor,cost_delta_minor,occurred_at,actor_id) VALUES('move','part','adjustment',-1,120,-120,2,'u')")
+            prior.execute("INSERT INTO repair_part_issues VALUES('issue','repair','part','move',120,'u',2)")
+            before = prior.execute("SELECT parts_cost_minor,part_name FROM repairs WHERE id='repair'").fetchone()
+            prior.executescript(paths[-1].read_text(encoding='utf-8'))
+            self.assertEqual(prior.execute("SELECT parts_cost_minor,part_name FROM repairs WHERE id='repair'").fetchone(), before)
+            self.assertEqual(prior.execute("SELECT COUNT(*) FROM repair_part_issues WHERE repair_id='repair'").fetchone(), (1,))
+            self.assertEqual(prior.execute('SELECT COUNT(*) FROM repair_part_issue_requests').fetchone(), (0,))
+            with self.assertRaises(sqlite3.IntegrityError):
+                prior.execute("UPDATE repairs SET cancelled_parts_status='used',cancelled_parts_cost_minor=120 WHERE id='repair'")
+            self.assertEqual(prior.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+            self.assertEqual(prior.execute('PRAGMA foreign_key_check').fetchall(), [])
+        finally:
+            prior.close()
+
+    def test_0056_removes_placeholder_without_inventing_part_fate_or_cost(self):
+        db = sqlite3.connect(':memory:')
+        db.execute('PRAGMA foreign_keys=ON')
+        try:
+            paths = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
+            index_56 = next(index for index, path in enumerate(paths) if path.name.startswith('0056_'))
+            for path in paths[:index_56]:
+                db.executescript(path.read_text(encoding='utf-8'))
+            db.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
+            db.execute("INSERT INTO repairs(id,ticket_no,device_name,issue,status,parts_cost_minor,created_by,created_at) VALUES('cancelled','R-56','phone','fixture','cancelled',120,'u',1)")
+            db.execute("UPDATE repairs SET cancelled_parts_status='unknown' WHERE id='cancelled'")
+            self.assertEqual(db.execute("SELECT cancelled_parts_status,cancelled_parts_cost_minor FROM repairs WHERE id='cancelled'").fetchone(), ('unknown', None))
+            db.executescript(paths[index_56].read_text(encoding='utf-8'))
+            self.assertEqual(db.execute("SELECT cancelled_parts_status,cancelled_parts_cost_minor FROM repairs WHERE id='cancelled'").fetchone(), (None, None))
+            with self.assertRaises(sqlite3.IntegrityError):
+                db.execute("UPDATE repairs SET cancelled_parts_status='unknown' WHERE id='cancelled'")
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM repair_part_issues').fetchone(), (0,))
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM repair_part_dispositions').fetchone(), (0,))
+            self.assertEqual(db.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+            self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
+        finally:
+            db.close()
 
     def test_populated_previous_schema_accepts_additive_index(self):
         prior = sqlite3.connect(':memory:')
@@ -143,14 +251,17 @@ class LedgerReconciliation(unittest.TestCase):
         prior = sqlite3.connect(':memory:')
         try:
             prior.execute('PRAGMA foreign_keys=ON')
-            migrations = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))[:-5]
-            for path in migrations[:-1]: prior.executescript(path.read_text(encoding='utf-8'))
+            migrations = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
+            target = next(path for path in migrations if path.name.startswith('0049_'))
+            for path in migrations:
+                if path.name >= target.name: break
+                prior.executescript(path.read_text(encoding='utf-8'))
             prior.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
             prior.execute("INSERT INTO sales(id,reference,occurred_at,sold_by,kind,total_minor,cost_total_minor) VALUES('s','s',1,'u','sale',100,0)")
             prior.execute("INSERT INTO sale_payments(id,sale_id,payment_no,method,amount_minor,occurred_at) VALUES('p','s',1,'cash',100,1)")
             prior.execute("INSERT INTO wallet_ops(id,wallet_id,kind,amount_minor,fee_minor,created_by,created_at) VALUES('legacy','vf','deposit',100,10,'u',2)")
             before = prior.execute('SELECT * FROM cash_source_postings').fetchall()
-            prior.executescript(migrations[-1].read_text(encoding='utf-8'))
+            prior.executescript(target.read_text(encoding='utf-8'))
             self.assertEqual(prior.execute('SELECT * FROM cash_source_postings').fetchall(), before)
             self.assertEqual(prior.execute("SELECT COUNT(*) FROM cash_source_postings WHERE source_id='legacy'").fetchone(), (0,))
             self.assertEqual(prior.execute('PRAGMA integrity_check').fetchone(), ('ok',))
@@ -231,12 +342,15 @@ class LedgerReconciliation(unittest.TestCase):
     def test_0053_populated_upgrade_does_not_invent_refunds(self):
         db=sqlite3.connect(':memory:'); db.execute('PRAGMA foreign_keys=ON')
         try:
-            paths=sorted((ROOT/'src-tauri/src/data/migrations').glob('[0-9]*.sql'))[:-1]
-            for path in paths[:-1]: db.executescript(path.read_text())
+            paths=sorted((ROOT/'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
+            target=next(path for path in paths if path.name.startswith('0053_'))
+            for path in paths:
+                if path == target: break
+                db.executescript(path.read_text())
             db.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
             db.execute("INSERT INTO repairs(id,ticket_no,device_name,issue,status,created_by,created_at) VALUES('r','r','phone','issue','cancelled','u',1)")
             before=db.execute('SELECT * FROM repairs').fetchall()
-            db.executescript(paths[-1].read_text())
+            db.executescript(target.read_text())
             self.assertEqual(db.execute('SELECT * FROM repairs').fetchall(),before)
             self.assertEqual(db.execute('SELECT COUNT(*) FROM uncertain_repair_refunds').fetchone(),(0,))
             self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(),[])
@@ -303,13 +417,16 @@ class LedgerReconciliation(unittest.TestCase):
         prior = sqlite3.connect(':memory:')
         try:
             prior.execute('PRAGMA foreign_keys=ON')
-            migrations = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))[:-4]
-            for path in migrations[:-1]: prior.executescript(path.read_text(encoding='utf-8'))
+            migrations = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
+            target = next(path for path in migrations if path.name.startswith('0050_'))
+            for path in migrations:
+                if path.name >= target.name: break
+                prior.executescript(path.read_text(encoding='utf-8'))
             prior.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
             prior.execute("INSERT INTO wallet_ops(id,wallet_id,kind,amount_minor,fee_minor,created_by,created_at) VALUES('op','vf','deposit',10,1,'u',2)")
             prior.execute("INSERT INTO repairs(id,ticket_no,device_name,issue,status,deposit_minor,pay_method,created_by,created_at) VALUES('legacy','legacy','phone','issue','received',20,'cash','u',3)")
             before = prior.execute('SELECT * FROM cash_source_postings').fetchall()
-            prior.executescript(migrations[-1].read_text(encoding='utf-8'))
+            prior.executescript(target.read_text(encoding='utf-8'))
             self.assertEqual(prior.execute('SELECT * FROM cash_source_postings').fetchall(), before)
             self.assertEqual(prior.execute("SELECT COUNT(*) FROM cash_source_postings WHERE source_id='legacy'").fetchone(), (0,))
             self.assertEqual(prior.execute('PRAGMA integrity_check').fetchone(), ('ok',))

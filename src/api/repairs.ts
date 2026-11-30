@@ -45,6 +45,8 @@ export interface RepairTicket {
   readonly createdByName: string;
   readonly createdAt: number;
   readonly deliveredAt: number | null;
+  readonly cancelledAt?: number | null;
+  readonly cancelledPartsStatus?: string | null;
 }
 
 export interface RepairKindFinancialBucket {
@@ -53,6 +55,9 @@ export interface RepairKindFinancialBucket {
   readonly openCount: number;
   readonly readyCount: number;
   readonly deliveredCount: number;
+  readonly cancelledCount: number;
+  readonly verifiedRefundMinor: number;
+  readonly unresolvedRefundCount: number;
   readonly depositCollectedMinor: number;
   readonly deliveryCollectedMinor: number;
   readonly totalRevenueMinor: number;
@@ -82,6 +87,14 @@ export interface RepairsOverview {
   readonly software: RepairKindFinancialBucket;
   readonly combined: RepairKindFinancialBucket;
   readonly technicians: readonly RepairTechnicianSummary[];
+  readonly undatedCancellations: readonly UndatedRepairCancellation[];
+}
+
+export interface UndatedRepairCancellation {
+  readonly id: string;
+  readonly ticketNo: string;
+  readonly createdAt: number;
+  readonly suggestedAt: number;
 }
 
 export interface CreateRepairParams {
@@ -142,6 +155,14 @@ export async function repairsOverview(params?: {
   });
 }
 
+export async function recordManualRepairCancellationDate(
+  id: string,
+  selectedDateAt: number,
+  selectedLocalDate: string,
+): Promise<void> {
+  return invoke<void>('record_manual_repair_cancellation_date', { id, selectedDateAt, selectedLocalDate });
+}
+
 export async function createRepair(params: CreateRepairParams): Promise<RepairTicket> {
   return invoke<RepairTicket>('create_repair', {
     serviceKind: params.serviceKind,
@@ -193,20 +214,73 @@ export async function deliverRepair(params: DeliverRepairParams): Promise<Repair
   });
 }
 
-export type RepairCancellationPartsDisposition = 'no_parts' | 'used' | 'unknown';
-
 export async function cancelRepair(
   id: string,
   note?: string | null,
   cashPayoutConfirmed = false,
-  partsDisposition: RepairCancellationPartsDisposition = 'unknown',
-  cancellationPartsCostMinor: number | null = null,
 ): Promise<RepairTicket> {
   return invoke<RepairTicket>('cancel_repair', {
     id,
     note: note ?? null,
     cashPayoutConfirmed,
-    partsDisposition,
-    cancellationPartsCostMinor,
   });
+}
+
+export type RepairPartDisposition = 'sellable_return' | 'damaged' | 'consumed';
+
+export interface RepairPartIssue {
+  id: string;
+  repairId: string;
+  productId: string;
+  productName: string;
+  unitCostMinor: number;
+  issuedAt: number;
+  disposition: RepairPartDisposition | null;
+  evidence: string | null;
+}
+
+export interface RepairPartProduct {
+  readonly id: string;
+  readonly name: string;
+}
+
+export interface RepairDamagedStockEntry {
+  readonly dispositionId: string;
+  readonly repairId: string;
+  readonly ticketNo: string;
+  readonly productId: string;
+  readonly productName: string;
+  readonly quantity: number;
+  readonly unitCostMinor: number;
+  readonly evidence: string;
+  readonly recordedByName: string;
+  readonly recordedAt: number;
+}
+
+export async function repairPartIssues(repairId: string): Promise<RepairPartIssue[]> {
+  return invoke<RepairPartIssue[]>('repair_part_issues', { repairId });
+}
+
+export async function repairPartProducts(): Promise<RepairPartProduct[]> {
+  return invoke<RepairPartProduct[]>('repair_part_products');
+}
+
+export async function repairDamagedStock(): Promise<RepairDamagedStockEntry[]> {
+  return invoke<RepairDamagedStockEntry[]>('repair_damaged_stock');
+}
+
+export async function issueRepairPart(
+  repairId: string,
+  productId: string,
+  requestKey: string,
+): Promise<RepairPartIssue> {
+  return invoke<RepairPartIssue>('issue_repair_part', { repairId, productId, requestKey });
+}
+
+export async function recordRepairPartDisposition(
+  issueId: string,
+  disposition: RepairPartDisposition,
+  evidence: string,
+): Promise<RepairPartIssue[]> {
+  return invoke<RepairPartIssue[]>('record_repair_part_disposition', { issueId, disposition, evidence });
 }

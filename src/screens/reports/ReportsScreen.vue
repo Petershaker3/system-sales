@@ -98,6 +98,9 @@ const monthWallets = ref<WalletsOverview | null>(null);
 const todayRepairs = ref<RepairsOverview | null>(null);
 const todayExpenses = ref<ExpenseOverview | null>(null);
 const monthRepairs = ref<RepairsOverview | null>(null);
+const activeRepairReport = computed(() =>
+  activeTab.value === 'month' ? monthRepairs.value : todayRepairs.value
+);
 const monthExpenses = ref<ExpenseOverview | null>(null);
 const shortagesData = ref<ShortagesOverview | null>(null);
 const posProducts = ref<readonly PosProduct[]>([]);
@@ -707,6 +710,9 @@ async function loadDayAuxiliary(day: Date): Promise<void> {
     dayState.value = 'ready';
   } catch (error) {
     if (request !== dayRequest) return;
+    todayWallets.value = null;
+    todayRepairs.value = null;
+    todayExpenses.value = null;
     dayState.value = 'failed';
     const failure = sourceErrorParts(error);
     reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
@@ -755,6 +761,9 @@ async function loadMonthAuxiliary(monthDate: Date): Promise<void> {
     monthState.value = 'ready';
   } catch (error) {
     if (request !== monthRequest) return;
+    monthWallets.value = null;
+    monthRepairs.value = null;
+    monthExpenses.value = null;
     monthState.value = 'failed';
     const failure = sourceErrorParts(error);
     reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
@@ -942,6 +951,20 @@ onBeforeUnmount(() => {
         <button type="button" class="btn" @click="loadAll">حاول تاني</button>
       </template>
     </div>
+    <section
+      v-if="activeRepairReport?.undatedCancellations.length"
+      class="card"
+      aria-live="polite"
+      data-reports-undated-cancellations
+    >
+      <p>
+        يوجد {{ num(activeRepairReport.undatedCancellations.length) }} عملية صيانة ملغاة بدون تاريخ موثق،
+        مستبعدة من صافي الفترة المعروض.
+      </p>
+      <button type="button" class="btn" data-reports-review-undated-cancellations @click="emit('goScreen', 'repairs')">
+        مراجعة تواريخ الإلغاء
+      </button>
+    </section>
     <section class="card" data-reports-event-components aria-label="حركات المبيعات حسب التاريخ">
       <h3>حركات المبيعات حسب تاريخها — معاينة غير مُراجَعة</h3>
       <p>الفترة يوم أو شهر عمل كامل وفق ساعة بداية اليوم وإعدادات التوقيت المحلية. المبيعات الأصلية تُسجّل في تاريخها، والمرتجعات والإلغاءات في تاريخ حركتها. هذه مكونات أولية وليست ربحاً أو تقريراً مالياً معتمداً؛ لم تتم مطابقة مصادر الدفع والمخزون بعد.</p>
