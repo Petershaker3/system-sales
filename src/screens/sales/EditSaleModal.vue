@@ -311,6 +311,10 @@ async function save(): Promise<void> {
             {
               method: method.value,
               amountMinor: totalMinor.value,
+              walletId:
+                method.value === props.sale.payments[0]?.method
+                  ? props.sale.payments[0]?.walletId ?? null
+                  : null,
               reference: method.value === props.sale.payments[0]?.method ? originalReference : null,
             },
           ];

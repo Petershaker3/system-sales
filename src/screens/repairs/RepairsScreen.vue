@@ -6,7 +6,17 @@ import {
   createRepair,
   deliverRepair,
   repairsOverview,
+  recordManualRepairCancellationDate,
   updateRepairStatus,
+  issueRepairPart,
+  repairPartIssues,
+  repairPartProducts,
+  repairDamagedStock,
+  recordRepairPartDisposition,
+  type RepairPartDisposition,
+  type RepairPartIssue,
+  type RepairPartProduct,
+  type RepairDamagedStockEntry,
   type RepairKindFinancialBucket,
   type RepairPayMethod,
   type RepairServiceKind,
@@ -41,6 +51,7 @@ import {
   SOFTWARE_QUICK_ISSUES,
   type RepairPeriodId,
 } from './repairs';
+import { partsCostForSubmission } from './cost-submission';
 
 const props = defineProps<{
   session: Session;
@@ -86,6 +97,9 @@ const emptyBucket = (kind: string): RepairKindFinancialBucket => ({
   openCount: 0,
   readyCount: 0,
   deliveredCount: 0,
+  cancelledCount: 0,
+  verifiedRefundMinor: 0,
+  unresolvedRefundCount: 0,
   depositCollectedMinor: 0,
   deliveryCollectedMinor: 0,
   totalRevenueMinor: 0,
@@ -101,6 +115,8 @@ const hardwareBucket = ref<RepairKindFinancialBucket>(emptyBucket('hardware'));
 const softwareBucket = ref<RepairKindFinancialBucket>(emptyBucket('software'));
 const combinedBucket = ref<RepairKindFinancialBucket>(emptyBucket('all'));
 const technicians = ref<readonly RepairTechnicianSummary[]>([]);
+const undatedCancellations = ref<readonly import('../../api/repairs').UndatedRepairCancellation[]>([]);
+const damagedStockEntries = ref<readonly RepairDamagedStockEntry[]>([]);
 const customers = ref<readonly Customer[]>([]);
 
 // Intake modal state
@@ -160,6 +176,18 @@ const detailPartSupplier = ref('');
 const detailNote = ref('');
 const detailSubmitting = ref(false);
 const detailError = ref('');
+const detailPartIssues = ref<RepairPartIssue[]>([]);
+const repairPartProductOptions = ref<RepairPartProduct[]>([]);
+const repairPartProductQuery = ref('');
+const selectedRepairPartProduct = ref<RepairPartProduct | null>(null);
+const repairPartEvidence = ref('');
+const repairPartSubmitting = ref(false);
+const repairPartListOpen = ref(false);
+const activeRepairPartOption = ref(0);
+const cancellationDateTarget = ref<import('../../api/repairs').UndatedRepairCancellation | null>(null);
+const cancellationDateValue = ref('');
+const cancellationDateSubmitting = ref(false);
+const cancellationDateError = ref('');
 
 const canSeeCost = computed(
   () =>
@@ -167,6 +195,13 @@ const canSeeCost = computed(
     hardwareBucket.value.partsCostMinor !== null ||
     softwareBucket.value.partsCostMinor !== null
 );
+
+const matchingRepairPartProducts = computed(() => {
+  const query = repairPartProductQuery.value.trim().toLocaleLowerCase('ar');
+  return repairPartProductOptions.value
+    .filter((product) => !query || product.name.toLocaleLowerCase('ar').includes(query))
+    .slice(0, 8);
+});
 
 const openTicketsCount = computed(
   () =>
@@ -186,6 +221,12 @@ const filteredTickets = computed(() =>
     kindFilter.value,
     techFilter.value
   )
+);
+
+const pendingPartSettlementTickets = computed(() =>
+  tickets.value.filter(
+    (ticket) => ticket.status === 'cancelled' && ticket.cancelledPartsStatus == null,
+  ),
 );
 
 function ticketsInStage(stage: RepairStatusId): RepairTicket[] {
@@ -214,19 +255,145 @@ async function loadOverview(): Promise<void> {
   errorBanner.value = '';
   try {
     const range = repairPeriodRange(period.value);
-    const res = await repairsOverview({
-      fromTs: range.fromTs,
-      toTs: range.toTs,
-    });
+    const [res, damagedEntries] = await Promise.all([
+      repairsOverview({ fromTs: range.fromTs, toTs: range.toTs }),
+      props.session.role === 'manager' ? repairDamagedStock() : Promise.resolve([]),
+    ]);
     tickets.value = res.tickets;
     hardwareBucket.value = res.hardware;
     softwareBucket.value = res.software;
     combinedBucket.value = res.combined;
     technicians.value = res.technicians;
+    undatedCancellations.value = res.undatedCancellations;
+    damagedStockEntries.value = damagedEntries;
   } catch (e) {
     errorBanner.value = describeError(e);
   } finally {
     loading.value = false;
+  }
+}
+
+function localDateInput(timestamp: number): string {
+  const date = new Date(timestamp);
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}-${month}-${day}`;
+}
+
+async function reviewDamagedStockRepair(entry: RepairDamagedStockEntry): Promise<void> {
+  period.value = 'all';
+  kindFilter.value = 'all';
+  techFilter.value = 'all';
+  searchQuery.value = '';
+  await loadOverview();
+  const ticket = tickets.value.find((row) => row.id === entry.repairId);
+  if (ticket) await openDetailModal(ticket);
+}
+
+function openCancellationDateReview(item: (typeof undatedCancellations.value)[number]): void {
+  cancellationDateTarget.value = item;
+  cancellationDateValue.value = '';
+  cancellationDateError.value = '';
+}
+
+async function saveCancellationDate(): Promise<void> {
+  const item = cancellationDateTarget.value;
+  if (!item || !cancellationDateValue.value) {
+    cancellationDateError.value = 'اختار تاريخ الإلغاء المؤكد قبل الحفظ.';
+    return;
+  }
+  const selectedAt = new Date(`${cancellationDateValue.value}T12:00:00`).getTime();
+  if (!Number.isFinite(selectedAt)) {
+    cancellationDateError.value = 'تاريخ الإلغاء غير صالح.';
+    return;
+  }
+  cancellationDateSubmitting.value = true;
+  cancellationDateError.value = '';
+  try {
+    const outcome = await withOwnerApproval(
+      () => recordManualRepairCancellationDate(item.id, selectedAt, cancellationDateValue.value),
+      `توثيق تاريخ إلغاء ${item.ticketNo}`
+    );
+    if (outcome.status === 'cancelled') return;
+    cancellationDateTarget.value = null;
+    okBanner.value = `تم توثيق تاريخ إلغاء ${item.ticketNo} يدويًا. راجع الفترة الصحيحة في التقرير.`;
+    await loadOverview();
+  } catch (e) {
+    cancellationDateError.value = describeError(e);
+  } finally {
+    cancellationDateSubmitting.value = false;
+  }
+}
+
+function applyIntakeLocally(ticket: RepairTicket): void {
+  const range = repairPeriodRange(period.value);
+  const isInRange = (at: number | null): boolean => at !== null &&
+    (range.fromTs === null || at >= range.fromTs) &&
+    (range.toTs === null || at <= range.toTs);
+  const open = ['received', 'diagnosing', 'waiting', 'ready'].includes(ticket.status);
+  const createdInPeriod = isInRange(ticket.createdAt);
+  const deliveredInPeriod = ticket.status === 'delivered' && isInRange(ticket.deliveredAt);
+  const includeTicket = open || createdInPeriod || deliveredInPeriod;
+  if (includeTicket) tickets.value = [ticket, ...tickets.value.filter((row) => row.id !== ticket.id)];
+
+  const updateBucket = (bucket: RepairKindFinancialBucket): RepairKindFinancialBucket => {
+    if (bucket.serviceKind !== 'all' && bucket.serviceKind !== ticket.serviceKind) return bucket;
+    const deposit = createdInPeriod ? ticket.depositMinor : 0;
+    const delivery = deliveredInPeriod ? Math.max(0, ticket.finalPriceMinor - ticket.depositMinor) : 0;
+    const revenue = deposit + delivery;
+    const cost = deliveredInPeriod ? (ticket.partsCostMinor ?? 0) : 0;
+    return {
+      ...bucket,
+      ticketsCount: bucket.ticketsCount + (includeTicket ? 1 : 0),
+      openCount: bucket.openCount + (open ? 1 : 0),
+      readyCount: bucket.readyCount + (ticket.status === 'ready' ? 1 : 0),
+      deliveredCount: bucket.deliveredCount + (deliveredInPeriod ? 1 : 0),
+      depositCollectedMinor: bucket.depositCollectedMinor + deposit,
+      deliveryCollectedMinor: bucket.deliveryCollectedMinor + delivery,
+      totalRevenueMinor: bucket.totalRevenueMinor + revenue,
+      cashCollectedMinor: bucket.cashCollectedMinor + deposit + (ticket.payMethod === 'cash' ? delivery : 0),
+      vfCollectedMinor: bucket.vfCollectedMinor + (ticket.payMethod === 'vf' ? delivery : 0),
+      instapayCollectedMinor: bucket.instapayCollectedMinor + (ticket.payMethod === 'instapay' ? delivery : 0),
+      cardCollectedMinor: bucket.cardCollectedMinor + (ticket.payMethod === 'card' ? delivery : 0),
+      partsCostMinor: bucket.partsCostMinor === null ? null : bucket.partsCostMinor + cost,
+      netProfitMinor: bucket.netProfitMinor === null ? null : bucket.netProfitMinor + revenue - cost,
+    };
+  };
+  hardwareBucket.value = updateBucket(hardwareBucket.value);
+  softwareBucket.value = updateBucket(softwareBucket.value);
+  combinedBucket.value = updateBucket(combinedBucket.value);
+
+  const technician = ticket.technicianName?.trim();
+  if (technician && includeTicket) {
+    const existing = technicians.value.find((row) => row.technicianName === technician);
+    const revenue = (createdInPeriod ? ticket.depositMinor : 0) +
+      (deliveredInPeriod ? Math.max(0, ticket.finalPriceMinor - ticket.depositMinor) : 0);
+    const cost = deliveredInPeriod ? (ticket.partsCostMinor ?? 0) : 0;
+    const base = existing ?? {
+      technicianName: technician,
+      hardwareCount: 0,
+      softwareCount: 0,
+      deliveredCount: 0,
+      hardwareRevenueMinor: 0,
+      softwareRevenueMinor: 0,
+      totalRevenueMinor: 0,
+      partsCostMinor: 0,
+      netProfitMinor: 0,
+    };
+    const updated: RepairTechnicianSummary = {
+      ...base,
+      hardwareCount: base.hardwareCount + (ticket.serviceKind === 'hardware' ? 1 : 0),
+      softwareCount: base.softwareCount + (ticket.serviceKind === 'software' ? 1 : 0),
+      deliveredCount: base.deliveredCount + (deliveredInPeriod ? 1 : 0),
+      hardwareRevenueMinor: base.hardwareRevenueMinor + (ticket.serviceKind === 'hardware' ? revenue : 0),
+      softwareRevenueMinor: base.softwareRevenueMinor + (ticket.serviceKind === 'software' ? revenue : 0),
+      totalRevenueMinor: base.totalRevenueMinor + revenue,
+      partsCostMinor: base.partsCostMinor === null ? null : base.partsCostMinor + cost,
+      netProfitMinor: base.netProfitMinor === null ? null : base.netProfitMinor + revenue - cost,
+    };
+    technicians.value = [updated, ...technicians.value.filter((row) => row.technicianName !== technician)]
+      .sort((a, b) => b.totalRevenueMinor - a.totalRevenueMinor || a.technicianName.localeCompare(b.technicianName));
   }
 }
 
@@ -354,7 +521,7 @@ async function submitIntake(): Promise<void> {
       accessories: intakeAccessories.value.join(' + ') || null,
       dueLabel: intakeDue.value,
       estimatedPriceMinor: priceMinor,
-      partsCostMinor: partsMinor,
+      partsCostMinor: partsCostForSubmission(canSeeCost.value, partsMinor),
       partName: intakePartName.value.trim() || null,
       partSupplier: intakePartSupplier.value.trim() || null,
       depositMinor,
@@ -369,7 +536,7 @@ async function submitIntake(): Promise<void> {
     okBanner.value = intakeDeliverNow.value
       ? `تم تسجيل وتحصيل تذكرة ${created.ticketNo} (${serviceKindLabel(created.serviceKind)}) بنجاح`
       : `تم فتح تذكرة ${created.ticketNo} (${serviceKindLabel(created.serviceKind)}) بنجاح`;
-    await loadOverview();
+    applyIntakeLocally(created);
     emit('changed');
   } catch (e) {
     intakeError.value = describeError(e);
@@ -394,7 +561,7 @@ async function advanceStage(ticket: RepairTicket): Promise<void> {
   }
 }
 
-function openDeliverModal(ticket: RepairTicket): void {
+async function openDeliverModal(ticket: RepairTicket): Promise<void> {
   deliverError.value = '';
   deliverTarget.value = ticket;
   const defaultFinal =
@@ -406,6 +573,18 @@ function openDeliverModal(ticket: RepairTicket): void {
     ticket.partsCostMinor !== null
       ? moneyInputValue(ticket.partsCostMinor)
       : '0';
+  if (props.session.role === 'manager') {
+    try {
+      const issues = await repairPartIssues(ticket.id);
+      if (deliverTarget.value?.id === ticket.id && issues.length) {
+        deliverPartsCostEgp.value = moneyInputValue(
+          issues.reduce((sum, issue) => sum + issue.unitCostMinor, 0),
+        );
+      }
+    } catch (error) {
+      deliverError.value = describeError(error);
+    }
+  }
   deliverPayMethod.value = ticket.payMethod || 'cash';
   deliverPayWalletId.value = null;
   deliverTech.value = ticket.technicianName ?? '';
@@ -445,7 +624,7 @@ async function submitDeliver(): Promise<void> {
     const delivered = await deliverRepair({
       id: deliverTarget.value.id,
       finalPriceMinor: finalMinor,
-      partsCostMinor: partsMinor,
+      partsCostMinor: partsCostForSubmission(canSeeCost.value, partsMinor),
       payMethod: deliverPayMethod.value,
       payWalletId: deliverPayWalletId.value,
       technicianName: deliverTech.value.trim() || null,
@@ -463,7 +642,7 @@ async function submitDeliver(): Promise<void> {
   }
 }
 
-function openDetailModal(ticket: RepairTicket): void {
+async function openDetailModal(ticket: RepairTicket): Promise<void> {
   detailError.value = '';
   detailTarget.value = ticket;
   detailStatus.value = ticket.status;
@@ -476,6 +655,112 @@ function openDetailModal(ticket: RepairTicket): void {
   detailPartName.value = ticket.partName ?? '';
   detailPartSupplier.value = ticket.partSupplier ?? '';
   detailNote.value = ticket.note ?? '';
+  detailPartIssues.value = [];
+  repairPartEvidence.value = '';
+  selectedRepairPartProduct.value = null;
+  repairPartProductQuery.value = '';
+  if (props.session.role === 'manager') {
+    try {
+      const [issues, products] = await Promise.all([
+        repairPartIssues(ticket.id),
+        repairPartProducts(),
+      ]);
+      if (detailTarget.value?.id !== ticket.id) return;
+      detailPartIssues.value = issues;
+      repairPartProductOptions.value = products;
+      if (issues.length > 0) {
+        detailPartsCostEgp.value = moneyInputValue(
+          issues.reduce((total, issue) => total + issue.unitCostMinor, 0),
+        );
+      }
+    } catch (error) {
+      detailError.value = describeError(error);
+    }
+  }
+}
+
+async function saveRepairPartIssue(): Promise<void> {
+  const ticket = detailTarget.value;
+  const product = selectedRepairPartProduct.value;
+  if (!ticket || !product) return;
+  const requestStorageKey = `system-sales:repair-part-issue:${ticket.id}:${product.id}`;
+  repairPartSubmitting.value = true;
+  detailError.value = '';
+  try {
+    let requestKey = localStorage.getItem(requestStorageKey);
+    if (!requestKey) {
+      requestKey = crypto.randomUUID();
+      localStorage.setItem(requestStorageKey, requestKey);
+    }
+    await issueRepairPart(ticket.id, product.id, requestKey);
+    detailPartIssues.value = await repairPartIssues(ticket.id);
+    localStorage.removeItem(requestStorageKey);
+    selectedRepairPartProduct.value = null;
+    repairPartProductQuery.value = '';
+    await loadOverview();
+  } catch (error) {
+    detailError.value = describeError(error);
+  } finally {
+    repairPartSubmitting.value = false;
+  }
+}
+
+function chooseRepairPartProduct(product: RepairPartProduct): void {
+  selectedRepairPartProduct.value = product;
+  repairPartProductQuery.value = product.name;
+  repairPartListOpen.value = false;
+}
+
+function handleRepairPartQueryKeydown(event: KeyboardEvent): void {
+  const count = matchingRepairPartProducts.value.length;
+  if (event.key === 'Escape') {
+    repairPartListOpen.value = false;
+    activeRepairPartOption.value = 0;
+  } else if (event.key === 'ArrowDown' && count > 0) {
+    event.preventDefault();
+    repairPartListOpen.value = true;
+    activeRepairPartOption.value = Math.min(activeRepairPartOption.value + 1, count - 1);
+  } else if (event.key === 'ArrowUp' && count > 0) {
+    event.preventDefault();
+    repairPartListOpen.value = true;
+    activeRepairPartOption.value = Math.max(activeRepairPartOption.value - 1, 0);
+  } else if (event.key === 'Home' && count > 0) {
+    event.preventDefault();
+    activeRepairPartOption.value = 0;
+  } else if (event.key === 'End' && count > 0) {
+    event.preventDefault();
+    activeRepairPartOption.value = count - 1;
+  } else if (event.key === 'Enter' && repairPartListOpen.value && count > 0) {
+    event.preventDefault();
+    chooseRepairPartProduct(matchingRepairPartProducts.value[activeRepairPartOption.value]!);
+  }
+}
+
+async function saveRepairPartDisposition(
+  issue: RepairPartIssue,
+  disposition: RepairPartDisposition,
+): Promise<void> {
+  if (!repairPartEvidence.value.trim()) {
+    detailError.value = 'اكتب الدليل الذي راجعته قبل حفظ مصير القطعة.';
+    return;
+  }
+  repairPartSubmitting.value = true;
+  detailError.value = '';
+  try {
+    const outcome = await withOwnerApproval(
+      () => recordRepairPartDisposition(issue.id, disposition, repairPartEvidence.value.trim()),
+      `توثيق مصير قطعة ${issue.productName}`,
+    );
+    if (outcome.status === 'cancelled') return;
+    detailPartIssues.value = outcome.value;
+    repairPartEvidence.value = '';
+    await loadOverview();
+    emit('changed');
+  } catch (error) {
+    detailError.value = describeError(error);
+  } finally {
+    repairPartSubmitting.value = false;
+  }
 }
 
 async function saveDetailChanges(): Promise<void> {
@@ -519,6 +804,7 @@ async function saveDetailChanges(): Promise<void> {
 // undid what, when, and how much went back.
 const undoTarget = ref<RepairTicket | null>(null);
 const undoReason = ref('');
+const undoCashConfirmed = ref(false);
 const undoSubmitting = ref(false);
 
 /** What the customer gets back if this ticket is undone, in money. */
@@ -531,6 +817,7 @@ const undoRefundMinor = computed<number>(() => {
 function askUndo(ticket: RepairTicket): void {
   undoTarget.value = ticket;
   undoReason.value = '';
+  undoCashConfirmed.value = false;
   errorBanner.value = '';
   detailTarget.value = null;
 }
@@ -542,15 +829,18 @@ async function confirmUndo(): Promise<void> {
   try {
     const refund = undoRefundMinor.value;
     const outcome = await withOwnerApproval(
-      () => cancelRepair(ticket.id, undoReason.value.trim() || 'تراجع عن العملية'),
+      () => cancelRepair(
+        ticket.id,
+        undoReason.value.trim() || 'تراجع عن العملية',
+        undoCashConfirmed.value,
+      ),
       `التراجع عن تذكرة ${ticket.ticketNo}`
     );
     if (outcome.status === 'cancelled') return;
     undoTarget.value = null;
-    okBanner.value =
-      refund > 0
-        ? `تم التراجع عن تذكرة ${outcome.value.ticketNo} ورجّعنا ${money(refund)} للعميل`
-        : `تم التراجع عن تذكرة ${outcome.value.ticketNo}`;
+    okBanner.value = refund > 0
+      ? `تم التراجع عن تذكرة ${outcome.value.ticketNo}. راجع تسجيل طريقة رد ${money(refund)}؛ قد تحتاج إثباتاً.`
+      : `تم التراجع عن تذكرة ${outcome.value.ticketNo}`;
     await loadOverview();
     emit('changed');
   } catch (e) {
@@ -680,6 +970,29 @@ onMounted(async () => {
       <button type="button" class="btn ghost sm" @click="okBanner = ''">إغلاق</button>
     </div>
 
+    <section
+      v-if="undatedCancellations.length"
+      class="card"
+      aria-live="polite"
+      data-undated-cancellation-alert
+      style="display: grid; gap: 10px"
+    >
+      <strong>يوجد {{ undatedCancellations.length }} عملية ملغاة بدون تاريخ، مستبعدة من صافي الفترة.</strong>
+      <p class="sub">صافي الفترات المؤرخة محسوب من العمليات الموثقة فقط. راجع كل عملية واختر تاريخها بنفسك.</p>
+      <div class="row" style="gap: 8px; flex-wrap: wrap">
+        <button
+          v-for="item in undatedCancellations"
+          :key="item.id"
+          type="button"
+          class="btn sm"
+          :data-undated-cancellation-review="item.ticketNo"
+          @click="openCancellationDateReview(item)"
+        >
+          مراجعة {{ item.ticketNo }}
+        </button>
+      </div>
+    </section>
+
     <!-- شريط الحساب المالي المنفصل: فلوس الصيانة لوحدها وفلوس السوفت وير لوحدها -->
     <div class="repairs-money-grid">
       <!-- 1. حساب الصيانة (هاردوير) لوحده -->
@@ -693,6 +1006,9 @@ onMounted(async () => {
             {{ hardwareBucket.ticketsCount }} تذكرة · {{ hardwareBucket.deliveredCount }} اتسلّم
           </span>
         </div>
+        <p v-if="hardwareBucket.cancelledCount || hardwareBucket.unresolvedRefundCount" class="sub muted small" data-repair-cancellation-summary>
+          إلغاءات بالفترة: {{ hardwareBucket.cancelledCount }}، استردادات موثقة: {{ egp(hardwareBucket.verifiedRefundMinor) }}<template v-if="hardwareBucket.unresolvedRefundCount">، استرداد مصدره غير محسوم في {{ hardwareBucket.unresolvedRefundCount }} حالة</template>
+        </p>
         <div class="rb-metrics">
           <div class="rb-metric">
             <span class="lbl">المحصّل في الصيانة</span>
@@ -704,12 +1020,12 @@ onMounted(async () => {
           </div>
           <div v-if="canSeeCost" class="rb-metric">
             <span class="lbl">تكلفة قطع الغيار</span>
-            <strong class="val num" data-hw-cost>{{ egp(hardwareBucket.partsCostMinor ?? 0) }}</strong>
+            <strong class="val num" data-hw-cost>{{ hardwareBucket.partsCostMinor === null ? 'غير محسوم' : egp(hardwareBucket.partsCostMinor) }}</strong>
             <span class="sub muted small">{{ hardwareBucket.openCount }} جهاز مفتوح</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
             <span class="lbl">صافي فلوس الصيانة</span>
-            <strong class="val num ok-txt" data-hw-profit>{{ egp(hardwareBucket.netProfitMinor ?? 0) }}</strong>
+            <strong class="val num ok-txt" data-hw-profit>{{ hardwareBucket.netProfitMinor === null ? 'غير محسوم' : egp(hardwareBucket.netProfitMinor) }}</strong>
             <span class="sub muted small">بعد خصم قطع الغيار</span>
           </div>
         </div>
@@ -726,6 +1042,9 @@ onMounted(async () => {
             {{ softwareBucket.ticketsCount }} عملية · {{ softwareBucket.deliveredCount }} اتسلّم
           </span>
         </div>
+        <p v-if="softwareBucket.cancelledCount || softwareBucket.unresolvedRefundCount" class="sub muted small" data-repair-cancellation-summary>
+          إلغاءات بالفترة: {{ softwareBucket.cancelledCount }}، استردادات موثقة: {{ egp(softwareBucket.verifiedRefundMinor) }}<template v-if="softwareBucket.unresolvedRefundCount">، استرداد مصدره غير محسوم في {{ softwareBucket.unresolvedRefundCount }} حالة</template>
+        </p>
         <div class="rb-metrics">
           <div class="rb-metric">
             <span class="lbl">المحصّل في السوفت وير</span>
@@ -736,12 +1055,12 @@ onMounted(async () => {
           </div>
           <div v-if="canSeeCost" class="rb-metric">
             <span class="lbl">تكلفة كريدت / شير</span>
-            <strong class="val num" data-sw-cost>{{ egp(softwareBucket.partsCostMinor ?? 0) }}</strong>
+            <strong class="val num" data-sw-cost>{{ softwareBucket.partsCostMinor === null ? 'غير محسوم' : egp(softwareBucket.partsCostMinor) }}</strong>
             <span class="sub muted small">{{ softwareBucket.openCount }} مفتوح حالياً</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
             <span class="lbl">صافي فلوس السوفت وير</span>
-            <strong class="val num ok-txt" data-sw-profit>{{ egp(softwareBucket.netProfitMinor ?? 0) }}</strong>
+            <strong class="val num ok-txt" data-sw-profit>{{ softwareBucket.netProfitMinor === null ? 'غير محسوم' : egp(softwareBucket.netProfitMinor) }}</strong>
             <span class="sub muted small">ربح السوفت وير المستقل</span>
           </div>
         </div>
@@ -791,6 +1110,23 @@ onMounted(async () => {
     </div>
 
     <!-- شريط الفلترة والبحث -->
+    <section v-if="props.session.role === 'manager'" class="card" data-repair-damaged-stock-register>
+      <h3 class="lbl">سجل القطع التالفة</h3>
+      <p class="sub muted small">القطع هنا مستبعدة من الكمية المتاحة للبيع، وكل سطر مرتبط بتذكرة وسبب موثق.</p>
+      <div v-if="damagedStockEntries.length" class="list">
+        <div v-for="entry in damagedStockEntries" :key="entry.dispositionId" class="list-item" data-damaged-stock-entry>
+          <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+            <strong>{{ entry.productName }} · {{ entry.quantity }}</strong>
+            <span v-if="canSeeCost">قيمة الخسارة: {{ egp(entry.unitCostMinor * entry.quantity) }}</span>
+            <span>تذكرة {{ entry.ticketNo }} · {{ localDateInput(entry.recordedAt) }}</span>
+            <button type="button" class="btn sm" @click="reviewDamagedStockRepair(entry)">مراجعة التذكرة</button>
+          </div>
+          <p class="sub small">إثبات المدير: {{ entry.evidence }}</p>
+        </div>
+      </div>
+      <p v-else class="sub muted small">لا توجد قطع تالفة مسجلة.</p>
+    </section>
+
     <div class="repairs-toolbar card">
       <div class="row" style="gap: 10px; flex: 1; flex-wrap: wrap">
         <input
@@ -860,6 +1196,22 @@ onMounted(async () => {
     </div>
 
     <!-- لوحة الكانبان ذات الـ 5 مراحل -->
+    <section
+      v-if="pendingPartSettlementTickets.length > 0"
+      class="card"
+      data-pending-repair-part-settlements
+      style="display: grid; gap: 10px"
+    >
+      <div>
+        <h2 class="lbl">تسويات قطع صيانة معلّقة</h2>
+        <p class="sub muted small">لم تُسجّل أي قيمة مفترضة. راجع الدليل لكل قطعة لتحديد مصيرها، أو اترك التسوية معلّقة إذا تعذر إثباته.</p>
+      </div>
+      <div v-for="ticket in pendingPartSettlementTickets" :key="ticket.id" class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+        <span><b>{{ ticket.ticketNo }}</b> · {{ ticket.deviceName }}</span>
+        <button type="button" class="btn sm" :data-pending-part-review="ticket.ticketNo" @click="openDetailModal(ticket)">مراجعة مصير القطع</button>
+      </div>
+    </section>
+
     <div class="kanban" data-repairs-kanban>
       <div
         v-for="st in REPAIR_KANBAN_STATUSES"
@@ -1019,6 +1371,48 @@ onMounted(async () => {
 
     <!-- نافذة استلام جهاز صيانة أو عملية سوفت وير -->
     <Modal
+      v-if="cancellationDateTarget"
+      :title="`توثيق تاريخ إلغاء ${cancellationDateTarget.ticketNo}`"
+      sub="الاقتراح للمراجعة فقط. التاريخ المختار سيحفظ كتاريخ يدوي موثق في سجل التدقيق."
+      size="sm"
+      @close="cancellationDateTarget = null"
+    >
+      <div style="display: grid; gap: 12px">
+        <p class="sub">
+          تاريخ استرشادي من سجل التذكرة: {{ new Date(cancellationDateTarget.suggestedAt).toLocaleDateString('ar-EG') }}.
+          لم يتم اعتماده تلقائيًا.
+        </p>
+        <label class="field">
+          <span class="lbl">تاريخ الإلغاء الذي راجعته *</span>
+          <input
+            v-model="cancellationDateValue"
+            type="date"
+            class="input"
+            :min="localDateInput(cancellationDateTarget.createdAt)"
+            :max="localDateInput(Date.now())"
+            required
+            data-manual-cancellation-date
+          />
+        </label>
+        <div v-if="cancellationDateError" class="banner err" role="alert">
+          {{ cancellationDateError }}
+        </div>
+      </div>
+      <template #foot>
+        <button type="button" class="btn" :disabled="cancellationDateSubmitting" @click="cancellationDateTarget = null">إلغاء</button>
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="cancellationDateSubmitting || !cancellationDateValue"
+          data-save-manual-cancellation-date
+          @click="saveCancellationDate"
+        >
+          {{ cancellationDateSubmitting ? 'جارٍ الحفظ...' : 'تأكيد التاريخ وحفظه' }}
+        </button>
+      </template>
+    </Modal>
+
+    <Modal
       v-if="showIntake"
       :title="intakeKind === 'software' ? 'تسجيل عملية سوفت وير' : 'استلام جهاز صيانة (في أقل من دقيقة)'"
       sub="حدد نوع العملية (صيانة هاردوير أو سوفت وير) عشان كل قسم يتحسب لوحده"
@@ -1108,7 +1502,9 @@ onMounted(async () => {
 
             <label v-if="canSeeCost" class="field">
               <span class="lbl">
-                {{ intakeKind === 'software' ? `تكلفة داخلية (${moneyUnitWord()})` : `تكلفة القطعة (${moneyUnitWord()})` }}
+                {{ intakeDeliverNow
+                  ? `التكلفة النهائية ${intakeKind === 'software' ? 'الداخلية' : 'للقطع'} (${moneyUnitWord()})`
+                  : `التكلفة التقديرية ${intakeKind === 'software' ? 'الداخلية' : 'للقطع'} (${moneyUnitWord()})` }}
               </span>
               <input
                 v-model="intakePartsCostEgp"
@@ -1120,6 +1516,7 @@ onMounted(async () => {
                 placeholder="0"
                 data-intake-parts-cost
               />
+              <span v-if="!intakeDeliverNow" class="sub muted small">لا تدخل صافي الربح الفعلي إلا بعد التسليم.</span>
             </label>
           </div>
 
@@ -1428,6 +1825,8 @@ onMounted(async () => {
           </label>
         </div>
 
+
+
         <label class="field">
           <span class="lbl">ملاحظات التسليم (اختياري)</span>
           <input
@@ -1466,8 +1865,8 @@ onMounted(async () => {
         <div class="note" style="margin: 0">
           <Icon name="info" />
           <span>
-            التراجع بيرجّع العملية والحسابات زي ما كانت قبلها: التذكرة بتتقفل، والفلوس
-            اللي اتاخدت عليها بتخرج من تحصيل اليوم ومن رصيد المحفظة اللي اتحصّلت فيها.
+            التراجع بيقفل التذكرة، لكنه مش إثبات لوحده إن الفلوس اتردّت أو خرجت من درج معين.
+            الرد المختلط أو غير المعروف يفضل معلّق للمراجعة، من غير تخمين طريقة الصرف.
           </span>
         </div>
 
@@ -1483,7 +1882,7 @@ onMounted(async () => {
             class="muted small"
             style="margin-top: 6px"
           >
-            التذكرة دي كانت اتسلّمت — التراجع بيلغي التحصيل كله ({{ egp(undoTarget.finalPriceMinor) }})
+            التذكرة دي كانت اتسلّمت — المبلغ المطلوب مراجعته للرد كله ({{ egp(undoTarget.finalPriceMinor) }})
             مش العربون بس.
           </div>
           <div
@@ -1491,10 +1890,15 @@ onMounted(async () => {
             class="muted small"
             style="margin-top: 6px"
           >
-            العربون اللي اتاخد وقت الاستلام هيرجع كاش.
+            راجع طريقة رد العربون الفعلية قبل تأكيد العملية.
           </div>
         </div>
 
+        <label v-if="undoRefundMinor > 0 && undoTarget.payMethod === 'cash'" class="field">
+          <span><input v-model="undoCashConfirmed" type="checkbox" data-undo-cash-confirmed /> أؤكد إني دفعت كامل المبلغ نقداً بالفعل</span>
+          <span class="muted small">يُسجّل كاش فقط لو مصادر التحصيل تثبت إن المبلغ كله كان نقداً؛ وإلا تفضل طريقة الرد غير محسومة.</span>
+        </label>
+        <p class="muted small">ستبقى تسوية قطع الصيانة خارج التقرير حتى تُربط القطع المصروفة بالتذكرة ويُوثق مصير كل وحدة بدليل.</p>
         <label class="field">
           <span class="lbl">سبب التراجع (اختياري)</span>
           <input
@@ -1536,7 +1940,7 @@ onMounted(async () => {
           {{ detailError }}
         </div>
 
-        <div class="form-grid">
+        <div v-if="detailTarget.status !== 'cancelled'" class="form-grid">
           <label class="field">
             <span class="lbl">المرحلة الحالية</span>
             <select v-model="detailStatus" class="input" data-detail-status>
@@ -1574,7 +1978,10 @@ onMounted(async () => {
           </label>
 
           <label v-if="canSeeCost" class="field">
-            <span class="lbl">تكلفة قطع الغيار / التكلفة الداخلية ({{ moneyUnitWord() }})</span>
+            <span class="lbl">
+              {{ detailTarget.status === 'delivered' ? 'التكلفة النهائية' : 'التكلفة التقديرية' }}
+              {{ detailTarget.serviceKind === 'software' ? 'الداخلية' : 'للقطع' }} ({{ moneyUnitWord() }})
+            </span>
             <input
               v-model="detailPartsCostEgp"
               type="number"
@@ -1582,8 +1989,10 @@ onMounted(async () => {
               class="input"
               :class="{ mono: detailPartsCostEgp !== '' }"
               :dir="detailPartsCostEgp ? 'ltr' : 'rtl'"
+              :disabled="detailPartIssues.length > 0"
               data-detail-parts-cost
             />
+            <span v-if="detailTarget.status !== 'delivered'" class="sub muted small">لا تدخل صافي الربح الفعلي إلا بعد التسليم.</span>
           </label>
 
           <label class="field">
@@ -1609,7 +2018,73 @@ onMounted(async () => {
           </label>
         </div>
 
-        <label class="field">
+        <section v-if="props.session.role === 'manager'" class="card" style="display: grid; gap: 10px">
+          <h3 class="lbl">قطع المخزون المرتبطة بالتذكرة</h3>
+          <template v-if="detailTarget.status !== 'cancelled' && detailTarget.status !== 'delivered'">
+            <p v-if="detailTarget.partName?.trim() || (detailTarget.partsCostMinor ?? 0) > 0" class="sub muted small" data-legacy-parts-cost-warning>
+              توجد تكلفة أو ملاحظة قطع قديمة غير مرتبطة بحركة مخزون. أوقفنا الصرف الجديد لهذه التذكرة حتى يراجع المدير التكلفة القديمة، كي لا تختفي أو تُجمع مرتين.
+            </p>
+            <p v-else-if="repairPartProductOptions.length === 0" class="sub muted small" data-no-eligible-repair-parts>
+              لا توجد قطع كمية مؤهلة للصرف. المنتجات المسجلة برقم IMEI مستبعدة مؤقتًا، وكذلك القطع التي لا يتوفر منها رصيد.
+            </p>
+            <label class="field">
+              <span class="lbl">ابحث عن قطعة كمية من المخزون</span>
+              <input
+                v-model="repairPartProductQuery"
+                type="search"
+                class="input"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-controls="repair-part-product-options"
+                :aria-expanded="repairPartListOpen"
+                :aria-activedescendant="repairPartListOpen && matchingRepairPartProducts[activeRepairPartOption] ? `repair-part-option-${activeRepairPartOption}` : undefined"
+                data-repair-part-product-query
+                @focus="repairPartListOpen = true"
+                @input="selectedRepairPartProduct = null; activeRepairPartOption = 0; repairPartListOpen = true"
+                @keydown="handleRepairPartQueryKeydown"
+              />
+            </label>
+            <div v-if="repairPartListOpen && matchingRepairPartProducts.length" id="repair-part-product-options" role="listbox" class="list">
+              <button
+                v-for="(product, index) in matchingRepairPartProducts"
+                :key="product.id"
+                :id="`repair-part-option-${index}`"
+                type="button"
+                role="option"
+                :aria-selected="selectedRepairPartProduct?.id === product.id"
+                class="list-item"
+                @click="chooseRepairPartProduct(product)"
+              >{{ product.name }}</button>
+            </div>
+            <button type="button" class="btn sm" data-issue-repair-part :disabled="repairPartSubmitting || !selectedRepairPartProduct || Boolean(detailTarget.partName?.trim()) || (detailTarget.partsCostMinor ?? 0) > 0" @click="saveRepairPartIssue">
+              {{ repairPartSubmitting ? 'جارٍ التسجيل...' : 'صرف وحدة للتذكرة' }}
+            </button>
+          </template>
+
+          <p v-if="!detailPartIssues.length && detailTarget.status === 'cancelled'" class="sub muted small">لا توجد حركات صرف مرتبطة بهذه التذكرة. أي تكلفة نصية سابقة لا تثبت مصير القطع وتبقى خارج صافي التقرير.</p>
+          <p v-else-if="!detailPartIssues.length" class="sub muted small">لا توجد وحدات مصروفة من المخزون لهذه التذكرة.</p>
+          <div v-for="issue in detailPartIssues" :key="issue.id" class="list-item" data-repair-part-issue>
+            <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+              <strong>{{ issue.productName }}</strong>
+              <span v-if="canSeeCost">تكلفة الوحدة: {{ money(issue.unitCostMinor) }}</span>
+              <span v-if="issue.disposition">{{ issue.disposition }}</span>
+              <span v-else-if="detailTarget.status === 'cancelled'">تسوية مطلوبة</span>
+              <span v-else>مصروفة</span>
+            </div>
+            <p v-if="issue.evidence" class="sub small">الدليل: {{ issue.evidence }}</p>
+            <div v-if="detailTarget.status === 'cancelled' && !issue.disposition" class="row" style="gap: 8px; flex-wrap: wrap">
+              <button type="button" class="btn sm" :disabled="repairPartSubmitting" @click="saveRepairPartDisposition(issue, 'sellable_return')">سليمة، إرجاع للمخزون</button>
+              <button type="button" class="btn sm" :disabled="repairPartSubmitting" @click="saveRepairPartDisposition(issue, 'damaged')">تالفة، تسجيل خسارة</button>
+              <button type="button" class="btn sm" :disabled="repairPartSubmitting" @click="saveRepairPartDisposition(issue, 'consumed')">مستهلكة أو مركبة</button>
+            </div>
+          </div>
+          <label v-if="detailTarget.status === 'cancelled' && detailPartIssues.some((issue) => !issue.disposition)" class="field">
+            <span class="lbl">الدليل الذي راجعه المالك لكل عملية تسوية *</span>
+            <input v-model="repairPartEvidence" type="text" class="input" maxlength="1000" data-repair-part-evidence />
+          </label>
+        </section>
+
+        <label v-if="detailTarget.status !== 'cancelled'" class="field">
           <span class="lbl">ملاحظات الفحص</span>
           <input
             v-model="detailNote"
@@ -1623,6 +2098,7 @@ onMounted(async () => {
 
       <template #foot>
         <button
+          v-if="detailTarget.status !== 'cancelled'"
           type="button"
           class="btn danger ghost"
           :disabled="detailSubmitting"
@@ -1633,6 +2109,7 @@ onMounted(async () => {
         </button>
         <div style="flex: 1"></div>
         <button
+          v-if="detailTarget.status !== 'cancelled'"
           type="button"
           class="btn sm"
           @click="
@@ -1644,6 +2121,7 @@ onMounted(async () => {
           سلّم وحصّل...
         </button>
         <button
+          v-if="detailTarget.status !== 'cancelled'"
           type="button"
           class="btn primary"
           :disabled="detailSubmitting"
