@@ -17,7 +17,7 @@ on:
   push:
     # This session uses the read-only rust-verification workflow instead.
     # Remove this exception before any eventual promotion to main.
-    branches: ['main', 'arena/**', '!arena/a4478358-system-sales']
+    branches: ['main', 'arena/**', '!arena/a4478358-system-sales', '!arena/verify-*']
   pull_request:
   workflow_dispatch:
 
@@ -26,7 +26,7 @@ concurrency:
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   # The compiler pinned in rust-toolchain.toml. Set here so rustup does not
@@ -94,7 +94,7 @@ jobs:
 
   windows:
     name: Windows (cargo test + installer)
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]')
+    if: (!startsWith(github.ref_name, 'arena/verify-') && !startsWith(github.head_ref, 'arena/verify-') && !startsWith(github.base_ref, 'arena/verify-') && github.ref_name != 'arena/a4478358-system-sales' && github.head_ref != 'arena/a4478358-system-sales' && github.base_ref != 'arena/a4478358-system-sales') && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]'))
     runs-on: windows-2022
     timeout-minutes: 90
     env:
@@ -137,7 +137,7 @@ jobs:
 
   android:
     name: Android (APK aarch64)
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[android]') || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]')
+    if: (!startsWith(github.ref_name, 'arena/verify-') && !startsWith(github.head_ref, 'arena/verify-') && !startsWith(github.base_ref, 'arena/verify-') && github.ref_name != 'arena/a4478358-system-sales' && github.head_ref != 'arena/a4478358-system-sales' && github.base_ref != 'arena/a4478358-system-sales') && (github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[android]') || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -201,10 +201,12 @@ jobs:
 
   release:
     name: Publish Latest Release (.exe + .apk)
+    permissions:
+      contents: write
     needs: [windows, android]
     # Both halves, or nothing: uploading a fresh APK beside yesterday's installer
     # would publish a pair that never existed together.
-    if: always() && needs.windows.result == 'success' && needs.android.result == 'success'
+    if: always() && (!startsWith(github.ref_name, 'arena/verify-') && !startsWith(github.head_ref, 'arena/verify-') && !startsWith(github.base_ref, 'arena/verify-') && github.ref_name != 'arena/a4478358-system-sales' && github.head_ref != 'arena/a4478358-system-sales' && github.base_ref != 'arena/a4478358-system-sales') && needs.windows.result == 'success' && needs.android.result == 'success'
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:

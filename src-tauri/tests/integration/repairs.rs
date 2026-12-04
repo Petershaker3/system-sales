@@ -958,3 +958,248 @@ async fn undated_cancellation_is_excluded_until_owner_records_its_date() {
     let manager_id = manager_uid.as_str();
     assert_eq!(detail["approved_by"].as_str(), Some(manager_id.as_str()));
 }
+
+#[tokio::test]
+async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without_changing_stock() {
+    let (pool, tokens, manager_uid, seller_uid, product_id) = setup_shop_for_repairs().await;
+    session::reauthenticate(&pool, tokens.as_ref(), PASSWORD)
+        .await
+        .expect("reauthenticate manager");
+    let manager_session = session::resolve(&pool, tokens.as_ref())
+        .await
+        .expect("resolve manager session");
+    pin::set_own_pin(&pool, &manager_session, None, OWNER_PIN)
+        .await
+        .expect("set primary owner PIN");
+    let acting_manager_uid = users::create_user(
+        &pool,
+        &manager_session,
+        "Omar",
+        "omar",
+        Role::Manager,
+        PASSWORD,
+    )
+    .await
+    .expect("create second manager");
+    assert_ne!(acting_manager_uid, manager_uid);
+
+    let legacy_cancelled = repair_service::create_repair(
+        &pool,
+        tokens.as_ref(),
+        CreateRepairInput {
+            service_kind: "hardware".into(),
+            customer_name: "".into(),
+            customer_phone: "".into(),
+            device_name: "legacy device".into(),
+            imei: None,
+            device_lock: None,
+            issue: "screen".into(),
+            accessories: None,
+            due_label: None,
+            estimated_price_minor: 200,
+            parts_cost_minor: Some(50),
+            part_name: Some("legacy part entry".into()),
+            part_supplier: None,
+            deposit_minor: 0,
+            pay_method: Some("cash".into()),
+            pay_wallet_id: None,
+            technician_name: None,
+            warranty_days: None,
+            note: None,
+            deliver_now: false,
+        },
+    )
+    .await
+    .expect("create legacy repair ticket");
+    owner_approves(&pool, tokens.as_ref()).await;
+    repair_service::cancel_repair(&pool, tokens.as_ref(), &legacy_cancelled.id, Some("cancelled"))
+        .await
+        .expect("cancel legacy repair");
+
+    let stock_before: i64 = sqlx::query_scalar("SELECT quantity FROM stock_levels WHERE product_id = ?1")
+        .bind(&product_id)
+        .fetch_one(&pool)
+        .await
+        .expect("stock before");
+    let movements_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements")
+        .fetch_one(&pool)
+        .await
+        .expect("movements before");
+
+    let before_overview = repair_service::repairs_overview(&pool, tokens.as_ref(), None, None)
+        .await
+        .expect("overview before legacy acknowledgement");
+    assert_eq!(
+        before_overview.hardware.net_profit_minor, None,
+        "unreviewed legacy parts cost on cancelled ticket keeps overview uncertain"
+    );
+
+    // 1. Seller cannot attest legacy repair parts.
+    auth::login(&pool, tokens.as_ref(), seller_uid, PASSWORD)
+        .await
+        .expect("seller login");
+    let seller_err = repair_service::acknowledge_legacy_repair_parts_used(
+        &pool,
+        tokens.as_ref(),
+        &legacy_cancelled.id,
+    )
+    .await
+    .expect_err("seller must be denied");
+    assert_eq!(seller_err.code(), "PERMISSION_DENIED");
+
+    // 2. A different acting manager requires step-up owner approval and rolls back if audit append fails.
+    auth::login(&pool, tokens.as_ref(), acting_manager_uid, PASSWORD)
+        .await
+        .expect("acting manager login");
+    assert!(
+        repair_service::acknowledge_legacy_repair_parts_used(
+            &pool,
+            tokens.as_ref(),
+            &legacy_cancelled.id,
+        )
+        .await
+        .is_err(),
+        "step-up approval is required before acknowledging legacy parts"
+    );
+
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("primary owner approves acting manager");
+    sqlx::query(
+        "CREATE TRIGGER reject_legacy_part_ack_audit BEFORE INSERT ON audit_events
+         WHEN NEW.event_type = 'repair_legacy_parts_used_acknowledged'
+         BEGIN SELECT RAISE(ABORT, 'test'); END",
+    )
+    .execute(&pool)
+    .await
+    .expect("inject audit failure");
+    assert!(
+        repair_service::acknowledge_legacy_repair_parts_used(
+            &pool,
+            tokens.as_ref(),
+            &legacy_cancelled.id,
+        )
+        .await
+        .is_err(),
+        "review must roll back when audit append fails"
+    );
+    sqlx::query("DROP TRIGGER reject_legacy_part_ack_audit")
+        .execute(&pool)
+        .await
+        .expect("drop audit failure trigger");
+    let count_after_rollback: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM repair_legacy_part_reviews WHERE repair_id = ?1",
+    )
+    .bind(&legacy_cancelled.id)
+    .fetch_one(&pool)
+    .await
+    .expect("count after rollback");
+    assert_eq!(count_after_rollback, 0);
+
+    // 3. Valid attestation stores distinct actor_id (acting manager) and approved_by (approving owner).
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("primary owner re-approves acting manager");
+    repair_service::acknowledge_legacy_repair_parts_used(
+        &pool,
+        tokens.as_ref(),
+        &legacy_cancelled.id,
+    )
+    .await
+    .expect("acting manager acknowledges legacy repair parts used");
+
+    let review_row: (String, String, String) = sqlx::query_as(
+        "SELECT review_kind, actor_id, approved_by
+         FROM repair_legacy_part_reviews WHERE repair_id = ?1",
+    )
+    .bind(&legacy_cancelled.id)
+    .fetch_one(&pool)
+    .await
+    .expect("read attestation row");
+    assert_eq!(
+        review_row,
+        (
+            "used_acknowledged".into(),
+            acting_manager_uid.as_str().to_owned(),
+            manager_uid.as_str().to_owned(),
+        )
+    );
+    assert_ne!(review_row.1, review_row.2);
+
+    let (audit_actor_id, audit_detail_json): (String, String) = sqlx::query_as(
+        "SELECT user_id, detail FROM audit_events
+         WHERE event_type = 'repair_legacy_parts_used_acknowledged'
+           AND json_extract(detail, '$.repair_id') = ?1",
+    )
+    .bind(&legacy_cancelled.id)
+    .fetch_one(&pool)
+    .await
+    .expect("read attestation audit event");
+    assert_eq!(audit_actor_id, acting_manager_uid.as_str());
+    let audit_detail: serde_json::Value =
+        serde_json::from_str(&audit_detail_json).expect("parse audit detail");
+    assert_eq!(audit_detail["recorded_parts_cost_minor"].as_i64(), Some(50));
+    assert_eq!(audit_detail["inventory_changed"].as_bool(), Some(false));
+    assert_eq!(
+        audit_detail["approved_by"].as_str(),
+        Some(manager_uid.as_str())
+    );
+
+    let raw_ticket: (i64, Option<String>) = sqlx::query_as(
+        "SELECT parts_cost_minor, cancelled_parts_status FROM repairs WHERE id = ?1",
+    )
+    .bind(&legacy_cancelled.id)
+    .fetch_one(&pool)
+    .await
+    .expect("read raw ticket");
+    assert_eq!(raw_ticket, (50, None), "raw ticket columns remain untouched on disk");
+
+    let stock_after: i64 = sqlx::query_scalar("SELECT quantity FROM stock_levels WHERE product_id = ?1")
+        .bind(&product_id)
+        .fetch_one(&pool)
+        .await
+        .expect("stock after");
+    let movements_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements")
+        .fetch_one(&pool)
+        .await
+        .expect("movements after");
+    assert_eq!(stock_after, stock_before, "stock_levels must remain untouched");
+    assert_eq!(movements_after, movements_before, "stock_movements must remain untouched");
+
+    let after_overview = repair_service::repairs_overview(&pool, tokens.as_ref(), None, None)
+        .await
+        .expect("overview after legacy acknowledgement");
+    assert_eq!(after_overview.hardware.parts_cost_minor, Some(50));
+    assert_eq!(after_overview.hardware.net_profit_minor, Some(-50));
+
+    // 4. Duplicate acknowledgement is rejected even with fresh owner approval.
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("fresh owner approval for duplicate check");
+    assert!(
+        repair_service::acknowledge_legacy_repair_parts_used(
+            &pool,
+            tokens.as_ref(),
+            &legacy_cancelled.id,
+        )
+        .await
+        .is_err(),
+        "duplicate attestation must be rejected"
+    );
+
+    // 5. Append-only database triggers reject UPDATE/DELETE on the recorded attestation.
+    assert!(
+        sqlx::query("UPDATE repair_legacy_part_reviews SET evidence = 'x' WHERE repair_id = ?1")
+            .bind(&legacy_cancelled.id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+    assert!(
+        sqlx::query("DELETE FROM repair_legacy_part_reviews WHERE repair_id = ?1")
+            .bind(&legacy_cancelled.id)
+            .execute(&pool)
+            .await
+            .is_err()
+    );
+}

@@ -1,15 +1,77 @@
-# Non-publication verification for the active recovery branch only.
+# Non-publication verification for the active recovery and isolated verification branches only.
 # No release, tag, artifact upload, or repository write permissions.
 name: Rust verification (no release)
 on:
   push:
-    branches: ['arena/a4478358-system-sales']
+    branches: ['arena/a4478358-system-sales', 'arena/verify-*']
 permissions:
   contents: read
 jobs:
+  windows:
+    name: Windows verification (cargo check + tests, no release)
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.1'
+    steps:
+      - uses: actions/checkout@v5
+      - name: Verify checked-out file SHA-256 digests
+        shell: bash
+        run: |
+          git rev-parse HEAD
+          sha256sum \
+            .github/workflows/ci.yml \
+            .github/workflows/rust-verification.yml \
+            src-tauri/src/data/migrations/0058_repair_legacy_part_attestations.sql \
+            src-tauri/tests/integration/migration_backward_compat.rs \
+            src-tauri/tests/integration/repairs.rs
+      - name: Install pinned Rust
+        shell: bash
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+      - uses: actions/setup-node@v5
+        with:
+          node-version: 22
+          cache: npm
+      - name: Frontend assets (Tauri embeds dist/)
+        run: npm ci && npm run build
+      - name: Note default Windows ignored tests
+        shell: bash
+        run: |
+          echo "::notice::Windows runner executes all non-ignored Rust/SQLx tests including #[cfg(windows)] compilation; 3 #[ignore] OS Credential Manager tests in src-tauri/tests/integration/windows_credential.rs stay ignored unless run with --ignored."
+      - name: Rust check all targets (Windows)
+        working-directory: src-tauri
+        shell: bash
+        run: cargo check --locked --all-targets
+      - name: Targeted 0058 and migration tests (Windows)
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          cargo test --locked --test integration schema_probe:: -- --nocapture
+          cargo test --locked --test integration migration_backward_compat:: -- --nocapture
+          cargo test --locked --test integration repairs:: -- --nocapture
+      - name: Full Rust and SQLx suite (Windows)
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          set +e
+          cargo test --locked --no-fail-fast 2>&1 | tee "$RUNNER_TEMP/cargo-windows-output.log"
+          status=${PIPESTATUS[0]}
+          if [ "$status" -ne 0 ]; then
+            details=$(grep -E 'panicked at|assertion|left:|right:|error\[|^error:|^---- .* stdout ----|^test result: FAILED|Database\(' "$RUNNER_TEMP/cargo-windows-output.log" | tail -35 | tr '\n' '|')
+            printf '::error::%s\n' "${details//'%'/'%25'}"
+          fi
+          exit "$status"
+
   rust:
+    name: Ubuntu Rust verification (after Windows, no release)
+    needs: [windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: '1.98.1'
     steps:
       - uses: actions/checkout@v5
       - name: Install native dependencies
@@ -19,17 +81,30 @@ jobs:
       - name: Install pinned Rust
         run: |
           rustup toolchain install 1.98.1 --profile minimal --no-self-update
-          rustup run 1.98.1 rustc --version
-          rustup run 1.98.1 cargo --version
+          rustc --version
+          cargo --version
       - uses: actions/setup-node@v5
         with:
           node-version: 22
           cache: npm
       - run: npm ci && npm run build
-      - name: Rust and SQLx integration tests
+      - name: Record Linux-excluded Windows tests and gates
+        shell: bash
+        run: |
+          echo "::notice::Linux runner (ubuntu-24.04) skips Windows-only test suite src-tauri/tests/integration/windows_credential.rs (#![cfg(windows)] with 3 #[ignore] tests) and #[cfg(windows)] runtime branches in shell.rs, auto.rs, and secure_store.rs."
+      - name: Rust check all targets (Linux)
         working-directory: src-tauri
-        env:
-          RUSTUP_TOOLCHAIN: '1.98.1'
+        shell: bash
+        run: cargo check --locked --all-targets
+      - name: Targeted 0058 and migration tests (Linux)
+        working-directory: src-tauri
+        shell: bash
+        run: |
+          cargo test --locked --test integration schema_probe:: -- --nocapture
+          cargo test --locked --test integration migration_backward_compat:: -- --nocapture
+          cargo test --locked --test integration repairs:: -- --nocapture
+      - name: Full Rust and SQLx suite (Linux)
+        working-directory: src-tauri
         shell: bash
         run: |
           set +e
