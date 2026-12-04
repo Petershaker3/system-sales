@@ -2074,7 +2074,7 @@ pub async fn reconcile_stock_count(
                     document_id: None,
                     document_ref: None,
                     purchase_date: None,
-                    note: Some(clean_reason.to_owned()),
+                    note: None,
                 },
             )
             .await
@@ -2149,7 +2149,7 @@ pub async fn reconcile_stock_count(
                     document_id: None,
                     document_ref: None,
                     purchase_date: None,
-                    note: Some(clean_reason.to_owned()),
+                    note: None,
                 },
             )
             .await
