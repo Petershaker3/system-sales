@@ -1140,9 +1140,10 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
         serde_json::from_str(&audit_detail_json).expect("parse audit detail");
     assert_eq!(audit_detail["recorded_parts_cost_minor"].as_i64(), Some(50));
     assert_eq!(audit_detail["inventory_changed"].as_bool(), Some(false));
+    let manager_id = manager_uid.as_str();
     assert_eq!(
         audit_detail["approved_by"].as_str(),
-        Some(manager_uid.as_str())
+        Some(manager_id.as_str())
     );
 
     let raw_ticket: (i64, Option<String>) = sqlx::query_as(
