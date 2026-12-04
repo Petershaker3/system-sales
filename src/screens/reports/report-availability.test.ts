@@ -1,0 +1,167 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { recordedDayNet } from './report-availability.ts';
+
+test('recorded net distinguishes a real zero from missing, invalid or unsafe amounts', () => {
+  assert.equal(recordedDayNet([0, 95000, 25000, 0, 0]), 120000);
+  assert.equal(recordedDayNet([0, 0, 0, 0, 0]), 0);
+  assert.equal(recordedDayNet([100, null, 0]), null);
+  assert.equal(recordedDayNet([100, Number.NaN]), null);
+  assert.equal(recordedDayNet([Number.MAX_SAFE_INTEGER, 1]), null);
+});
+import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportWindowHasReversals, salesEventProfit, type ReportAvailabilityInput } from './report-availability.ts';
+const ok: ReportAvailabilityInput = { base: 'ready', auxiliary: 'ready', historyLength: 0, historyLimit: 5000, salesCostsAvailable: true, hasReturnsOrCancellations: false, repairHardwareProfit: 0, repairSoftwareProfit: 0 };
+test('real zero values remain valid', () => assert.equal(reportAvailability(ok), 'ready'));
+test('failed, missing and redacted data cannot be trusted as zero', () => {
+  for (const changes of [{ base: 'failed' as const }, { auxiliary: 'failed' as const }, { salesCostsAvailable: false }, { repairHardwareProfit: null }, { repairSoftwareProfit: undefined }]) {
+    assert.equal(reportAvailability({ ...ok, ...changes }), 'incomplete');
+  }
+});
+test('an at-limit history may be truncated and is not a complete report', () => {
+  assert.equal(reportAvailability({ ...ok, historyLength: 4999 }), 'ready');
+  assert.equal(reportAvailability({ ...ok, historyLength: 5000 }), 'incomplete');
+});
+test('in-flight requests do not show stale results', () => {
+  assert.equal(reportAvailability({ ...ok, base: 'loading' }), 'loading');
+  assert.equal(reportAvailability({ ...ok, auxiliary: 'loading' }), 'loading');
+});
+
+test('a rejected source retains its identity and original error', async () => {
+  const { reportSource, sourceErrorParts } = await import('./report-availability.ts');
+  const reason = { code: 'LOCAL_STORAGE_UNAVAILABLE' };
+  await assert.rejects(reportSource('المحافظ', Promise.reject(reason)), err => {
+    assert.deepEqual(sourceErrorParts(err), { source: 'المحافظ', cause: reason });
+    return true;
+  });
+});
+
+test('dated return and cancellation totals warn without hiding available report details', () => {
+  const input = { ...ok, hasReturnsOrCancellations: true };
+  assert.equal(reportAvailability(input), 'incomplete');
+  assert.equal(reportDetailsAvailability(input), 'ready');
+  assert.deepEqual(reportAvailabilityIssues(input), ['sales_reversals']);
+});
+
+test('unrelated history does not block, but a changed sale in the report window does', () => {
+  const window = { from: 100, to: 200 };
+  const sale = { occurredAt: 201, isCancelled: true, alreadyRefundedMinor: 10, returnCount: 1 };
+  assert.equal(affectedHistoryInWindow([sale], window), false);
+  // A later cancellation can change the representation of an earlier sale.
+  assert.equal(affectedHistoryInWindow([{ ...sale, occurredAt: 100 }], window), true);
+  assert.equal(affectedHistoryInWindow([{ ...sale, occurredAt: 200 }], window), false);
+  assert.equal(affectedHistoryInWindow([{ ...sale, returnCount: null }], window), false);
+  assert.equal(missingHistoryEvidenceInWindow([{ ...sale, occurredAt: 100, returnCount: null }], window), true);
+  assert.equal(reportDetailsAvailability({ ...ok, hasIncompleteHistoryEvidence: true }), 'incomplete');
+});
+
+test('return and cancellation events use actual half-open event times', async () => {
+  const events = [{ at: 99, kind: 'return' }, { at: 200, kind: 'cancel' }];
+  const load = async (from: number, to: number) => ({
+    returnCount: events.filter(e => e.kind === 'return' && e.at >= from && e.at < to).length,
+    cancellationCount: events.filter(e => e.kind === 'cancel' && e.at >= from && e.at < to).length,
+  });
+  assert.equal(await reportWindowHasReversals({ from: 100, to: 200 }, load), false);
+  assert.equal(await reportWindowHasReversals({ from: 200, to: 300 }, load), true);
+  assert.equal(await reportWindowHasReversals({ from: 0, to: 100 }, load), true);
+});
+
+test('missing event evidence stays unavailable, not zero', async () => {
+  await assert.rejects(reportWindowHasReversals({ from: 1, to: 2 }, async () => { throw new Error('offline'); }));
+  await assert.rejects(reportWindowHasReversals({ from: 1, to: 2 }, async () => ({ returnCount: NaN, cancellationCount: 0 })));
+  assert.equal(reportAvailability({ ...ok, auxiliary: 'failed' }), 'incomplete');
+  assert.equal(reportAvailability({ ...ok, historyLength: 5000 }), 'incomplete');
+});
+
+test('incomplete report lists each concrete blocker instead of a generic cause', () => {
+  assert.deepEqual(reportAvailabilityIssues({ ...ok, hasReturnsOrCancellations: true }), ['sales_reversals']);
+  assert.deepEqual(reportAvailabilityIssues({
+    ...ok,
+    base: 'failed',
+    historyLength: 5000,
+    salesCostsAvailable: false,
+    hasReturnsOrCancellations: true,
+    repairSoftwareProfit: null,
+  }), ['base_failed', 'history_limit', 'sales_costs_missing', 'sales_reversals', 'repair_profit_missing']);
+});
+
+test('sales event gross profit reverses cancellation revenue and cost', () => {
+  assert.deepEqual(salesEventProfit({
+    saleTotalMinor: 22_714_500,
+    saleCostMinor: 15_393_564,
+    refundMinor: 0,
+    intactCostMinor: 0,
+    cancellationCount: 10,
+    cancelledTotalMinor: 1_593_000,
+    cancelledCostMinor: 122_520,
+  }), { netSalesMinor: 21_121_500, grossProfitMinor: 5_850_456 });
+});
+
+test('only intact returns restore cost and invalid event totals stay unavailable', () => {
+  assert.deepEqual(salesEventProfit({
+    saleTotalMinor: 10_000,
+    saleCostMinor: 6_000,
+    refundMinor: 3_000,
+    intactCostMinor: 1_200,
+    cancellationCount: 0,
+    cancelledTotalMinor: 0,
+    cancelledCostMinor: 0,
+  }), { netSalesMinor: 7_000, grossProfitMinor: 2_200 });
+  assert.equal(salesEventProfit({
+    saleTotalMinor: 10_000,
+    saleCostMinor: 6_000,
+    refundMinor: 3_000,
+    intactCostMinor: 1_200,
+    cancellationCount: 0,
+    cancelledTotalMinor: 0,
+    cancelledCostMinor: Number.MAX_SAFE_INTEGER + 1,
+  }), null);
+});
+
+test('wallet commissions follow operation and void event dates', async () => {
+  const { walletFeesInWindow } = await import('./report-availability.ts');
+  const events = [
+    { feeMinor: 500, createdAt: 100, voidedAt: 250 },
+    { feeMinor: 300, createdAt: 150, voidedAt: null },
+  ];
+  assert.equal(walletFeesInWindow(events, 100, 200), 800);
+  assert.equal(walletFeesInWindow(events, 200, 300), -500);
+  assert.equal(walletFeesInWindow(events, 250, 300), -500);
+  assert.equal(walletFeesInWindow([{ feeMinor: 400, createdAt: 100, voidedAt: 150 }], 100, 200), 0);
+  assert.equal(walletFeesInWindow([{ feeMinor: 400, createdAt: 100, voidedAt: 200 }], 100, 200), 400);
+  assert.equal(walletFeesInWindow([{ feeMinor: -1, createdAt: 100, voidedAt: null }], 100, 200), null);
+  assert.equal(walletFeesInWindow(events, 200, 200), null);
+});
+
+test('sales event profit handles damaged returns, negative day net, and invalid counts', () => {
+  // Damaged return refunds revenue without restoring cost to inventory
+  assert.deepEqual(salesEventProfit({
+    saleTotalMinor: 10_000,
+    saleCostMinor: 6_000,
+    refundMinor: 10_000,
+    intactCostMinor: 0,
+    cancellationCount: 0,
+    cancelledTotalMinor: 0,
+    cancelledCostMinor: 0,
+  }), { netSalesMinor: 0, grossProfitMinor: -6_000 });
+
+  // Return/cancellation on a day with zero new sales yields negative net sales
+  assert.deepEqual(salesEventProfit({
+    saleTotalMinor: 0,
+    saleCostMinor: 0,
+    refundMinor: 10_000,
+    intactCostMinor: 6_000,
+    cancellationCount: 0,
+    cancelledTotalMinor: 0,
+    cancelledCostMinor: 0,
+  }), { netSalesMinor: -10_000, grossProfitMinor: -4_000 });
+
+  assert.equal(salesEventProfit({
+    saleTotalMinor: -1,
+    saleCostMinor: 0,
+    refundMinor: 0,
+    intactCostMinor: 0,
+    cancellationCount: 0,
+    cancelledTotalMinor: 0,
+    cancelledCostMinor: 0,
+  }), null);
+});
