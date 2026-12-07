@@ -3,54 +3,44 @@
 Offline-first point-of-sale for a mobile-phone shop: Tauri 2 + Vue 3 + Rust + SQLite.
 
 > **Repository and branch status:** see [`docs/REPOSITORY_STATUS.md`](docs/REPOSITORY_STATUS.md)
-> for the current comparison baseline, candidate branch, verification scope, and readiness limits.
+> for the consolidated `main` status (v1.1.4), archived branches, build profile differences, and production readiness limits.
 
-> **Plan of record (2026-10-16): [`docs/PLAN.md`](docs/PLAN.md)** — decisions in
-> [`ADR-016`](docs/decisions/ADR-016-owner-plan-2026-10-16.md). The **Windows desktop is the
-> point of sale and the single source of truth** (one SQLite database, sells with no internet);
-> the **Android app becomes a companion** over the shop's Wi-Fi with **no database of its own**
-> (live sales, price/stock lookup, camera scanner, photos). Cloud / remote viewing is a later,
-> optional phase. This replaces the earlier "two independent full POS devices, no sync" scope
-> (`ADR-008`, superseded).
+> **Plan of record:** [`docs/PLAN.md`](docs/PLAN.md) — decisions in
+> [`ADR-016`](docs/decisions/ADR-016-owner-plan-2026-10-16.md) through `ADR-060`.
+> The **Windows desktop is the point of sale and the single source of truth**
+> (one SQLite database, sells with no internet); the **Android app** works both
+> standalone and as a **LAN companion** over the shop's Wi-Fi (`ADR-037`, `ADR-042`).
 >
 > **UI reference:** [`docs/ui/mockup-v1/`](docs/ui/mockup-v1/README.md) — download
 > `mockup-offline.html` and double-click it; it runs with no server and no internet.
 >
 > **Try the real app** (installer or browser demo, in Arabic): [`docs/TRY-THE-APP.md`](docs/TRY-THE-APP.md).
 >
-> **Starting a new chat or session?** Read [`HANDOFF_2026-10-17.md`](HANDOFF_2026-10-17.md) first.
->
-> **This README describes the code as it is today.** Pieces the plan replaces are marked
-> **→ plan** below: cash-only sales (→ payments) and the full-POS Android build (→ companion).
-> FIFO and the costing-method switch are already retired (phase 1.3, 2026-10-17; `ADR-002`
-> only), and so are the Pattern step-up and the `recovery` build, replaced by the owner's PIN
-> approval and a recovery code (phase 1.1, 2026-10-17; `ADR-017`). Work order: [`tasks/todo.md`](tasks/todo.md).
+> **Engineering & work tracking:** [`docs/ENGINEERING.md`](docs/ENGINEERING.md), [`tasks/todo.md`](tasks/todo.md), and [`tasks/plan.md`](tasks/plan.md).
 > Archived material and why: [`archive/README.md`](archive/README.md).
 
-> **Status: Identity + Identity lifecycle + Product catalogue + Authority & settings (SP-1) + Inventory & costing (SP-2) slices.**
-> Accounts, sessions, roles, the login flow, password management, user
-> administration, the product identity catalogue, department classification,
-> device settings, PIN sign-in with the lock screen and quick switching, the
-> owner's PIN approval and the owner's recovery code are implemented and tested.
-> **Moving Average costing is implemented**: stock positions, receiving and
-> consumption. FIFO and the costing-method switch, built in SP-2, were retired in
-> phase 1.3 (2026-10-17): every quantity product is Moving Average, and a position
-> recorded under FIFO collapses into an average the first time it is touched.
-> The sales slice is also implemented: atomic invoice + lines + stock + cost +
-> ledger + audit with line-level cost snapshots (`commands/sales.rs`,
-> `migrations/0011`). **Phase 1 has started (2026-10-17):** the approved design is
-> ported (`src/styles/`, `src/shell/`), the desktop sales screen sells cash and
-> quantity products (`src/screens/pos/`, `pos_catalog`), and Settings → الشكل
-> stores the look (`ui.*` keys). Receipt documents and barcode capture are still
-> absent. See [Current scope](#current-scope).
+> **Version `1.1.4` status (consolidated `main`):**
+> All core POS, inventory (moving average + optional IMEI units + variants + images),
+> split/credit/wallet payments, Arabic WhatsApp receipts, shift & drawer cash tracking,
+> repairs & software tickets (with parts issue/disposition & legacy attestation in `0058`),
+> daily/monthly event-period reporting, encrypted `.msb1` backup/restore, and LAN companion
+> flows are implemented across migrations `0001`–`0058`.
 >
-> **Verification status differs by slice, and the difference is deliberate.** The
-> Identity slice is verified on the physical SM-N976N. The Product catalogue and
-> the Authority & settings slice are verified on desktop only; their Android runs
-> are recorded as not done, for reasons that have nothing to do with the slice
-> code. **SP-2 is verified by the reported test suite only — its device
-> verification has not been run, and no Android behaviour is claimed for it.**
-> See [Hardware verification](#hardware-verification).
+> **Readiness boundary:** Automated Rust/SQLx, Python SQLite reconciliation, frontend unit,
+> and headless demo checks exercise synthetic/isolated fixtures. Live shop acceptance
+> requires a parallel working day in the shop with cash drawer and physical stock reconciliation.
+
+## Repository Structure
+
+| Path | Purpose |
+|---|---|
+| `src/` | Vue 3 + TypeScript frontend (`api/`, `components/`, `screens/`, `shell/`, `styles/`, `ui/`, `dev/` browser demo) |
+| `src-tauri/` | Rust + Tauri 2 backend (`domain/`, `data/repositories/`, `data/migrations/0001..0058`, `services/`, `commands/`, `tests/`) |
+| `docs/` | Architecture Decision Records (`decisions/ADR-*`), `PLAN.md`, `ENGINEERING.md`, `REPOSITORY_STATUS.md`, audits, and offline UI mockup |
+| `scripts/` | Build, CI annotation, SQLite reconciliation, and browser smoke verification scripts |
+| `tools/legacy-migration/` | Standalone offline legacy-to-`.msb1` migration helper tool |
+| `tasks/` | Active work log (`todo.md`) and verification plans (`plan.md`) |
+| `archive/` | Read-only historical files moved via `git mv` (see `archive/README.md`) |
 
 ---
 
@@ -101,29 +91,36 @@ Run from the repository root unless noted.
 > `cargo test` does not.
 
 ```bash
-# Rust
+# Rust (run after sourcing MSVC vcvars64.bat on Windows; keep CARGO_TARGET_DIR on E: if C: is tight)
 cd src-tauri
-cargo build --lib                 # compile the library
-cargo check                       # type-check without codegen
-cargo test                        # 606 on CI: 31 lib + 171 unit + 323 integration + 81 architecture
+cargo check --locked --all-targets
+cargo test --locked               # full unit + integration + architecture + lib suites
 cd ..
 
 # Frontend
 npm ci
 npm run typecheck                 # vue-tsc --noEmit, strict
-npm run test:unit                 # node --test on src/**/*.test.ts (pure screen logic, no extra dependency)
+npm run test:unit                 # node --test on src/**/*.test.ts
 npm run build                     # typecheck + vite build -> dist/
+
+# Python SQLite reconciliation (isolated in-memory DBs)
+python scripts/sqlite-reconciliation-test.py
+
+# Desktop Windows release build (CI uses Cargo.toml [profile.release] with fat LTO;
+# on low-RAM Windows hosts, pass --config overrides without editing Cargo.toml):
+# npx tauri build --bundles nsis -- --config 'profile.release.lto=false' --config 'profile.release.codegen-units=16' --config 'profile.release.package.mobile-shop-system.opt-level=1'
 
 # Browser demo: the real screens on an in-memory stand-in for Rust (demo data,
 # password 1234 for every account). Never part of dist/ or of a Tauri build.
 npm run demo                      # vite --mode demo, on 0.0.0.0:5173
-node scripts/demo-smoke.mjs http://127.0.0.1:5173/ /tmp/shots   # 91 browser checks + screenshots
+node scripts/demo-smoke.mjs http://127.0.0.1:5173/ /tmp/shots   # browser checks + screenshots
 
                                   # (borrows docs/ui/mockup-v1/tools: run `npm ci` there once)
 
-# CI (GitHub Actions, .github/workflows/ci.yml): every push runs the frontend
-# checks and `cargo test` on Linux; "[windows]" in the commit message adds the
-# Windows `cargo test` and the NSIS installer as an artifact.
+# CI (GitHub Actions, .github/workflows/ci.yml): every push to main / arena/** runs
+# frontend checks and `cargo test` on Linux; "[windows]" / "[android]" / "[release]"
+# in the commit message runs Windows NSIS / Android APK builds (and publishes on main
+# only with "[release]" or explicit workflow_dispatch publish_release=true).
 scripts/ci-results.sh             # latest run: jobs, test counts, failures (as annotations)
 
 # Android: build a debug APK
@@ -236,15 +233,15 @@ Vue ──▶ commands ──▶ services ──▶ domain ──▶ repositorie
 - `Session` has private fields and no public constructor, so `commands/` cannot
   fabricate one — only `Session::open`, which validates expiry
 
-## Database
+## Database & Migration Process
 
-One database file, owned by the shop desktop — the single source of truth
-(`ADR-016`; the companion phone keeps no database). No cloud. *(Today's build still
-gives each device its own file, per the superseded `ADR-008`; the companion
-arrives in phase 3 of `docs/PLAN.md`.)* Migrations are forward-only; rollback means restore a backup then
-fix forward, not run a `Down` script.
+One SQLite database file (`%LOCALAPPDATA%\com.mshop.system\shop.db`), owned by the shop desktop — the single source of truth (`ADR-016`). Migrations (`0001`–`0058` in `src-tauri/src/data/migrations/`) are **forward-only** and embedded at compile time via SQLx `migrate!`.
 
-Seventeen migrations (`0001`…`0017`), forward-only. Tables:
+- **Never edit applied migrations:** SQLx verifies SHA-384 checksums in `_sqlx_migrations`. `.gitattributes` enforces `*.sql text eol=lf` so line endings never alter migration checksums across Windows/Linux.
+- **Adding a migration:** create the next sequential `00NN_<name>.sql` file, register it in `src-tauri/src/data/migrations/mod.rs`, and update the migration ledger assertions in `products_profile_migration.rs` and `migration_backward_compat.rs`.
+- **Release & rollback procedure:** close the desktop app cleanly so SQLite checkpoints `shop.db-wal`, run a cold verified backup of `%LOCALAPPDATA%\Mobile Shop System` and `%LOCALAPPDATA%\com.mshop.system` (`shop.db*`, `images/`, `backups/`) with SHA-256 + `PRAGMA integrity_check` before running the NSIS installer, and verify `ProductVersion` + SHA-256 after install. Rollback restores the pre-deploy snapshot and restarts cleanly.
+
+Fifty-eight migrations (`0001`–`0058`), forward-only. Core schema foundations (`0001`–`0017`, extended through `0058` for units, split payments, shifts/cash lifecycle, repairs/parts dispositions, wallet provenance, and legacy attestations):
 
 | Table | Migration | Purpose |
 |---|---|---|

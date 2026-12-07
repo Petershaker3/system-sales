@@ -84,3 +84,16 @@ backup-*.msb1
 
 # The delivered backups are the owner's own data: they are handed to him, never committed.
 migration-delivery/*.msb1
+
+# Local databases, build outputs, and Playwright/verification scratch artifacts
+*.db
+*.db-wal
+*.db-shm
+*.exe
+*.apk
+*.msi
+BUILD-INFO-*.txt
+SHA256SUMS-*.txt
+.playwright-mcp/
+playwright-report/
+test-results/

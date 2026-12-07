@@ -15,18 +15,27 @@ name: CI
 
 on:
   push:
-    # This session uses the read-only rust-verification workflow instead.
-    # Remove this exception before any eventual promotion to main.
-    branches: ['main', 'arena/**', '!arena/a4478358-system-sales']
+    branches: ['main', 'arena/**']
   pull_request:
   workflow_dispatch:
+    inputs:
+      build_installers:
+        description: 'Build Windows NSIS installer and Android APK artifacts'
+        required: false
+        type: boolean
+        default: true
+      publish_release:
+        description: 'Publish artifacts to GitHub Release v1.0.0-latest (main only)'
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   # The compiler pinned in rust-toolchain.toml. Set here so rustup does not
@@ -85,6 +94,9 @@ jobs:
           cache: npm
       - name: Frontend assets (Tauri embeds dist/)
         run: npm ci && npm run build
+      - name: cargo check
+        working-directory: src-tauri
+        run: cargo check --locked --all-targets
       - name: cargo test
         working-directory: src-tauri
         run: cargo test --locked --no-fail-fast 2>&1 | tee ../cargo-test.log; exit ${PIPESTATUS[0]}
@@ -94,7 +106,7 @@ jobs:
 
   windows:
     name: Windows (cargo test + installer)
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]')
+    if: (github.event_name == 'workflow_dispatch' && inputs.build_installers) || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]')
     runs-on: windows-2022
     timeout-minutes: 90
     env:
@@ -137,7 +149,7 @@ jobs:
 
   android:
     name: Android (APK aarch64)
-    if: github.event_name == 'workflow_dispatch' || contains(github.event.head_commit.message, '[android]') || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]')
+    if: (github.event_name == 'workflow_dispatch' && inputs.build_installers) || contains(github.event.head_commit.message, '[android]') || contains(github.event.head_commit.message, '[windows]') || contains(github.event.head_commit.message, '[release]')
     runs-on: ubuntu-24.04
     timeout-minutes: 90
     env:
@@ -201,10 +213,13 @@ jobs:
 
   release:
     name: Publish Latest Release (.exe + .apk)
+    permissions:
+      contents: write
     needs: [windows, android]
     # Both halves, or nothing: uploading a fresh APK beside yesterday's installer
-    # would publish a pair that never existed together.
-    if: always() && needs.windows.result == 'success' && needs.android.result == 'success'
+    # would publish a pair that never existed together. Never mutate releases on
+    # non-main branches or unrequested manual test dispatches.
+    if: always() && needs.windows.result == 'success' && needs.android.result == 'success' && github.ref_name == 'main' && ((github.event_name == 'workflow_dispatch' && inputs.publish_release == true) || contains(github.event.head_commit.message, '[release]'))
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     env:

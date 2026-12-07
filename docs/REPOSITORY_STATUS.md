@@ -1,45 +1,26 @@
 # Repository status and branch roles
 
-Checked on 2026-11-26. This page records the repository state for PR #2; branch
-names and commit references are snapshots and must be rechecked before later
-promotion work.
+Updated on 2026-12-07 after consolidating **Mobile Shop System v1.1.4** onto `main`.
 
-## Branches
+## Authoritative Branches
 
-| Role | Branch | Commit | Meaning |
-| --- | --- | --- | --- |
-| GitHub default branch | `main` | `32f5c33df0732d4910ef0c11ae927c413b6cd3cc` | Repository default. It is not the behavioral baseline for this review. |
-| Stable behavioral reference | `arena/03ca3ea8-system-sales` | `8946909f2cc55c8a2eb12836cdccd002a7ea624c` | The user-designated stable version used as the comparison base for PR #2. |
-| Candidate under review | `arena/a4478358-system-sales` | Current head is shown by [PR #2](https://github.com/Petershaker3/system-sales/pull/2). | Candidate changes, including repair-cost accounting, awaiting review. |
+| Role | Branch | Notes |
+| --- | --- | --- |
+| Official default branch | `main` | Consolidated production source for Mobile Shop System v1.1.4 (migrations `0001`–`0058`). |
+| Archived pre-consolidation `main` | `archive/legacy-main-2026-12-07` | Preserves original `main` commit `32f5c33df0732d4910ef0c11ae927c413b6cd3cc` prior to fast-forward promotion. |
+| Archived divergent `cb36c89e` | `archive/cb36c89e-divergent-2026-10-21` | Preserves `3615091315aa7ca601ae8f0d78703e29b6410409` (reconciled in [`2026-11-24-feature-reconciliation.md`](audits/2026-11-24-feature-reconciliation.md)). |
 
-PR #2 compares the candidate directly to the stable behavioral reference. The
-candidate descends from that exact baseline. This makes the intended comparison
-explicit; it does not establish that the candidate is a complete replacement
-for every other branch or that the reference branch is the version installed
-in the shop.
+## Consolidation Summary
 
-Do not infer production state from GitHub's default branch, an `arena/*` branch,
-or this page. Confirm the installed application and its database separately
-before any operational decision. Do not delete or rename other branches as
-part of this review; their unique work has not been fully reconciled.
+- **Baseline promoted:** `arena/a4478358-system-sales` (`6595b33a3e092d74982c305707a7a8ed099ae44f`) is a strict descendant of the previous `main` (`32f5c33`), `review/r1-bundle` (`021f8d4`), `arena/332710ba-system-sales` (`71611b0`), `arena/0c9b90ed-system-sales` (`74ef183`), `arena/674ddf06-system-sales` (`a6d1580`), `arena/d6e5ae21-system-sales` (`1956702`), and `arena/03ca3ea8-system-sales` (`8946909`).
+- **PR #1 & PR #2:** PR #2 merged `arena/a4478358-system-sales` into `arena/03ca3ea8-system-sales` (`682d92d`, identical tree to `6595b33`). Both PR #1's base (`74ef183`) and head (`a6d1580`) are ancestors of `main`.
+- **v1.1.4 Phase C/D & `verify-0058` integration:** All 61 Phase C/D changes (migration `0058`, repair attestation, daily event breakdown, unit editing, UI/RTL updates, and version `1.1.4` metadata) plus the isolated `repairs.rs` attestation integration test from `arena/verify-0058` (`b3fb334`) are consolidated on `main`.
+- **Release package correlation (`Mobile Shop System v1.1.4`):**
+  - `Cargo.toml`, `package.json`, `package-lock.json`, `Cargo.lock`, and `src-tauri/tauri.conf.json` all record version `1.1.4`.
+  - **CI vs local build flags:** `src-tauri/Cargo.toml` keeps `[profile.release]` (`lto = true`, `codegen-units = 1`, `opt-level = 3`, `panic = "abort"`, `strip = true`) for CI and high-memory hosts. Local low-memory Windows release builds (e.g., ~6.9 GB RAM) use `--config` overrides (`lto = false`, `codegen-units = 16`, `package.mobile-shop-system.opt-level = 1`) without editing `Cargo.toml`, producing a slightly larger standalone executable (~15.08 MB vs ~13.08 MB LTO CI build).
+  - Release binaries, installers, and shop databases are **never committed** as source code; SHA-256 manifests (`SHA256SUMS.txt`) and `BUILD-INFO.txt` accompany release packages externally.
 
-## Candidate review and readiness
+## Verification & Operational Boundary
 
-- PR #2 is open and unmerged. Its base is `arena/03ca3ea8-system-sales`; its
-  head is `arena/a4478358-system-sales`.
-- Local verification recorded on the candidate commit: Rust workspace tests,
-  frontend unit tests, and frontend build passed. The non-publishing GitHub
-  Actions workflow passed on the same commit.
-- These checks use test/demo data. The shop's installed application and current
-  database were not inspected or exercised in this review.
-- Financial reports can remain unresolved where historical cancellation cost
-  or payment-source evidence is incomplete. This is deliberate protection
-  against presenting guessed values as confirmed amounts.
-
-**Readiness: candidate for review and isolated testing only. Production use is
-not established by the available evidence.** Keep the PR unmerged until the
-remaining branch reconciliation, representative isolated workflow checks, and
-owner review are complete.
-
-See [the recovery preparation audit](audits/2026-11-24-recovery-preparation.md)
-for the earlier branch reconciliation and its known gaps.
+- Automated frontend, SQLite reconciliation, migration (`0001`–`0058`), and Rust workspace test suites verify synthetic and isolated database behavior.
+- Production deployment remains separate from repository maintenance: live acceptance still requires a parallel working day in the shop with cash drawer and physical stock reconciliation. See [the recovery preparation audit](audits/2026-11-24-recovery-preparation.md) for historical branch reconciliation notes.
