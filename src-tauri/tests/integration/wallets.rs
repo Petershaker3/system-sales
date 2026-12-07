@@ -813,7 +813,20 @@ async fn wallet_cash_operation_and_later_void_are_distinct_shift_events() {
     shift_service::close_shift(&pool, tokens.as_ref(), first.shift.id.as_str(), 110, None).await.expect("close");
     shift_service::configure_drawer(&pool, tokens.as_ref(), "d2", "Second", "cfg2").await.expect("second drawer");
     let second = shift_service::open_shift(&pool, tokens.as_ref(), 110).await.expect("open second");
-    wallet_service::void_wallet_op(&pool, tokens.as_ref(), op.id.as_str(), "reversed").await.expect("void");
+    tokio::time::sleep(std::time::Duration::from_millis(3)).await;
+    let voided = wallet_service::void_wallet_op(&pool, tokens.as_ref(), op.id.as_str(), "reversed").await.expect("void");
+    let created_at = op.created_at.as_millis();
+    let voided_at = voided.voided_at.expect("void timestamp").as_millis();
+    assert!(voided_at > created_at, "test needs separate operation and void event dates");
+    let created_fee_events = wallet_service::report_fee_events(&pool, tokens.as_ref(), created_at, created_at + 1)
+        .await.expect("operation-date report fees");
+    assert_eq!(created_fee_events.len(), 1);
+    assert_eq!(created_fee_events[0].fee_minor, 10);
+    let void_fee_events = wallet_service::report_fee_events(&pool, tokens.as_ref(), voided_at, voided_at + 1)
+        .await.expect("void-date report fees");
+    assert_eq!(void_fee_events.len(), 1);
+    assert_eq!(void_fee_events[0].fee_minor, 10);
+    assert_eq!(void_fee_events[0].voided_at, Some(voided_at));
     let reversal: (String, String, i64) = sqlx::query_as("SELECT shift_id,drawer_id,signed_minor FROM cash_source_postings WHERE source_kind='wallet_void' AND source_id=?1").bind(op.id.as_str()).fetch_one(&pool).await.expect("compensation");
     assert_eq!(reversal, (second.shift.id.as_str().to_owned(), "d2".into(), -110));
     let second_totals = shift_service::current_shift_summary(&pool, tokens.as_ref()).await.expect("second summary").open_shift.expect("open").totals;

@@ -1041,6 +1041,7 @@ pub async fn list_recent_sales_for_return(
     conn: &mut SqliteConnection,
     query: Option<&str>,
     limit: u32,
+    offset: u32,
 ) -> Result<Vec<ReturnableSaleSummaryRow>, sqlx::Error> {
     let clean_q = query.map(str::trim).unwrap_or("");
     let rows = sqlx::query(
@@ -1071,10 +1072,11 @@ pub async fn list_recent_sales_for_return(
                )
            )
          ORDER BY s.occurred_at DESC, s.id DESC
-         LIMIT ?2",
+          LIMIT ?2 OFFSET ?3",
     )
     .bind(clean_q)
     .bind(i64::from(limit))
+    .bind(i64::from(offset))
     .fetch_all(&mut *conn)
     .await?;
 
@@ -1277,6 +1279,58 @@ pub struct FinancialEventTotals {
     pub cancelled_total_minor: i64,
     pub cancelled_cost_minor: i64,
     pub inconsistent_cancellation_count: i64,
+}
+
+/// Traceable, non-fanout rows for exports of sales and reversal activity.
+/// `document`, `line`, `payment`, and `payment_allocation` rows are separate;
+/// consumers must not sum document totals together with their detail rows.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinancialEventDetail {
+    pub event_kind: String,
+    pub detail_kind: String,
+    pub occurred_at: i64,
+    pub event_reference: Option<String>,
+    pub original_reference: Option<String>,
+    pub product_name: Option<String>,
+    pub quantity: Option<i64>,
+    pub amount_minor: Option<i64>,
+    pub cost_minor: Option<i64>,
+    pub damaged_cost_minor: Option<i64>,
+    pub return_condition: Option<String>,
+    pub payment_method: Option<String>,
+    pub payment_amount_minor: Option<i64>,
+    pub linked_product_name: Option<String>,
+    pub product_kind: Option<String>,
+}
+
+pub async fn financial_event_details(
+    conn: &mut SqliteConnection,
+    from_ms: i64,
+    to_ms_exclusive: i64,
+) -> Result<Vec<FinancialEventDetail>, sqlx::Error> {
+    let rows = sqlx::query(include_str!("financial_event_details.sql"))
+        .bind(from_ms)
+        .bind(to_ms_exclusive)
+        .fetch_all(&mut *conn)
+        .await?;
+    rows.into_iter().map(|row| Ok(FinancialEventDetail {
+        event_kind: row.try_get("event_kind")?,
+        detail_kind: row.try_get("detail_kind")?,
+        occurred_at: row.try_get("occurred_at")?,
+        event_reference: row.try_get("event_reference")?,
+        original_reference: row.try_get("original_reference")?,
+        product_name: row.try_get("product_name")?,
+        quantity: row.try_get("quantity")?,
+        amount_minor: row.try_get("amount_minor")?,
+        cost_minor: row.try_get("cost_minor")?,
+        damaged_cost_minor: row.try_get("damaged_cost_minor")?,
+        return_condition: row.try_get("return_condition")?,
+        payment_method: row.try_get("payment_method")?,
+        payment_amount_minor: row.try_get("payment_amount_minor")?,
+        linked_product_name: row.try_get("linked_product_name")?,
+        product_kind: row.try_get("product_kind")?,
+    })).collect()
 }
 
 pub async fn financial_event_totals(

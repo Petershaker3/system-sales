@@ -912,6 +912,39 @@ async fn stock_count_reconciliation_requires_owner_approval_and_retires_missing_
     assert_eq!(outcome.net_quantity_delta, -1);
     assert_eq!(outcome.net_cost_delta_minor, -1_150_000);
 
+    let movement_note: Option<String> = sqlx::query_scalar(
+        "SELECT note FROM stock_movements
+         WHERE product_id = ?1 AND kind = 'adjustment'
+         ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("documented stock adjustment movement");
+    assert_eq!(movement_note, None, "0035 keeps stock_movements.note NULL outside receipts");
+
+    let retired_reason: Option<String> =
+        sqlx::query_scalar("SELECT retired_reason FROM units WHERE id = ?1")
+            .bind(&unit2.id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("retired unit reason");
+    assert_eq!(retired_reason.as_deref(), Some("جرد: جرد دوري للمخزن"));
+
+    let (removed_reason, removed_approver): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT json_extract(detail, '$.reason'), json_extract(detail, '$.approved_by')
+         FROM audit_events
+         WHERE event_type = 'stock_removed'
+           AND json_extract(detail, '$.product') = ?1
+         ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("stock_removed audit event");
+    assert_eq!(removed_reason.as_deref(), Some("جرد دوري للمخزن"));
+    assert!(removed_approver.is_some());
+
     // Remaining position has quantity 1 and exact cost 1,000,000 (IMEI_1).
     let (qty, total_cost): (i64, i64) = sqlx::query_as(
         "SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1",
@@ -928,6 +961,52 @@ async fn stock_count_reconciliation_requires_owner_approval_and_retires_missing_
             .expect("remaining units");
     assert_eq!(remaining_units.len(), 1);
     assert_eq!(remaining_units[0].imei, IMEI_1);
+
+    // Positive stock-count reconciliation (`qty_delta > 0`) also keeps `note = NULL`
+    // while recording the operator's reason and owner approval in `audit_events`.
+    owner_approves(&shop).await;
+    let surplus_items = vec![inventory::StockCountItemInput {
+        product_id: phone_id.clone(),
+        counted_quantity: 2,
+        missing_unit_ids: vec![],
+        unit_cost_minor: None,
+    }];
+    let surplus = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "تسوية زيادة جرد",
+        &surplus_items,
+    )
+    .await
+    .expect("reconcile positive stock count");
+    assert_eq!(surplus.adjusted_products, 1);
+    assert_eq!(surplus.net_quantity_delta, 1);
+    assert_eq!(surplus.net_cost_delta_minor, 1_000_000);
+
+    let (surplus_qty_delta, surplus_note): (i64, Option<String>) = sqlx::query_as(
+        "SELECT quantity_delta, note FROM stock_movements
+         WHERE product_id = ?1 AND kind = 'adjustment'
+         ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("surplus stock adjustment movement");
+    assert_eq!((surplus_qty_delta, surplus_note), (1, None));
+
+    let (added_reason, added_approver): (Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT json_extract(detail, '$.reason'), json_extract(detail, '$.approved_by')
+         FROM audit_events
+         WHERE event_type = 'stock_received'
+           AND json_extract(detail, '$.product') = ?1
+         ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("stock_received audit event");
+    assert_eq!(added_reason.as_deref(), Some("تسوية زيادة جرد"));
+    assert!(added_approver.is_some());
 }
 
 

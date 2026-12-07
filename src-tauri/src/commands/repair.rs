@@ -72,6 +72,7 @@ pub struct RepairPartIssueDto {
     pub repair_id: String,
     pub product_id: String,
     pub product_name: String,
+    pub stock_movement_id: String,
     pub unit_cost_minor: i64,
     pub issued_at: i64,
     pub disposition: Option<String>,
@@ -130,6 +131,7 @@ impl From<crate::data::repositories::repair::RepairPartIssue> for RepairPartIssu
             repair_id: issue.repair_id,
             product_id: issue.product_id,
             product_name: issue.product_name,
+            stock_movement_id: issue.stock_movement_id,
             unit_cost_minor: issue.unit_cost_minor,
             issued_at: issue.issued_at,
             disposition: issue.disposition,
@@ -196,6 +198,9 @@ pub struct RepairKindFinancialBucketDto {
     pub card_collected_minor: i64,
     pub parts_cost_minor: Option<i64>,
     pub net_profit_minor: Option<i64>,
+    pub recorded_parts_cost_minor: Option<i64>,
+    pub recorded_profit_minor: Option<i64>,
+    pub pending_parts_count: i64,
 }
 
 impl From<RepairKindFinancialBucket> for RepairKindFinancialBucketDto {
@@ -218,6 +223,9 @@ impl From<RepairKindFinancialBucket> for RepairKindFinancialBucketDto {
             card_collected_minor: b.card_collected_minor,
             parts_cost_minor: b.parts_cost_minor,
             net_profit_minor: b.net_profit_minor,
+            recorded_parts_cost_minor: b.recorded_parts_cost_minor,
+            recorded_profit_minor: b.recorded_profit_minor,
+            pending_parts_count: b.pending_parts_count,
         }
     }
 }
@@ -234,6 +242,8 @@ pub struct RepairTechnicianSummaryDto {
     pub total_revenue_minor: i64,
     pub parts_cost_minor: Option<i64>,
     pub net_profit_minor: Option<i64>,
+    pub recorded_profit_minor: Option<i64>,
+    pub needs_review: bool,
 }
 
 impl From<RepairTechnicianSummary> for RepairTechnicianSummaryDto {
@@ -248,6 +258,8 @@ impl From<RepairTechnicianSummary> for RepairTechnicianSummaryDto {
             total_revenue_minor: s.total_revenue_minor,
             parts_cost_minor: s.parts_cost_minor,
             net_profit_minor: s.net_profit_minor,
+            recorded_profit_minor: s.recorded_profit_minor,
+            needs_review: s.needs_review,
         }
     }
 }
@@ -362,6 +374,16 @@ pub async fn record_repair_part_disposition(
     Ok(use_cases::record_repair_part_disposition(
         &ctx.pool, ctx.tokens.as_ref(), &issue_id, disposition, &evidence,
     ).await?.into_iter().map(RepairPartIssueDto::from).collect())
+}
+
+#[tauri::command]
+pub async fn acknowledge_legacy_repair_parts_used(
+    ctx: Ctx<'_>,
+    repair_id: String,
+) -> Result<(), RepairCommandError> {
+    Ok(use_cases::acknowledge_legacy_repair_parts_used(
+        &ctx.pool, ctx.tokens.as_ref(), &repair_id,
+    ).await?)
 }
 
 #[tauri::command]

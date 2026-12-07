@@ -251,3 +251,7 @@ pub const REPAIR_PART_DISPOSITIONS: &str = include_str!("0056_repair_part_dispos
 /// Persistent request identities prevent duplicate repair-part stock issues after a retry (0057).
 pub const REPAIR_PART_ISSUE_IDEMPOTENCY: &str =
     include_str!("0057_repair_part_issue_idempotency.sql");
+
+/// Manager attestations for historical repair parts without stock movements (0058).
+pub const REPAIR_LEGACY_PART_ATTESTATIONS: &str =
+    include_str!("0058_repair_legacy_part_attestations.sql");

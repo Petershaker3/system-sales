@@ -26,6 +26,13 @@ pub struct WalletsOverview {
     pub services_window: ServicesWindowTotals,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportWalletFeeEvent {
+    pub fee_minor: i64,
+    pub created_at: i64,
+    pub voided_at: Option<i64>,
+}
+
 /// Input payload for updating a shop wallet's configuration in Settings.
 #[derive(Debug, Clone)]
 pub struct UpdateWalletInput {
@@ -136,6 +143,33 @@ pub async fn wallets_overview(
         ops,
         services_window,
     })
+}
+
+/// Read fee-event dates for the manager report without reusing the wallet
+/// screen's current-only totals. A void is a negative event on `voided_at`.
+pub async fn report_fee_events(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    from_ms: i64,
+    to_ms_exclusive: i64,
+) -> Result<Vec<ReportWalletFeeEvent>, WalletServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    if session.role() != crate::domain::identity::Role::Manager {
+        return Err(DomainError::PermissionDenied.into());
+    }
+    if from_ms >= to_ms_exclusive { return Err(WalletError::ReportPeriodInvalid.into()); }
+    let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+    repo::report_fee_events(&mut conn, from_ms, to_ms_exclusive)
+        .await
+        .map(|events| events.into_iter().map(Into::into).collect())
+        .map_err(|_| DomainError::StorageUnavailable.into())
+}
+
+impl From<repo::ReportWalletFeeEvent> for ReportWalletFeeEvent {
+    fn from(event: repo::ReportWalletFeeEvent) -> Self {
+        Self { fee_minor: event.fee_minor, created_at: event.created_at, voided_at: event.voided_at }
+    }
 }
 
 /// Record a customer wallet operation (`deposit` or `withdraw`) without requiring a customer number (`ADR-016` #27).

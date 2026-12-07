@@ -13,6 +13,7 @@ import {
   repairPartProducts,
   repairDamagedStock,
   recordRepairPartDisposition,
+  acknowledgeLegacyRepairPartsUsed,
   type RepairPartDisposition,
   type RepairPartIssue,
   type RepairPartProduct,
@@ -28,7 +29,7 @@ import { listCustomers, type Customer } from '../../api/customer';
 import { appearance } from '../../ui/appearance';
 import { withOwnerApproval } from '../../shell/approval';
 import { describeError } from '../../api/errors';
-import { money, moneyInputValue, moneyUnitWord } from '../../ui/format';
+import { fmtLong, money, moneyInputValue, moneyUnitWord } from '../../ui/format';
 import WalletNumberChips from '../pos/WalletNumberChips.vue';
 import { openChatUrl } from '../../ui/external';
 import Icon from '../../ui/Icon.vue';
@@ -40,13 +41,15 @@ import {
   filterRepairTickets,
   HARDWARE_QUICK_ISSUES,
   nextKanbanStatus,
+  paginateRepairTickets,
   payMethodLabel,
   REPAIR_ACCESSORIES,
-  REPAIR_DUE_OPTIONS,
   REPAIR_KANBAN_STATUSES,
   REPAIR_PAY_METHODS,
   REPAIR_WARRANTY_OPTIONS,
   repairPeriodRange,
+  repairNamedDayRange,
+  replaceRepairTicket,
   serviceKindLabel,
   SOFTWARE_QUICK_ISSUES,
   type RepairPeriodId,
@@ -86,6 +89,15 @@ const shopName = ref('محل النور للموبايلات');
  * ما تحوّلهاش لـ«النهارده» عشان «تبقى زي الباقي»: ده غلط مقصود، مش سهو.
  */
 const period = ref<RepairPeriodId>('all');
+const selectedRepairDay = ref('');
+function selectedRepairRange() {
+  if (selectedRepairDay.value) {
+    const parts = selectedRepairDay.value.split('-').map(Number);
+    const [year, month, day] = parts;
+    if (year && month && day) return repairNamedDayRange(new Date(year, month - 1, day));
+  }
+  return repairPeriodRange(period.value);
+}
 const kindFilter = ref<'all' | RepairServiceKind>('all');
 const techFilter = ref<string>('all');
 const searchQuery = ref('');
@@ -138,8 +150,11 @@ function onIntakeScan(reading: ScanReading): void {
 const intakeImei = ref('');
 const intakeIssueChips = ref<string[]>([]);
 const intakeIssueNote = ref('');
+const savedIssuePresets = ref<Record<RepairServiceKind, string[]>>({ hardware: [], software: [] });
+const savedIssueDraft = ref('');
 const intakeAccessories = ref<string[]>([]);
-const intakeDue = ref('بكره');
+const intakeDue = ref<'today' | 'tomorrow' | 'custom'>('today');
+const intakeCustomDueDate = ref('');
 const intakeTech = ref('');
 const intakePriceEgp = ref('');
 const intakePartsCostEgp = ref('');
@@ -176,14 +191,20 @@ const detailPartSupplier = ref('');
 const detailNote = ref('');
 const detailSubmitting = ref(false);
 const detailError = ref('');
+const detailReadError = ref('');
 const detailPartIssues = ref<RepairPartIssue[]>([]);
+const detailPartIssuesLoading = ref(false);
+const detailPartIssuesRequestId = ref(0);
+const detailSessionId = ref(0);
 const repairPartProductOptions = ref<RepairPartProduct[]>([]);
 const repairPartProductQuery = ref('');
 const selectedRepairPartProduct = ref<RepairPartProduct | null>(null);
 const repairPartEvidence = ref('');
 const repairPartSubmitting = ref(false);
+const legacyPartsUsedConfirmed = ref(false);
 const repairPartListOpen = ref(false);
 const activeRepairPartOption = ref(0);
+const pendingPartSettlementExpanded = ref(false);
 const cancellationDateTarget = ref<import('../../api/repairs').UndatedRepairCancellation | null>(null);
 const cancellationDateValue = ref('');
 const cancellationDateSubmitting = ref(false);
@@ -222,6 +243,21 @@ const filteredTickets = computed(() =>
     techFilter.value
   )
 );
+const ticketsByStage = computed(() => {
+  const groups: Record<RepairStatusId, RepairTicket[]> = {
+    received: [], diagnosing: [], waiting: [], ready: [], delivered: [], cancelled: [],
+  };
+  for (const ticket of filteredTickets.value) groups[ticket.status].push(ticket);
+  return groups;
+});
+const stageVisibleLimits = ref<Record<RepairStatusId, number>>({
+  received: 15,
+  diagnosing: 15,
+  waiting: 15,
+  ready: 15,
+  delivered: 15,
+  cancelled: 15,
+});
 
 const pendingPartSettlementTickets = computed(() =>
   tickets.value.filter(
@@ -230,7 +266,15 @@ const pendingPartSettlementTickets = computed(() =>
 );
 
 function ticketsInStage(stage: RepairStatusId): RepairTicket[] {
-  return filteredTickets.value.filter((t) => t.status === stage);
+  return paginateRepairTickets(allTicketsInStage(stage), stageVisibleLimits.value[stage]);
+}
+
+function allTicketsInStage(stage: RepairStatusId): RepairTicket[] {
+  return ticketsByStage.value[stage];
+}
+
+function showMoreStageTickets(stage: RepairStatusId): void {
+  stageVisibleLimits.value[stage] += 15;
 }
 
 const knownTechNames = computed(() => {
@@ -246,19 +290,84 @@ const knownTechNames = computed(() => {
   return Array.from(set);
 });
 
-const quickIssueChipsForIntake = computed(() =>
-  intakeKind.value === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES
-);
+const quickIssueChipsForIntake = computed(() => {
+  const defaults = intakeKind.value === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES;
+  return [...new Set([...defaults, ...savedIssuePresets.value[intakeKind.value]])];
+});
+const dueLabelForSubmission = computed(() => {
+  if (intakeDue.value === 'today') return 'النهارده';
+  if (intakeDue.value === 'tomorrow') return 'بكره';
+  return intakeCustomDueDate.value || '';
+});
 
+const defaultIssuePresets: Record<RepairServiceKind, readonly string[]> = {
+  hardware: HARDWARE_QUICK_ISSUES,
+  software: SOFTWARE_QUICK_ISSUES,
+};
+
+function loadSavedIssuePresets(): void {
+  try {
+    const raw = localStorage.getItem('system-sales:repair-issue-presets:v1');
+    if (!raw) return;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return;
+    const value = parsed as Record<string, unknown>;
+    const clean = (kind: RepairServiceKind): string[] =>
+      Array.isArray(value[kind])
+        ? [...new Set((value[kind] as unknown[])
+            .filter((item): item is string => typeof item === 'string')
+            .map((item) => item.trim())
+            .filter((item) => item.length > 0 && item.length <= 80 && !defaultIssuePresets[kind].includes(item)))]
+        : [];
+    savedIssuePresets.value = { hardware: clean('hardware'), software: clean('software') };
+  } catch {
+    savedIssuePresets.value = { hardware: [], software: [] };
+  }
+}
+
+function persistSavedIssuePresets(): void {
+  try {
+    localStorage.setItem('system-sales:repair-issue-presets:v1', JSON.stringify(savedIssuePresets.value));
+  } catch {
+    intakeError.value = 'تعذر حفظ قائمة الأعطال على هذا الجهاز. جرّب مساحة تخزين متاحة ثم أعد المحاولة.';
+  }
+}
+
+function saveIssuePreset(): void {
+  const issue = savedIssueDraft.value.trim();
+  if (!issue || issue.length > 80) {
+    intakeError.value = 'اكتب عطلًا محفوظًا لا يزيد عن 80 حرفًا.';
+    return;
+  }
+  if (quickIssueChipsForIntake.value.includes(issue)) {
+    intakeError.value = 'العطل موجود بالفعل في القائمة.';
+    return;
+  }
+  savedIssuePresets.value[intakeKind.value] = [...savedIssuePresets.value[intakeKind.value], issue];
+  persistSavedIssuePresets();
+  toggleIssueChip(issue);
+  savedIssueDraft.value = '';
+  intakeError.value = '';
+}
+
+function removeIssuePreset(issue: string): void {
+  savedIssuePresets.value[intakeKind.value] = savedIssuePresets.value[intakeKind.value].filter((item) => item !== issue);
+  intakeIssueChips.value = intakeIssueChips.value.filter((item) => item !== issue);
+  persistSavedIssuePresets();
+}
+
+let overviewRequestId = 0;
 async function loadOverview(): Promise<void> {
+  const requestId = ++overviewRequestId;
   loading.value = true;
   errorBanner.value = '';
   try {
-    const range = repairPeriodRange(period.value);
+    const range = selectedRepairRange();
     const [res, damagedEntries] = await Promise.all([
       repairsOverview({ fromTs: range.fromTs, toTs: range.toTs }),
       props.session.role === 'manager' ? repairDamagedStock() : Promise.resolve([]),
     ]);
+    if (requestId !== overviewRequestId) return;
     tickets.value = res.tickets;
     hardwareBucket.value = res.hardware;
     softwareBucket.value = res.software;
@@ -267,9 +376,10 @@ async function loadOverview(): Promise<void> {
     undatedCancellations.value = res.undatedCancellations;
     damagedStockEntries.value = damagedEntries;
   } catch (e) {
+    if (requestId !== overviewRequestId) return;
     errorBanner.value = describeError(e);
   } finally {
-    loading.value = false;
+    if (requestId === overviewRequestId) loading.value = false;
   }
 }
 
@@ -282,6 +392,7 @@ function localDateInput(timestamp: number): string {
 }
 
 async function reviewDamagedStockRepair(entry: RepairDamagedStockEntry): Promise<void> {
+  selectedRepairDay.value = '';
   period.value = 'all';
   kindFilter.value = 'all';
   techFilter.value = 'all';
@@ -327,7 +438,7 @@ async function saveCancellationDate(): Promise<void> {
 }
 
 function applyIntakeLocally(ticket: RepairTicket): void {
-  const range = repairPeriodRange(period.value);
+  const range = selectedRepairRange();
   const isInRange = (at: number | null): boolean => at !== null &&
     (range.fromTs === null || at >= range.fromTs) &&
     (range.toTs === null || at <= range.toTs);
@@ -398,6 +509,7 @@ function applyIntakeLocally(ticket: RepairTicket): void {
 }
 
 async function selectPeriod(next: RepairPeriodId): Promise<void> {
+  selectedRepairDay.value = '';
   period.value = next;
   await loadOverview();
 }
@@ -414,7 +526,8 @@ function openIntakeModal(defaultKind: RepairServiceKind = 'hardware'): void {
   intakeIssueChips.value = [];
   intakeIssueNote.value = '';
   intakeAccessories.value = [];
-  intakeDue.value = defaultKind === 'software' ? 'النهارده' : 'بكره';
+  intakeDue.value = 'today';
+  intakeCustomDueDate.value = '';
   intakeTech.value = '';
   intakePriceEgp.value = '';
   intakePartsCostEgp.value = '0';
@@ -431,7 +544,7 @@ function switchIntakeKind(kind: RepairServiceKind): void {
   intakeKind.value = kind;
   intakeIssueChips.value = [];
   if (kind === 'software') {
-    intakeDue.value = 'النهارده';
+    intakeDue.value = 'today';
     intakeWarrantyDays.value = 0;
   } else {
     intakeDeliverNow.value = false;
@@ -497,6 +610,10 @@ async function submitIntake(): Promise<void> {
         : 'اختار العطل أو اكتب وصف المشكلة.';
     return;
   }
+  if (intakeDue.value === 'custom' && !intakeCustomDueDate.value) {
+    intakeError.value = 'اختار تاريخ التسليم المتوقع.';
+    return;
+  }
 
   const priceMinor = toMinorFromEgpInput(intakePriceEgp.value);
   const partsMinor = toMinorFromEgpInput(intakePartsCostEgp.value);
@@ -519,7 +636,7 @@ async function submitIntake(): Promise<void> {
       deviceLock: intakeLock.value.trim() || null,
       issue: combinedIssue,
       accessories: intakeAccessories.value.join(' + ') || null,
-      dueLabel: intakeDue.value,
+      dueLabel: dueLabelForSubmission.value,
       estimatedPriceMinor: priceMinor,
       partsCostMinor: partsCostForSubmission(canSeeCost.value, partsMinor),
       partName: intakePartName.value.trim() || null,
@@ -555,7 +672,19 @@ async function advanceStage(ticket: RepairTicket): Promise<void> {
       status: next,
     });
     okBanner.value = `اتنقلت تذكرة ${updated.ticketNo} لمرحلة «${REPAIR_KANBAN_STATUSES.find((s) => s.id === next)?.name ?? next}»`;
-    await loadOverview();
+    tickets.value = replaceRepairTicket(tickets.value, updated);
+  } catch (e) {
+    errorBanner.value = describeError(e);
+  }
+}
+
+async function moveTicketToReady(ticket: RepairTicket): Promise<void> {
+  if (ticket.status !== 'received') return;
+  errorBanner.value = '';
+  try {
+    const updated = await updateRepairStatus({ id: ticket.id, status: 'ready' });
+    okBanner.value = `أصبحت التذكرة ${updated.ticketNo} جاهزة للتسليم. لم يتم تسجيل تحصيل أو تسليم.`;
+    tickets.value = replaceRepairTicket(tickets.value, updated);
   } catch (e) {
     errorBanner.value = describeError(e);
   }
@@ -643,7 +772,10 @@ async function submitDeliver(): Promise<void> {
 }
 
 async function openDetailModal(ticket: RepairTicket): Promise<void> {
+  detailSessionId.value += 1;
   detailError.value = '';
+  detailReadError.value = '';
+  repairPartSubmitting.value = false;
   detailTarget.value = ticket;
   detailStatus.value = ticket.status;
   detailTech.value = ticket.technicianName ?? '';
@@ -656,26 +788,52 @@ async function openDetailModal(ticket: RepairTicket): Promise<void> {
   detailPartSupplier.value = ticket.partSupplier ?? '';
   detailNote.value = ticket.note ?? '';
   detailPartIssues.value = [];
+  repairPartProductOptions.value = [];
   repairPartEvidence.value = '';
+  legacyPartsUsedConfirmed.value = false;
   selectedRepairPartProduct.value = null;
   repairPartProductQuery.value = '';
   if (props.session.role === 'manager') {
-    try {
-      const [issues, products] = await Promise.all([
-        repairPartIssues(ticket.id),
-        repairPartProducts(),
-      ]);
-      if (detailTarget.value?.id !== ticket.id) return;
-      detailPartIssues.value = issues;
-      repairPartProductOptions.value = products;
-      if (issues.length > 0) {
-        detailPartsCostEgp.value = moneyInputValue(
-          issues.reduce((total, issue) => total + issue.unitCostMinor, 0),
-        );
-      }
-    } catch (error) {
-      detailError.value = describeError(error);
+    await loadRepairPartDetails(ticket);
+  }
+}
+
+async function loadRepairPartDetails(ticket: RepairTicket): Promise<void> {
+  const requestId = ++detailPartIssuesRequestId.value;
+  detailPartIssuesLoading.value = true;
+  detailReadError.value = '';
+
+  const issueRequest = repairPartIssues(ticket.id);
+  const productRequest = ticket.status === 'cancelled'
+    ? Promise.resolve<RepairPartProduct[]>([])
+    : repairPartProducts();
+  const [issuesResult, productsResult] = await Promise.allSettled([issueRequest, productRequest]);
+
+  if (requestId !== detailPartIssuesRequestId.value || detailTarget.value?.id !== ticket.id) return;
+
+  if (issuesResult.status === 'fulfilled') {
+    detailPartIssues.value = issuesResult.value;
+    if (issuesResult.value.length > 0) {
+      detailPartsCostEgp.value = moneyInputValue(
+        issuesResult.value.reduce((total, issue) => total + issue.unitCostMinor, 0),
+      );
     }
+  } else {
+    detailReadError.value = describeError(issuesResult.reason);
+  }
+
+  if (productsResult.status === 'fulfilled') {
+    repairPartProductOptions.value = productsResult.value;
+  } else if (!detailReadError.value) {
+    detailReadError.value = describeError(productsResult.reason);
+  }
+
+  detailPartIssuesLoading.value = false;
+}
+
+async function retryRepairPartDetails(): Promise<void> {
+  if (detailTarget.value && props.session.role === 'manager') {
+    await loadRepairPartDetails(detailTarget.value);
   }
 }
 
@@ -736,6 +894,17 @@ function handleRepairPartQueryKeydown(event: KeyboardEvent): void {
   }
 }
 
+function repairPartDispositionLabel(disposition: RepairPartDisposition): string {
+  switch (disposition) {
+    case 'sellable_return':
+      return 'سليمة، أُعيدت للمخزون';
+    case 'damaged':
+      return 'تالفة، سُجلت خسارتها';
+    case 'consumed':
+      return 'مستهلكة أو مركبة';
+  }
+}
+
 async function saveRepairPartDisposition(
   issue: RepairPartIssue,
   disposition: RepairPartDisposition,
@@ -744,22 +913,59 @@ async function saveRepairPartDisposition(
     detailError.value = 'اكتب الدليل الذي راجعته قبل حفظ مصير القطعة.';
     return;
   }
+  const ticketId = detailTarget.value?.id;
+  const sessionId = detailSessionId.value;
+  const requestId = detailPartIssuesRequestId.value;
+  const evidence = repairPartEvidence.value.trim();
   repairPartSubmitting.value = true;
   detailError.value = '';
   try {
     const outcome = await withOwnerApproval(
-      () => recordRepairPartDisposition(issue.id, disposition, repairPartEvidence.value.trim()),
+      () => recordRepairPartDisposition(issue.id, disposition, evidence),
       `توثيق مصير قطعة ${issue.productName}`,
     );
     if (outcome.status === 'cancelled') return;
-    detailPartIssues.value = outcome.value;
-    repairPartEvidence.value = '';
+    if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId && detailPartIssuesRequestId.value === requestId) {
+      detailPartIssues.value = outcome.value;
+      repairPartEvidence.value = '';
+    }
     await loadOverview();
     emit('changed');
   } catch (error) {
-    detailError.value = describeError(error);
+    if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
+      detailError.value = describeError(error);
+    }
   } finally {
-    repairPartSubmitting.value = false;
+    if (detailSessionId.value === sessionId) repairPartSubmitting.value = false;
+  }
+}
+
+async function acknowledgeLegacyPartsUsed(): Promise<void> {
+  const ticket = detailTarget.value;
+  if (!ticket || ticket.status !== 'cancelled' || detailReadError.value || detailPartIssuesLoading.value ||
+      detailPartIssues.value.length > 0 || ticket.cancelledPartsStatus != null || !legacyPartsUsedConfirmed.value) return;
+  const ticketId = ticket.id;
+  const sessionId = detailSessionId.value;
+  repairPartSubmitting.value = true;
+  detailError.value = '';
+  try {
+    const outcome = await withOwnerApproval(
+      () => acknowledgeLegacyRepairPartsUsed(ticketId),
+      `إقرار استخدام القطع للتذكرة ${ticket.ticketNo}`,
+    );
+    if (outcome.status === 'cancelled') return;
+    if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
+      detailTarget.value = { ...ticket, cancelledPartsStatus: 'used_acknowledged' };
+      legacyPartsUsedConfirmed.value = false;
+    }
+    await loadOverview();
+    emit('changed');
+  } catch (error) {
+    if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
+      detailError.value = describeError(error);
+    }
+  } finally {
+    if (detailSessionId.value === sessionId) repairPartSubmitting.value = false;
   }
 }
 
@@ -871,6 +1077,7 @@ function sendTicketWhatsApp(
 }
 
 onMounted(async () => {
+  loadSavedIssuePresets();
   await loadOverview();
   if (appearance.shopName?.trim()) {
     shopName.value = appearance.shopName.trim();
@@ -895,10 +1102,11 @@ onMounted(async () => {
         </p>
       </div>
       <div class="row" style="gap: 8px; flex-wrap: wrap">
+        <label class="field"><span class="lbl">اختيار يوم</span><input v-model="selectedRepairDay" type="date" class="input" @change="loadOverview" /></label>
         <div class="seg" role="tablist" aria-label="فترة الحساب">
           <button
             type="button"
-            :class="{ active: period === 'today' }"
+            :class="{ active: !selectedRepairDay && period === 'today' }"
             data-repairs-period="today"
             @click="selectPeriod('today')"
           >
@@ -906,7 +1114,7 @@ onMounted(async () => {
           </button>
           <button
             type="button"
-            :class="{ active: period === 'yesterday' }"
+            :class="{ active: !selectedRepairDay && period === 'yesterday' }"
             data-repairs-period="yesterday"
             @click="selectPeriod('yesterday')"
           >
@@ -914,7 +1122,7 @@ onMounted(async () => {
           </button>
           <button
             type="button"
-            :class="{ active: period === 'week' }"
+            :class="{ active: !selectedRepairDay && period === 'week' }"
             data-repairs-period="week"
             @click="selectPeriod('week')"
           >
@@ -922,7 +1130,7 @@ onMounted(async () => {
           </button>
           <button
             type="button"
-            :class="{ active: period === 'month' }"
+            :class="{ active: !selectedRepairDay && period === 'month' }"
             data-repairs-period="month"
             @click="selectPeriod('month')"
           >
@@ -930,7 +1138,7 @@ onMounted(async () => {
           </button>
           <button
             type="button"
-            :class="{ active: period === 'all' }"
+            :class="{ active: !selectedRepairDay && period === 'all' }"
             data-repairs-period="all"
             @click="selectPeriod('all')"
           >
@@ -1009,6 +1217,7 @@ onMounted(async () => {
         <p v-if="hardwareBucket.cancelledCount || hardwareBucket.unresolvedRefundCount" class="sub muted small" data-repair-cancellation-summary>
           إلغاءات بالفترة: {{ hardwareBucket.cancelledCount }}، استردادات موثقة: {{ egp(hardwareBucket.verifiedRefundMinor) }}<template v-if="hardwareBucket.unresolvedRefundCount">، استرداد مصدره غير محسوم في {{ hardwareBucket.unresolvedRefundCount }} حالة</template>
         </p>
+        <p v-if="hardwareBucket.partsCostMinor === null || hardwareBucket.netProfitMinor === null" class="sub muted small">الأرقام أدناه من الحركات المسجلة فقط وقد تتغير بعد تسوية {{ hardwareBucket.pendingPartsCount ?? 0 }} تذكرة ومراجعة {{ hardwareBucket.unresolvedRefundCount }} استرداد.</p>
         <div class="rb-metrics">
           <div class="rb-metric">
             <span class="lbl">المحصّل في الصيانة</span>
@@ -1020,12 +1229,12 @@ onMounted(async () => {
           </div>
           <div v-if="canSeeCost" class="rb-metric">
             <span class="lbl">تكلفة قطع الغيار</span>
-            <strong class="val num" data-hw-cost>{{ hardwareBucket.partsCostMinor === null ? 'غير محسوم' : egp(hardwareBucket.partsCostMinor) }}</strong>
+            <strong class="val num" data-hw-cost>{{ hardwareBucket.partsCostMinor !== null ? egp(hardwareBucket.partsCostMinor) : hardwareBucket.recordedPartsCostMinor != null ? egp(hardwareBucket.recordedPartsCostMinor) : 'البيانات غير متاحة' }}</strong>
             <span class="sub muted small">{{ hardwareBucket.openCount }} جهاز مفتوح</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
             <span class="lbl">صافي فلوس الصيانة</span>
-            <strong class="val num ok-txt" data-hw-profit>{{ hardwareBucket.netProfitMinor === null ? 'غير محسوم' : egp(hardwareBucket.netProfitMinor) }}</strong>
+            <strong class="val num ok-txt" data-hw-profit>{{ hardwareBucket.netProfitMinor !== null ? egp(hardwareBucket.netProfitMinor) : hardwareBucket.recordedProfitMinor != null ? egp(hardwareBucket.recordedProfitMinor) : 'البيانات غير متاحة' }}</strong>
             <span class="sub muted small">بعد خصم قطع الغيار</span>
           </div>
         </div>
@@ -1045,6 +1254,7 @@ onMounted(async () => {
         <p v-if="softwareBucket.cancelledCount || softwareBucket.unresolvedRefundCount" class="sub muted small" data-repair-cancellation-summary>
           إلغاءات بالفترة: {{ softwareBucket.cancelledCount }}، استردادات موثقة: {{ egp(softwareBucket.verifiedRefundMinor) }}<template v-if="softwareBucket.unresolvedRefundCount">، استرداد مصدره غير محسوم في {{ softwareBucket.unresolvedRefundCount }} حالة</template>
         </p>
+        <p v-if="softwareBucket.partsCostMinor === null || softwareBucket.netProfitMinor === null" class="sub muted small">الأرقام أدناه من الحركات المسجلة فقط وقد تتغير بعد تسوية {{ softwareBucket.pendingPartsCount ?? 0 }} تذكرة ومراجعة {{ softwareBucket.unresolvedRefundCount }} استرداد.</p>
         <div class="rb-metrics">
           <div class="rb-metric">
             <span class="lbl">المحصّل في السوفت وير</span>
@@ -1055,12 +1265,12 @@ onMounted(async () => {
           </div>
           <div v-if="canSeeCost" class="rb-metric">
             <span class="lbl">تكلفة كريدت / شير</span>
-            <strong class="val num" data-sw-cost>{{ softwareBucket.partsCostMinor === null ? 'غير محسوم' : egp(softwareBucket.partsCostMinor) }}</strong>
+            <strong class="val num" data-sw-cost>{{ softwareBucket.partsCostMinor !== null ? egp(softwareBucket.partsCostMinor) : softwareBucket.recordedPartsCostMinor != null ? egp(softwareBucket.recordedPartsCostMinor) : 'البيانات غير متاحة' }}</strong>
             <span class="sub muted small">{{ softwareBucket.openCount }} مفتوح حالياً</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
             <span class="lbl">صافي فلوس السوفت وير</span>
-            <strong class="val num ok-txt" data-sw-profit>{{ softwareBucket.netProfitMinor === null ? 'غير محسوم' : egp(softwareBucket.netProfitMinor) }}</strong>
+            <strong class="val num ok-txt" data-sw-profit>{{ softwareBucket.netProfitMinor !== null ? egp(softwareBucket.netProfitMinor) : softwareBucket.recordedProfitMinor != null ? egp(softwareBucket.recordedProfitMinor) : 'البيانات غير متاحة' }}</strong>
             <span class="sub muted small">ربح السوفت وير المستقل</span>
           </div>
         </div>
@@ -1091,6 +1301,9 @@ onMounted(async () => {
               <span class="small muted">محصّل: <b class="num">{{ egp(t.totalRevenueMinor) }}</b></span>
               <span v-if="canSeeCost && t.netProfitMinor !== null" class="badge ok num">
                 صافي {{ egp(t.netProfitMinor) }}
+              </span>
+              <span v-else-if="canSeeCost && t.recordedProfitMinor != null" class="small num">
+                المسجل {{ egp(t.recordedProfitMinor) }}، يحتاج مراجعة
               </span>
             </div>
           </div>
@@ -1202,13 +1415,30 @@ onMounted(async () => {
       data-pending-repair-part-settlements
       style="display: grid; gap: 10px"
     >
-      <div>
-        <h2 class="lbl">تسويات قطع صيانة معلّقة</h2>
-        <p class="sub muted small">لم تُسجّل أي قيمة مفترضة. راجع الدليل لكل قطعة لتحديد مصيرها، أو اترك التسوية معلّقة إذا تعذر إثباته.</p>
+      <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+        <div>
+          <h2 class="lbl">تسويات قطع صيانة معلّقة ({{ pendingPartSettlementTickets.length }})</h2>
+          <p class="sub muted small">التسوية غير محسومة، لكنها لا توقف عرض الحسابات والتقارير. راجع حركة كل قطعة، ولو الدليل مش موجود اتركها تنبيهًا مفتوحًا من غير تخمين.</p>
+        </div>
+        <button
+          type="button"
+          class="btn sm"
+          aria-controls="pending-repair-part-list"
+          :aria-expanded="pendingPartSettlementExpanded"
+          data-toggle-pending-part-list
+          @click="pendingPartSettlementExpanded = !pendingPartSettlementExpanded"
+        >
+          {{ pendingPartSettlementExpanded ? 'طي قائمة التسويات' : 'عرض قائمة التسويات' }}
+        </button>
       </div>
-      <div v-for="ticket in pendingPartSettlementTickets" :key="ticket.id" class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
-        <span><b>{{ ticket.ticketNo }}</b> · {{ ticket.deviceName }}</span>
-        <button type="button" class="btn sm" :data-pending-part-review="ticket.ticketNo" @click="openDetailModal(ticket)">مراجعة مصير القطع</button>
+      <div v-show="pendingPartSettlementExpanded" id="pending-repair-part-list" class="list" aria-label="تذاكر تسوية قطع الصيانة">
+        <div class="list-item"><strong>سليمة ورجعت للمحل:</strong> أعدها للمخزون بعد مراجعة الدليل.</div>
+        <div class="list-item"><strong>تالفة:</strong> سجّل التلف لتبقى تكلفتها ضمن الخسارة.</div>
+        <div class="list-item"><strong>مستهلكة أو مركبة:</strong> أبقِ تكلفتها على الصيانة. لا تخمّن إذا غاب الدليل.</div>
+        <div v-for="ticket in pendingPartSettlementTickets" :key="ticket.id" class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+          <span><b>{{ ticket.ticketNo }}</b> · {{ ticket.deviceName }} · تسوية القطع تحتاج مراجعة الدليل</span>
+          <button type="button" class="btn sm" :aria-label="`مراجعة قطع التذكرة ${ticket.ticketNo}`" :data-pending-part-review="ticket.ticketNo" @click="openDetailModal(ticket)">{{ props.session.role === 'manager' ? 'راجع وأقر الاستخدام' : 'عرض تفاصيل التذكرة' }}</button>
+        </div>
       </div>
     </section>
 
@@ -1224,7 +1454,7 @@ onMounted(async () => {
             <span class="dot" :class="st.tone"></span>
             <b>{{ st.name }}</b>
           </span>
-          <span class="badge" :class="st.tone">{{ ticketsInStage(st.id).length }}</span>
+          <span class="badge" :class="st.tone">{{ allTicketsInStage(st.id).length }}</span>
         </div>
 
         <div class="kb">
@@ -1350,6 +1580,18 @@ onMounted(async () => {
                   >
                     المرحلة الجاية ←
                   </button>
+                  <button
+                    v-if="r.status === 'received'"
+                    type="button"
+                    class="btn sm ok"
+                    :aria-label="`نقل التذكرة ${r.ticketNo} إلى جاهز للتسليم`"
+                    title="ينقل التذكرة إلى جاهز للتسليم فقط، بدون تسجيل تحصيل أو تسليم"
+                    :data-repair-ready-shortcut="r.ticketNo"
+                    @click="moveTicketToReady(r)"
+                  >
+                    <Icon name="check" />
+                    جاهز للتسليم
+                  </button>
                 </template>
 
                 <!-- One press, every stage (`ADR-046`) -->
@@ -1365,6 +1607,15 @@ onMounted(async () => {
               </div>
             </div>
           </div>
+          <button
+            v-if="allTicketsInStage(st.id).length > ticketsInStage(st.id).length"
+            type="button"
+            class="btn sm"
+            :data-repair-show-more="st.id"
+            @click="showMoreStageTickets(st.id)"
+          >
+            عرض {{ Math.min(15, allTicketsInStage(st.id).length - ticketsInStage(st.id).length) }} تذكرة إضافية من {{ allTicketsInStage(st.id).length }}
+          </button>
         </div>
       </div>
     </div>
@@ -1576,11 +1827,20 @@ onMounted(async () => {
               </label>
               <label class="field">
                 <span class="lbl">الموعد المتوقع</span>
-                <select v-model="intakeDue" class="input" data-intake-due>
-                  <option v-for="d in REPAIR_DUE_OPTIONS" :key="d" :value="d">
-                    {{ d }}
-                  </option>
-                </select>
+                <div class="chips" role="group" aria-label="اختيار موعد التسليم المتوقع" data-intake-due>
+                  <button type="button" class="chip" :class="{ active: intakeDue === 'today' }" @click="intakeDue = 'today'">النهارده</button>
+                  <button type="button" class="chip" :class="{ active: intakeDue === 'tomorrow' }" @click="intakeDue = 'tomorrow'">بكره</button>
+                  <button type="button" class="chip" :class="{ active: intakeDue === 'custom' }" @click="intakeDue = 'custom'">اختار تاريخ</button>
+                </div>
+                <input
+                  v-if="intakeDue === 'custom'"
+                  v-model="intakeCustomDueDate"
+                  type="date"
+                  class="input"
+                  :min="localDateInput(Date.now())"
+                  aria-label="تاريخ التسليم المتوقع"
+                  data-intake-custom-due
+                />
               </label>
             </template>
 
@@ -1644,17 +1904,38 @@ onMounted(async () => {
               {{ intakeKind === 'software' ? 'عملية السوفت وير المطلوبة (اختار بلمسة)' : 'العطل (اختار بلمسة)' }}
             </span>
             <div class="chips">
-              <button
-                v-for="iss in quickIssueChipsForIntake"
-                :key="iss"
-                type="button"
-                class="chip"
-                :class="{ active: intakeIssueChips.includes(iss) }"
-                :data-intake-issue-chip="iss"
-                @click="toggleIssueChip(iss)"
-              >
-                {{ iss }}
-              </button>
+              <div v-for="iss in quickIssueChipsForIntake" :key="iss" class="row" style="gap: 4px">
+                <button
+                  type="button"
+                  class="chip"
+                  :class="{ active: intakeIssueChips.includes(iss) }"
+                  :data-intake-issue-chip="iss"
+                  @click="toggleIssueChip(iss)"
+                >
+                  {{ iss }}
+                </button>
+                <button
+                  v-if="savedIssuePresets[intakeKind].includes(iss)"
+                  type="button"
+                  class="btn ghost sm"
+                  :aria-label="`حذف العطل المحفوظ ${iss}`"
+                  :title="`حذف العطل المحفوظ ${iss}`"
+                  @click="removeIssuePreset(iss)"
+                ><Icon name="x" /></button>
+              </div>
+            </div>
+            <div class="row" style="gap: 8px; margin-top: 8px; flex-wrap: wrap">
+              <input
+                v-model="savedIssueDraft"
+                type="text"
+                class="input"
+                maxlength="80"
+                placeholder="اكتب عطلًا لإضافته للقائمة المحفوظة"
+                aria-label="عطل جديد محفوظ"
+                data-saved-issue-draft
+                @keydown.enter.prevent="saveIssuePreset"
+              />
+              <button type="button" class="btn sm" data-save-issue-preset @click="saveIssuePreset">حفظ العطل</button>
             </div>
             <input
               v-model="intakeIssueNote"
@@ -1939,6 +2220,9 @@ onMounted(async () => {
         <div v-if="detailError" class="banner err" role="alert">
           {{ detailError }}
         </div>
+        <div v-if="detailReadError" class="banner warn" role="alert">
+          {{ detailReadError }}
+        </div>
 
         <div v-if="detailTarget.status !== 'cancelled'" class="form-grid">
           <label class="field">
@@ -2018,8 +2302,24 @@ onMounted(async () => {
           </label>
         </div>
 
+        <div v-if="detailTarget.status === 'cancelled' && detailTarget.cancelledPartsStatus == null && props.session.role !== 'manager'" class="banner warn" role="status">
+          تسوية مصير القطع تحتاج حساب المالك أو المدير. افتح التذكرة بحساب المدير لتظهر الحركات وأزرار التسوية.
+        </div>
+
         <section v-if="props.session.role === 'manager'" class="card" style="display: grid; gap: 10px">
           <h3 class="lbl">قطع المخزون المرتبطة بالتذكرة</h3>
+          <p v-if="detailPartIssuesLoading" class="sub muted small" role="status" aria-live="polite">جاري تحميل حركات القطع المرتبطة بالتذكرة...</p>
+          <div v-if="detailTarget.status === 'cancelled' && detailPartIssues.some((issue) => !issue.disposition)" class="sub muted small" data-part-disposition-help>
+            راجع دليل كل قطعة أولًا. اكتب رقم حركة الصرف أو مرجع الفحص في خانة الدليل، وبعدها اختر مصير القطعة. كل قطعة تُحفظ وحدها.
+          </div>
+          <button
+            v-if="detailReadError && !detailPartIssuesLoading"
+            type="button"
+            class="btn sm"
+            data-retry-repair-part-details
+            :disabled="repairPartSubmitting"
+            @click="retryRepairPartDetails"
+          >إعادة تحميل تفاصيل القطع</button>
           <template v-if="detailTarget.status !== 'cancelled' && detailTarget.status !== 'delivered'">
             <p v-if="detailTarget.partName?.trim() || (detailTarget.partsCostMinor ?? 0) > 0" class="sub muted small" data-legacy-parts-cost-warning>
               توجد تكلفة أو ملاحظة قطع قديمة غير مرتبطة بحركة مخزون. أوقفنا الصرف الجديد لهذه التذكرة حتى يراجع المدير التكلفة القديمة، كي لا تختفي أو تُجمع مرتين.
@@ -2061,27 +2361,45 @@ onMounted(async () => {
             </button>
           </template>
 
-          <p v-if="!detailPartIssues.length && detailTarget.status === 'cancelled'" class="sub muted small">لا توجد حركات صرف مرتبطة بهذه التذكرة. أي تكلفة نصية سابقة لا تثبت مصير القطع وتبقى خارج صافي التقرير.</p>
-          <p v-else-if="!detailPartIssues.length" class="sub muted small">لا توجد وحدات مصروفة من المخزون لهذه التذكرة.</p>
+          <p v-if="!detailPartIssuesLoading && !detailReadError && !detailPartIssues.length && detailTarget.status === 'cancelled' && detailTarget.cancelledPartsStatus == null" class="sub muted small" data-no-linked-repair-part-issue>لا توجد حركة صرف مخزني مرتبطة بهذه التذكرة. لا يمكن إرجاع قطعة للمخزون من غير حركة موثقة. إذا كنت المدير وتؤكد من السجلات أن القطع استُخدمت ولا توجد مشكلة، يمكنك تسجيل إقرار واضح أدناه. لن ينشئ الإقرار حركة مخزون.</p>
+          <div v-if="detailTarget.status === 'cancelled' && detailTarget.cancelledPartsStatus === 'used_acknowledged'" class="banner warn" role="status" data-legacy-parts-acknowledged>
+            سُجّل إقرار المدير بأن القطع استُخدمت. بقيت التكلفة المسجلة كما هي: {{ money(detailTarget.partsCostMinor ?? 0) }}. لم تتغير كمية المخزون.
+          </div>
+          <div v-if="detailTarget.status === 'cancelled' && !detailPartIssuesLoading && !detailReadError && !detailPartIssues.length && detailTarget.cancelledPartsStatus == null && props.session.role === 'manager'" class="card stack" data-legacy-parts-manager-ack>
+            <label class="row">
+              <input v-model="legacyPartsUsedConfirmed" type="checkbox" data-legacy-parts-used-confirm />
+              <span>أقر بصفتي المدير أن القطع المسجلة لهذه التذكرة استُخدمت ولا توجد مشكلة. أفهم أن الإقرار سيُبقي التكلفة المسجلة كما هي ولن يغيّر المخزون.</span>
+            </label>
+            <p class="sub muted small">التكلفة المسجلة حاليًا: {{ money(detailTarget.partsCostMinor ?? 0) }}. إذا كانت صفرًا فسيظل التقرير على صفر، لأننا لا نضيف تكلفة من غير سجل.</p>
+            <button type="button" class="btn primary" data-acknowledge-legacy-repair-parts :disabled="repairPartSubmitting || !legacyPartsUsedConfirmed" @click="acknowledgeLegacyPartsUsed">
+              {{ repairPartSubmitting ? 'جارٍ حفظ الإقرار...' : 'تأكيد إقرار المدير' }}
+            </button>
+          </div>
+          <p v-else-if="!detailPartIssuesLoading && !detailReadError && !detailPartIssues.length && detailTarget.status !== 'cancelled'" class="sub muted small">لا توجد وحدات مصروفة من المخزون لهذه التذكرة.</p>
+          <label v-if="detailTarget.status === 'cancelled' && detailPartIssues.some((issue) => !issue.disposition)" class="field">
+            <span class="lbl">الدليل الذي راجعته لهذه التسوية (مطلوب قبل الاختيار)</span>
+            <input v-model="repairPartEvidence" type="text" class="input" maxlength="1000" placeholder="مثال: رقم حركة الصرف أو محضر فحص القطعة" data-repair-part-evidence />
+          </label>
+          <p v-if="detailTarget.status === 'cancelled' && detailPartIssues.some((issue) => !issue.disposition)" class="sub muted small">
+            سليمة ورجعت للمحل: أعدها للمخزون. تالفة: سجّل خسارتها. مستهلكة أو مركبة: أبقِ تكلفتها على الصيانة.
+          </p>
           <div v-for="issue in detailPartIssues" :key="issue.id" class="list-item" data-repair-part-issue>
             <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
               <strong>{{ issue.productName }}</strong>
+              <span class="muted">حركة الصرف: {{ issue.stockMovementId }}</span>
+              <span class="muted">وقت الصرف: {{ fmtLong(new Date(issue.issuedAt)) }}</span>
               <span v-if="canSeeCost">تكلفة الوحدة: {{ money(issue.unitCostMinor) }}</span>
-              <span v-if="issue.disposition">{{ issue.disposition }}</span>
+              <span v-if="issue.disposition">{{ repairPartDispositionLabel(issue.disposition) }}</span>
               <span v-else-if="detailTarget.status === 'cancelled'">تسوية مطلوبة</span>
               <span v-else>مصروفة</span>
             </div>
             <p v-if="issue.evidence" class="sub small">الدليل: {{ issue.evidence }}</p>
             <div v-if="detailTarget.status === 'cancelled' && !issue.disposition" class="row" style="gap: 8px; flex-wrap: wrap">
-              <button type="button" class="btn sm" :disabled="repairPartSubmitting" @click="saveRepairPartDisposition(issue, 'sellable_return')">سليمة، إرجاع للمخزون</button>
-              <button type="button" class="btn sm" :disabled="repairPartSubmitting" @click="saveRepairPartDisposition(issue, 'damaged')">تالفة، تسجيل خسارة</button>
-              <button type="button" class="btn sm" :disabled="repairPartSubmitting" @click="saveRepairPartDisposition(issue, 'consumed')">مستهلكة أو مركبة</button>
+              <button type="button" class="btn sm" :disabled="repairPartSubmitting || !repairPartEvidence.trim()" @click="saveRepairPartDisposition(issue, 'sellable_return')">سليمة، إرجاع للمخزون</button>
+              <button type="button" class="btn sm" :disabled="repairPartSubmitting || !repairPartEvidence.trim()" @click="saveRepairPartDisposition(issue, 'damaged')">تالفة، تسجيل خسارة</button>
+              <button type="button" class="btn sm" :disabled="repairPartSubmitting || !repairPartEvidence.trim()" @click="saveRepairPartDisposition(issue, 'consumed')">مستهلكة أو مركبة</button>
             </div>
           </div>
-          <label v-if="detailTarget.status === 'cancelled' && detailPartIssues.some((issue) => !issue.disposition)" class="field">
-            <span class="lbl">الدليل الذي راجعه المالك لكل عملية تسوية *</span>
-            <input v-model="repairPartEvidence" type="text" class="input" maxlength="1000" data-repair-part-evidence />
-          </label>
         </section>
 
         <label v-if="detailTarget.status !== 'cancelled'" class="field">

@@ -63,7 +63,7 @@ use crate::domain::unit::{
     validate_optional_bounded, Imei, ReceiptKind, UnitError, UNIT_COLOR_MAX_CHARS,
 };
 use crate::services::catalog::brands::BrandServiceError;
-use crate::services::catalog::phone::{self as phone_use_cases, NewPhone};
+use crate::services::catalog::phone as phone_use_cases;
 use crate::services::catalog::product as catalog_product;
 use crate::services::identity::secure_store::SecureTokenStore;
 use crate::services::identity::approval as approval_service;
@@ -109,6 +109,8 @@ pub enum StockError {
     ReceiptDateInvalid,
     /// The delivery note is blank or longer than the column allows.
     ReceiptNoteInvalid,
+    /// A stock-count adjustment reason is longer than the movement ledger allows.
+    AdjustmentReasonInvalid,
     /// Every piece on the shelf already carries a serial number, so registering
     /// one more would claim a device the shop does not have (`0035`).
     NoUntrackedPieces,
@@ -126,6 +128,7 @@ impl StockError {
             Self::ReceiptReferenceInvalid => "RECEIPT_REFERENCE_INVALID",
             Self::ReceiptDateInvalid => "RECEIPT_DATE_INVALID",
             Self::ReceiptNoteInvalid => "RECEIPT_NOTE_INVALID",
+            Self::AdjustmentReasonInvalid => "STOCK_ADJUSTMENT_REASON_INVALID",
             Self::NoUntrackedPieces => "RECEIPT_NO_UNTRACKED_PIECES",
         }
     }
@@ -150,6 +153,7 @@ impl fmt::Display for StockError {
             Self::ReceiptReferenceInvalid => write!(f, "the supplier reference is not valid"),
             Self::ReceiptDateInvalid => write!(f, "the purchase day is not a calendar day"),
             Self::ReceiptNoteInvalid => write!(f, "the delivery note is not valid"),
+            Self::AdjustmentReasonInvalid => write!(f, "the stock adjustment reason is not valid"),
             Self::NoUntrackedPieces => {
                 write!(f, "every piece on hand already carries a serial number")
             }
@@ -1920,14 +1924,10 @@ pub async fn reconcile_stock_count(
     let now = Timestamp::now();
     let actor = session.user_id();
 
-    let clean_reason = {
-        let trimmed = reason.trim();
-        if trimmed.is_empty() {
-            "تسوية جرد بالمسح"
-        } else {
-            trimmed
-        }
-    };
+    let clean_reason = reason.trim();
+    if clean_reason.is_empty() || clean_reason.chars().count() > 300 {
+        return Err(StockError::AdjustmentReasonInvalid.into());
+    }
     let retired_note = format!("جرد: {clean_reason}");
 
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;

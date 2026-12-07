@@ -54,7 +54,7 @@ const scanFeedback = ref<{
   readonly text: string;
 } | null>(null);
 
-const selectedReason = ref<string>(STOCK_COUNT_REASONS[0]!);
+const selectedReason = ref<string>('');
 const extraNote = ref('');
 
 async function loadData(): Promise<void> {
@@ -194,9 +194,13 @@ async function submitReconciliation(): Promise<void> {
     error.value = 'مفيش أي فروق أو IMEI ناقص عشان تتسجّل تسوية جرد.';
     return;
   }
-  const baseReason = selectedReason.value.trim() || STOCK_COUNT_REASONS[0]!;
+  const baseReason = selectedReason.value.trim();
+  if (!baseReason) {
+    error.value = 'اختار سبب التعديل عشان يتسجل مع حركة المخزون.';
+    return;
+  }
   const cleanExtra = extraNote.value.trim();
-  const fullReason = cleanExtra ? `${baseReason} — ${cleanExtra}` : baseReason;
+  const fullReason = cleanExtra ? `${baseReason}: ${cleanExtra}` : baseReason;
 
   busy.value = true;
   try {
@@ -568,6 +572,10 @@ async function submitReconciliation(): Promise<void> {
         <!-- Reconciliation Reason & Note -->
         <div class="sc-reason-box">
           <label class="fl">سبب تسوية الجرد (إلزامي مع موافقة PIN المالك)</label>
+          <p class="hint" data-sc-ledger-help>
+            كل فرق يتسجل كحركة زيادة أو نقص بالمخزون، ويُحفظ السبب والملاحظة مع الحركة واسم المعتمد ووقتها.
+            مثال: «عجز جرد» ينقص الكمية، و«بضاعة لقيناها» يزيدها بالتكلفة المسجلة.
+          </p>
           <div class="sc-reason-chips">
             <button
               v-for="r in STOCK_COUNT_REASONS"
@@ -588,9 +596,11 @@ async function submitReconciliation(): Promise<void> {
               v-model="extraNote"
               type="text"
               class="input"
+              maxlength="240"
               placeholder="مثال: جرد رف الموبايلات المستعملة والاسكرينات..."
               data-sc-note
             />
+            <small class="muted">{{ extraNote.length }}/240</small>
           </div>
         </div>
 
@@ -610,7 +620,7 @@ async function submitReconciliation(): Promise<void> {
         type="button"
         class="btn primary"
         data-sc-submit
-        :disabled="busy || reconcileItems.length === 0"
+        :disabled="busy || reconcileItems.length === 0 || selectedReason === ''"
         @click="submitReconciliation"
       >
         <Icon name="check" /> اعتمد تسوية الجرد ({{ num(reconcileItems.length) }})

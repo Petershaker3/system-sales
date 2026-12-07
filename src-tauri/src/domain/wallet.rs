@@ -488,6 +488,7 @@ pub enum WalletError {
     WalletOpNotFound,
     WalletOpAlreadyVoided,
     WalletVoidReasonRequired,
+    ReportPeriodInvalid,
 }
 
 impl WalletError {
@@ -511,6 +512,7 @@ impl WalletError {
             WalletError::WalletOpNotFound => "WALLET_OP_NOT_FOUND",
             WalletError::WalletOpAlreadyVoided => "WALLET_OP_ALREADY_VOIDED",
             WalletError::WalletVoidReasonRequired => "WALLET_VOID_REASON_REQUIRED",
+            WalletError::ReportPeriodInvalid => "WALLET_REPORT_PERIOD_INVALID",
         }
     }
 }

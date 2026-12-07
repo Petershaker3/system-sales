@@ -434,3 +434,42 @@ pub async fn update_imei(
         .await?;
     Ok(done.rows_affected())
 }
+
+/// Replace descriptive fields for an in-stock unit without changing its cost,
+/// status, receipt, or stock balance.
+pub async fn update_details(
+    conn: &mut SqliteConnection,
+    unit_id: &str,
+    imei: &str,
+    imei2: Option<&str>,
+    color: Option<&str>,
+    condition_grade: Option<&str>,
+    battery_health_pct: Option<i64>,
+    accessories: Option<&str>,
+    seller_name: Option<&str>,
+    seller_phone: Option<&str>,
+    seller_national_id: Option<&str>,
+    intake_note: Option<&str>,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE units
+            SET imei = ?2, imei2 = ?3, color = ?4, condition_grade = ?5,
+                battery_health_pct = ?6, accessories = ?7, seller_name = ?8,
+                seller_phone = ?9, seller_national_id = ?10, intake_note = ?11
+          WHERE id = ?1 AND status = 'in_stock'",
+    )
+    .bind(unit_id)
+    .bind(imei)
+    .bind(imei2)
+    .bind(color)
+    .bind(condition_grade)
+    .bind(battery_health_pct)
+    .bind(accessories)
+    .bind(seller_name)
+    .bind(seller_phone)
+    .bind(seller_national_id)
+    .bind(intake_note)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}

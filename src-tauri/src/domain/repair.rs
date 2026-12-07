@@ -197,6 +197,9 @@ pub struct RepairKindFinancialBucket {
     pub card_collected_minor: i64,
     pub parts_cost_minor: Option<i64>,
     pub net_profit_minor: Option<i64>,
+    pub recorded_parts_cost_minor: Option<i64>,
+    pub recorded_profit_minor: Option<i64>,
+    pub pending_parts_count: i64,
 }
 
 impl RepairKindFinancialBucket {
@@ -219,6 +222,9 @@ impl RepairKindFinancialBucket {
             card_collected_minor: 0,
             parts_cost_minor: include_cost.then_some(0),
             net_profit_minor: include_cost.then_some(0),
+            recorded_parts_cost_minor: include_cost.then_some(0),
+            recorded_profit_minor: include_cost.then_some(0),
+            pending_parts_count: 0,
         }
     }
 }
@@ -235,6 +241,8 @@ pub struct RepairTechnicianSummary {
     pub total_revenue_minor: i64,
     pub parts_cost_minor: Option<i64>,
     pub net_profit_minor: Option<i64>,
+    pub recorded_profit_minor: Option<i64>,
+    pub needs_review: bool,
 }
 
 /// A cancelled repair whose cancellation date has not been documented.

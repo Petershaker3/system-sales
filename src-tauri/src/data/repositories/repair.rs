@@ -291,6 +291,32 @@ pub async fn insert_repair_part_disposition(
     Ok(())
 }
 
+pub async fn repair_has_part_issues(
+    conn: &mut SqliteConnection,
+    repair_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repair_part_issues WHERE repair_id=?1)")
+        .bind(repair_id)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+pub async fn insert_legacy_part_review(
+    conn: &mut SqliteConnection,
+    id: &str,
+    repair_id: &str,
+    evidence: &str,
+    actor_id: &str,
+    approved_by: &str,
+    occurred_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO repair_legacy_part_reviews(id,repair_id,review_kind,evidence,actor_id,approved_by,occurred_at) VALUES(?1,?2,'used_acknowledged',?3,?4,?5,?6)")
+        .bind(id).bind(repair_id).bind(evidence).bind(actor_id).bind(approved_by).bind(occurred_at)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 pub async fn settle_cancelled_repair_parts_if_complete(
     conn: &mut SqliteConnection,
     repair_id: &str,
@@ -369,6 +395,7 @@ impl RawRepairRow {
             "cancelled" => match self.cancelled_parts_status.as_deref() {
                 Some("no_parts") => Some(0),
                 Some("used") => self.cancelled_parts_cost_minor,
+                Some("used_acknowledged") => Some(self.parts_cost_minor),
                 _ => None,
             },
             _ => None,
@@ -481,10 +508,17 @@ pub async fn find_raw_by_id(
                 r.warranty_days, r.note, r.created_by,
                 COALESCE(u.display_name, r.created_by) AS created_by_name,
                 r.created_at, r.delivered_at, r.cancelled_at,
-                r.cancelled_parts_status, r.cancelled_parts_cost_minor,
+                COALESCE(r.cancelled_parts_status, CASE WHEN EXISTS (
+                    SELECT 1 FROM repair_legacy_part_reviews l
+                     WHERE l.repair_id=r.id AND l.review_kind='used_acknowledged'
+                ) THEN 'used_acknowledged' END) AS cancelled_parts_status,
+                CASE WHEN r.cancelled_parts_status IS NULL AND EXISTS (
+                    SELECT 1 FROM repair_legacy_part_reviews l
+                     WHERE l.repair_id=r.id AND l.review_kind='used_acknowledged'
+                ) THEN r.parts_cost_minor ELSE r.cancelled_parts_cost_minor END AS cancelled_parts_cost_minor,
                 COALESCE((SELECT -SUM(p.signed_minor) FROM cash_source_postings p
                            WHERE p.source_kind='repair_cash_refund' AND p.source_id=r.id),0) AS verified_refund_minor,
-                EXISTS(SELECT 1 FROM uncertain_repair_refunds u WHERE u.repair_id=r.id) AS refund_source_unresolved
+                EXISTS(SELECT 1 FROM uncertain_repair_refunds u WHERE u.repair_id=r.id AND NOT EXISTS (SELECT 1 FROM repair_cash_refund_reviews v WHERE v.repair_id=u.repair_id)) AS refund_source_unresolved
            FROM repairs r
            LEFT JOIN users u ON u.id = r.created_by
           WHERE r.id = ?1",
@@ -802,10 +836,17 @@ pub async fn list_all_raw(conn: &mut SqliteConnection) -> Result<Vec<RawRepairRo
                 r.warranty_days, r.note, r.created_by,
                 COALESCE(u.display_name, r.created_by) AS created_by_name,
                 r.created_at, r.delivered_at, r.cancelled_at,
-                r.cancelled_parts_status, r.cancelled_parts_cost_minor,
+                COALESCE(r.cancelled_parts_status, CASE WHEN EXISTS (
+                    SELECT 1 FROM repair_legacy_part_reviews l
+                     WHERE l.repair_id=r.id AND l.review_kind='used_acknowledged'
+                ) THEN 'used_acknowledged' END) AS cancelled_parts_status,
+                CASE WHEN r.cancelled_parts_status IS NULL AND EXISTS (
+                    SELECT 1 FROM repair_legacy_part_reviews l
+                     WHERE l.repair_id=r.id AND l.review_kind='used_acknowledged'
+                ) THEN r.parts_cost_minor ELSE r.cancelled_parts_cost_minor END AS cancelled_parts_cost_minor,
                 COALESCE((SELECT -SUM(p.signed_minor) FROM cash_source_postings p
                            WHERE p.source_kind='repair_cash_refund' AND p.source_id=r.id),0) AS verified_refund_minor,
-                EXISTS(SELECT 1 FROM uncertain_repair_refunds u WHERE u.repair_id=r.id) AS refund_source_unresolved
+                EXISTS(SELECT 1 FROM uncertain_repair_refunds u WHERE u.repair_id=r.id AND NOT EXISTS (SELECT 1 FROM repair_cash_refund_reviews v WHERE v.repair_id=u.repair_id)) AS refund_source_unresolved
            FROM repairs r
            LEFT JOIN users u ON u.id = r.created_by
           ORDER BY
@@ -865,6 +906,19 @@ fn add_to_bucket(
     if row.status == "cancelled" && row.cancelled_at.is_none() {
         return;
     }
+    if let Some(recorded) = &mut bucket.recorded_parts_cost_minor {
+        if delivered_in_period && row.delivered_at.is_some() { *recorded += row.parts_cost_minor; }
+        if row.status == "cancelled" && cancelled_in_period {
+            match row.cancelled_parts_status.as_deref() {
+                Some("no_parts") => {},
+                Some("used") => if let Some(cost) = row.cancelled_parts_cost_minor {
+                    *recorded += if row.delivered_at.is_some() { cost - row.parts_cost_minor } else { cost };
+                } else { bucket.pending_parts_count += 1; },
+                Some("used_acknowledged") => if row.delivered_at.is_none() { *recorded += row.parts_cost_minor; },
+                _ => bucket.pending_parts_count += 1,
+            }
+        }
+    }
     if is_open {
         bucket.open_count += 1;
         if row.status == "ready" {
@@ -893,11 +947,6 @@ fn add_to_bucket(
     }
     if row.status == "cancelled" && cancelled_in_period {
         bucket.cancelled_count += 1;
-        if row.verified_refund_minor > 0 {
-            bucket.verified_refund_minor += row.verified_refund_minor;
-            bucket.total_revenue_minor -= row.verified_refund_minor;
-            bucket.cash_collected_minor -= row.verified_refund_minor;
-        }
         if row.refund_source_unresolved {
             bucket.unresolved_refund_count += 1;
             bucket.net_profit_minor = None;
@@ -905,6 +954,10 @@ fn add_to_bucket(
         match row.cancelled_parts_status.as_deref() {
             Some("no_parts") => {}
             Some("used") => {
+                if row.cancelled_parts_cost_minor.is_none() {
+                    bucket.parts_cost_minor = None;
+                    bucket.net_profit_minor = None;
+                }
                 if let (Some(parts), Some(cost)) =
                     (&mut bucket.parts_cost_minor, row.cancelled_parts_cost_minor)
                 {
@@ -916,6 +969,15 @@ fn add_to_bucket(
                     } else {
                         cost
                     };
+                }
+            }
+            Some("used_acknowledged") => {
+                if let Some(parts) = &mut bucket.parts_cost_minor {
+                    // The manager attested historical use. Keep the recorded
+                    // legacy cost; no stock movement is created or changed.
+                    if row.delivered_at.is_none() {
+                        *parts += row.parts_cost_minor;
+                    }
                 }
             }
             _ => {
@@ -931,6 +993,21 @@ fn add_to_bucket(
           *profit = bucket.total_revenue_minor - parts;
       }
     }
+    bucket.recorded_profit_minor = bucket.recorded_parts_cost_minor.map(|cost| bucket.total_revenue_minor - cost);
+}
+
+fn apply_period_refund(bucket: &mut RepairKindFinancialBucket, amount: i64) {
+    bucket.verified_refund_minor += amount;
+    bucket.total_revenue_minor -= amount;
+    bucket.cash_collected_minor -= amount;
+    if let Some(profit) = &mut bucket.net_profit_minor { *profit -= amount; }
+    if let Some(profit) = &mut bucket.recorded_profit_minor { *profit -= amount; }
+}
+
+async fn period_repair_refunds(conn: &mut SqliteConnection, from_ts: Option<i64>, to_ts: Option<i64>) -> Result<BTreeMap<String, i64>, sqlx::Error> {
+    let rows = sqlx::query("SELECT source_id, -SUM(signed_minor) AS amount FROM cash_source_postings WHERE source_kind='repair_cash_refund' AND (?1 IS NULL OR occurred_at>=?1) AND (?2 IS NULL OR occurred_at<=?2) GROUP BY source_id")
+        .bind(from_ts).bind(to_ts).fetch_all(conn).await?;
+    Ok(rows.into_iter().map(|r| (r.get("source_id"), r.get("amount"))).collect())
 }
 
 pub async fn build_overview(
@@ -941,6 +1018,7 @@ pub async fn build_overview(
 ) -> Result<RepairsOverview, sqlx::Error> {
     let undated_cancellations = list_undated_cancellations(conn).await?;
     let raw_rows = list_all_raw(conn).await?;
+    let refunds = period_repair_refunds(conn, from_ts, to_ts).await?;
 
     let mut hardware = RepairKindFinancialBucket::empty("hardware", include_cost);
     let mut software = RepairKindFinancialBucket::empty("software", include_cost);
@@ -960,6 +1038,7 @@ pub async fn build_overview(
     let mut visible_tickets = Vec::new();
 
     for row in raw_rows {
+        let period_refund = refunds.get(&row.id).copied().unwrap_or(0);
         let is_open = matches!(
             row.status.as_str(),
             "received" | "diagnosing" | "waiting" | "ready"
@@ -1000,6 +1079,16 @@ pub async fn build_overview(
             cancelled_in_period,
             is_open,
         );
+        if period_refund != 0 {
+            if row.service_kind == "software" { apply_period_refund(&mut software, period_refund); }
+            else { apply_period_refund(&mut hardware, period_refund); }
+            apply_period_refund(&mut combined, period_refund);
+            if let Some(tech) = row.technician_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let entry = tech_map.entry(tech.to_owned()).or_default();
+                if row.service_kind == "software" { entry.sw_rev -= period_refund; }
+                else { entry.hw_rev -= period_refund; }
+            }
+        }
 
         // Technician breakdown in period
         let undated_cancellation = row.status == "cancelled" && row.cancelled_at.is_none();
@@ -1041,25 +1130,20 @@ pub async fn build_overview(
                 .filter(|s| !s.is_empty())
             {
                 let entry = tech_map.entry(tech.to_owned()).or_default();
-                if row.verified_refund_minor > 0 {
-                    if row.service_kind == "software" {
-                        entry.sw_rev -= row.verified_refund_minor;
-                    } else {
-                        entry.hw_rev -= row.verified_refund_minor;
-                    }
-                }
                 if row.refund_source_unresolved {
                     entry.cost_unknown = true;
                 }
                 match row.cancelled_parts_status.as_deref() {
                     Some("no_parts") => {}
                     Some("used") => {
-                        let cost = row.cancelled_parts_cost_minor.unwrap_or(0);
-                        entry.parts_cost += if row.delivered_at.is_some() {
-                            cost - row.parts_cost_minor
-                        } else {
-                            cost
-                        };
+                        if let Some(cost) = row.cancelled_parts_cost_minor {
+                            entry.parts_cost += if row.delivered_at.is_some() { cost - row.parts_cost_minor } else { cost };
+                        } else { entry.cost_unknown = true; }
+                    }
+                    Some("used_acknowledged") => {
+                        if row.delivered_at.is_none() {
+                            entry.parts_cost += row.parts_cost_minor;
+                        }
                     }
                     _ => entry.cost_unknown = true,
                 }
@@ -1088,6 +1172,8 @@ pub async fn build_overview(
                 total_revenue_minor,
                 parts_cost_minor: if include_cost && !acc.cost_unknown { Some(acc.parts_cost) } else { None },
                 net_profit_minor: if include_cost && !acc.cost_unknown { Some(net) } else { None },
+                recorded_profit_minor: if include_cost { Some(net) } else { None },
+                needs_review: acc.cost_unknown,
             }
         })
         .collect();
@@ -1142,6 +1228,22 @@ pub async fn record_uncertain_repair_refund(conn: &mut SqliteConnection, id: &st
 mod accounting_tests {
     use super::*;
 
+    #[tokio::test]
+    async fn refund_is_selected_by_payment_date_not_cancellation_date() {
+        use sqlx::Connection;
+        let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
+        sqlx::query("CREATE TABLE cash_source_postings (source_kind TEXT, source_id TEXT, signed_minor INTEGER, occurred_at INTEGER)").execute(&mut conn).await.unwrap();
+        sqlx::query("INSERT INTO cash_source_postings VALUES ('repair_cash_refund','r1',-200,2000),('repair_deposit','r1',200,1000)").execute(&mut conn).await.unwrap();
+        assert!(period_repair_refunds(&mut conn, Some(1000), Some(1999)).await.unwrap().is_empty());
+        let payout = period_repair_refunds(&mut conn, Some(2000), Some(2999)).await.unwrap();
+        assert_eq!(payout.get("r1"), Some(&200));
+        let mut bucket = RepairKindFinancialBucket::empty("hardware", true);
+        apply_period_refund(&mut bucket, *payout.get("r1").unwrap());
+        assert_eq!(bucket.total_revenue_minor, -200);
+        assert_eq!(bucket.recorded_profit_minor, Some(-200));
+        assert_eq!(bucket.cash_collected_minor, -200);
+    }
+
     fn row(status: &str, parts_status: Option<&str>, cancel_cost: Option<i64>) -> RawRepairRow {
         RawRepairRow {
             id: "repair".into(), ticket_no: "R-1".into(), service_kind: "hardware".into(),
@@ -1190,6 +1292,24 @@ mod accounting_tests {
         add_to_bucket(&mut pending, &row("cancelled", None, None), false, false, true, false);
         assert_eq!(pending.parts_cost_minor, None);
         assert_eq!(pending.net_profit_minor, None);
+
+        let mut missing_used_cost = RepairKindFinancialBucket::empty("hardware", true);
+        add_to_bucket(&mut missing_used_cost, &row("cancelled", Some("used"), None), false, false, true, false);
+        assert_eq!(missing_used_cost.parts_cost_minor, None);
+        assert_eq!(missing_used_cost.net_profit_minor, None);
+        assert_eq!(missing_used_cost.pending_parts_count, 1);
+        assert_eq!(missing_used_cost.recorded_parts_cost_minor, Some(0));
+    }
+
+    #[test]
+    fn pending_cancellation_preserves_recorded_totals() {
+        let mut bucket = RepairKindFinancialBucket::empty("hardware", true);
+        add_to_bucket(&mut bucket, &row("delivered", None, None), true, true, false, false);
+        add_to_bucket(&mut bucket, &row("cancelled", None, None), false, false, true, false);
+        assert_eq!(bucket.parts_cost_minor, None);
+        assert_eq!(bucket.recorded_parts_cost_minor, Some(500));
+        assert_eq!(bucket.recorded_profit_minor, Some(500));
+        assert_eq!(bucket.pending_parts_count, 1);
     }
 
     #[test]
@@ -1220,6 +1340,7 @@ mod accounting_tests {
 
         let mut correction = RepairKindFinancialBucket::empty("hardware", true);
         add_to_bucket(&mut correction, &cancelled, false, false, true, false);
+        apply_period_refund(&mut correction, 200);
         assert_eq!(correction.cancelled_count, 1);
         assert_eq!(correction.verified_refund_minor, 200);
         assert_eq!(correction.total_revenue_minor, -200);

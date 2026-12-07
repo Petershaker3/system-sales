@@ -327,6 +327,80 @@ pub async fn record_repair_part_disposition(
         .map_err(|_| DomainError::StorageUnavailable).map_err(Into::into)
 }
 
+/// Record a manager's explicit acknowledgement for a historical cancelled
+/// repair whose legacy part cost has no inventory-linked issue records.
+/// This resolves report uncertainty using the value already on the ticket and
+/// deliberately does not create or modify stock movements.
+pub async fn acknowledge_legacy_repair_parts_used(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    repair_id: &str,
+) -> Result<(), RepairServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::ManageInventory)?;
+    if session.role() != Role::Manager {
+        return Err(DomainError::PermissionDenied.into());
+    }
+    let rid = RepairId::new(repair_id).ok_or(RepairError::NotFound)?;
+    let now = Timestamp::now();
+    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let actor = session.user_id();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval)
+        .await?
+        .ok_or(DomainError::OwnerApprovalRequired)?;
+    let repair = repair_repo::find_raw_by_id(&mut tx, rid.as_str())
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(RepairError::NotFound)?;
+    if repair.status != "cancelled" || repair.cancelled_parts_status.is_some() {
+        return Err(RepairError::AmountInvalid.into());
+    }
+    if repair_repo::repair_has_part_issues(&mut tx, rid.as_str())
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+    {
+        return Err(RepairError::AmountInvalid.into());
+    }
+
+    let review_id = uuid::Uuid::now_v7().to_string();
+    let evidence = "إقرار المدير: القطع المسجلة تاريخيًا تم استخدامها ولا توجد مشكلة. لم يتم إنشاء حركة مخزون أو تغيير كميته.";
+    repair_repo::insert_legacy_part_review(
+        &mut tx,
+        &review_id,
+        rid.as_str(),
+        evidence,
+        &actor.as_str(),
+        &approved_by.as_str(),
+        now.as_millis(),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    audit::append(
+        &mut tx,
+        actor,
+        audit::event::REPAIR_LEGACY_PARTS_USED_ACKNOWLEDGED,
+        now,
+        Some(serde_json::json!({
+            "repair_id": rid.as_str(),
+            "review_id": review_id,
+            "recorded_parts_cost_minor": repair.parts_cost_minor,
+            "inventory_changed": false,
+            "approved_by": approved_by.as_str(),
+            "evidence": evidence
+        }).to_string()),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    tx.commit()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(())
+}
+
 async fn can_view_cost(
     conn: &mut sqlx::SqliteConnection,
     role: Role,

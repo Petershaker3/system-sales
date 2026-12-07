@@ -2721,6 +2721,7 @@ pub async fn list_recent_sales_for_return(
     tokens: &dyn SecureTokenStore,
     query: Option<&str>,
     limit: Option<u32>,
+    offset: Option<u32>,
 ) -> Result<Vec<sales_repo::ReturnableSaleSummaryRow>, SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
@@ -2730,7 +2731,8 @@ pub async fn list_recent_sales_for_return(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     let bounded = limit.unwrap_or(25).clamp(1, 100);
-    sales_repo::list_recent_sales_for_return(&mut conn, query, bounded)
+    let bounded_offset = offset.unwrap_or(0).min(1_000_000);
+    sales_repo::list_recent_sales_for_return(&mut conn, query, bounded, bounded_offset)
         .await
         .map_err(|_| DomainError::StorageUnavailable.into())
 }
@@ -2827,6 +2829,23 @@ pub async fn financial_event_totals(
     }
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
     sales_repo::financial_event_totals(&mut conn, from_ms, to_ms_exclusive)
+        .await.map_err(|_| DomainError::StorageUnavailable.into())
+}
+
+/// Manager-only, event-dated document, line, and payment rows for reports.
+pub async fn financial_event_details(
+    pool: &SqlitePool, tokens: &dyn SecureTokenStore, from_ms: i64, to_ms_exclusive: i64,
+) -> Result<Vec<sales_repo::FinancialEventDetail>, SaleServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    if session.role() != crate::domain::identity::Role::Manager {
+        return Err(DomainError::PermissionDenied.into());
+    }
+    if from_ms >= to_ms_exclusive {
+        return Err(SaleServiceError::InvalidReportPeriod);
+    }
+    let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+    sales_repo::financial_event_details(&mut conn, from_ms, to_ms_exclusive)
         .await.map_err(|_| DomainError::StorageUnavailable.into())
 }
 

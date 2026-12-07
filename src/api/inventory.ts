@@ -125,6 +125,14 @@ export async function setUnitImei(unitId: string, imei: string): Promise<string>
   return invoke<string>('set_unit_imei', { unitId, imei });
 }
 
+/** Update descriptive fields on an in-stock phone. Cost is intentionally immutable here. */
+export async function updateUnitDetails(
+  unitId: string,
+  details: Omit<ProductUnit, 'id' | 'productId' | 'unitCostMinor' | 'createdAt'>,
+): Promise<void> {
+  return invoke<void>('update_unit_details', { unitId, details });
+}
+
 /** One product's physical count input during a Stock Count reconciliation (`ADR-034`). */
 export interface StockCountItemInput {
   readonly productId: string;

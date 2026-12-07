@@ -42,6 +42,7 @@
 }
 /* أدوار العناوين: كل درجة 1.25 من اللي تحتها — عنوان الشاشة 1.5 · النوافذ والأقسام 1.2 · الكروت 0.96 تقيل */
 .topbar h1 { font-size: 1.5rem; line-height: 1.2; margin: 0; font-weight: 700; white-space: nowrap; }
+.topbar .user-switch { order: -1; }
 .topbar .shop { color: var(--muted); font-size: .85rem; white-space: nowrap; }
 .status {
   display: inline-flex; align-items: center; gap: 6px; font-size: .8rem; color: var(--text-2);

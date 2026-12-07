@@ -593,6 +593,42 @@ pub async fn compute_services_window_totals(
     })
 }
 
+/// Return commission inputs whose creation or void event falls within [from, to).
+/// The caller assigns each signed event to the shop-local reporting window.
+pub async fn report_fee_events(
+    conn: &mut SqliteConnection,
+    from_ms: i64,
+    to_ms_exclusive: i64,
+) -> Result<Vec<ReportWalletFeeEvent>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT fee_minor, created_at, voided_at FROM wallet_ops
+         WHERE kind IN ('deposit','withdraw','bill','card','software')
+           AND ( (created_at >= ?1 AND created_at < ?2)
+              OR (voided_at >= ?1 AND voided_at < ?2) )
+         ORDER BY created_at, id",
+    )
+    .bind(from_ms)
+    .bind(to_ms_exclusive)
+    .fetch_all(&mut *conn)
+    .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(ReportWalletFeeEvent {
+                fee_minor: row.try_get("fee_minor")?,
+                created_at: row.try_get("created_at")?,
+                voided_at: row.try_get("voided_at")?,
+            })
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReportWalletFeeEvent {
+    pub fee_minor: i64,
+    pub created_at: i64,
+    pub voided_at: Option<i64>,
+}
+
 fn parse_user_id(raw: &str) -> Result<UserId, sqlx::Error> {
     raw.parse()
         .map(UserId::from_uuid)

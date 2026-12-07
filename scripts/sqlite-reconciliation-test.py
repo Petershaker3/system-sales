@@ -16,7 +16,7 @@ class LedgerReconciliation(unittest.TestCase):
         self.db = sqlite3.connect(':memory:')
         self.db.execute('PRAGMA foreign_keys=ON')
         paths = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
-        self.assertEqual(len(paths), 57)
+        self.assertEqual(len(paths), 58)
         for path in paths:
             self.db.executescript(path.read_text(encoding='utf-8'))
         self.db.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
@@ -107,7 +107,8 @@ class LedgerReconciliation(unittest.TestCase):
         prior.execute('PRAGMA foreign_keys=ON')
         try:
             paths = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
-            for path in paths[:-1]:
+            index_57 = next(index for index, path in enumerate(paths) if path.name.startswith('0057_'))
+            for path in paths[:index_57]:
                 prior.executescript(path.read_text(encoding='utf-8'))
             prior.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
             prior.execute("INSERT INTO products(id,name,disposition,status,created_by,updated_by,created_at,updated_at) VALUES('part','Synthetic part','quantity','active','u','u',0,0)")
@@ -115,7 +116,7 @@ class LedgerReconciliation(unittest.TestCase):
             prior.execute("INSERT INTO stock_movements(id,product_id,kind,quantity_delta,unit_cost_minor,cost_delta_minor,occurred_at,actor_id) VALUES('move','part','adjustment',-1,120,-120,2,'u')")
             prior.execute("INSERT INTO repair_part_issues VALUES('issue','repair','part','move',120,'u',2)")
             before = prior.execute("SELECT parts_cost_minor,part_name FROM repairs WHERE id='repair'").fetchone()
-            prior.executescript(paths[-1].read_text(encoding='utf-8'))
+            prior.executescript(paths[index_57].read_text(encoding='utf-8'))
             self.assertEqual(prior.execute("SELECT parts_cost_minor,part_name FROM repairs WHERE id='repair'").fetchone(), before)
             self.assertEqual(prior.execute("SELECT COUNT(*) FROM repair_part_issues WHERE repair_id='repair'").fetchone(), (1,))
             self.assertEqual(prior.execute('SELECT COUNT(*) FROM repair_part_issue_requests').fetchone(), (0,))
@@ -556,6 +557,63 @@ class LedgerReconciliation(unittest.TestCase):
         plan = self.db.execute("EXPLAIN QUERY PLAN SELECT SUM(total_minor) FROM sales WHERE occurred_at >= ? AND occurred_at < ? AND kind='sale'", (0, 150)).fetchall()
         self.assertTrue(any('idx_sales_occurred_at' in row[3] for row in plan), plan)
         self.assertEqual(self.db.execute('PRAGMA foreign_key_check').fetchall(), [])
+
+    def test_0058_upgrade_and_legacy_part_attestations_are_append_only(self):
+        prior = sqlite3.connect(':memory:')
+        prior.execute('PRAGMA foreign_keys=ON')
+        try:
+            paths = sorted((ROOT / 'src-tauri/src/data/migrations').glob('[0-9]*.sql'))
+            index_58 = next(index for index, path in enumerate(paths) if path.name.startswith('0058_'))
+            for path in paths[:index_58]:
+                prior.executescript(path.read_text(encoding='utf-8'))
+            prior.execute("INSERT INTO users(id,display_name,role,verifier,created_at,updated_at) VALUES('u','Fixture','manager','test-only',0,0)")
+            prior.execute("INSERT INTO repairs(id,ticket_no,device_name,issue,status,created_by,created_at,parts_cost_minor,part_name) VALUES('r-old','R-58','phone','fixture','cancelled','u',1,4500,'شاشة قديمة')")
+            prior.executescript(paths[index_58].read_text(encoding='utf-8'))
+            with self.assertRaises(sqlite3.IntegrityError):
+                prior.execute("INSERT INTO repair_legacy_part_reviews VALUES('rev-blank','r-old','used_acknowledged','   ','u','u',2)")
+            prior.execute("INSERT INTO repair_legacy_part_reviews VALUES('rev-1','r-old','used_acknowledged','تأكيد إداري من واقع السجلات','u','u',2)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                prior.execute("INSERT INTO repair_legacy_part_reviews VALUES('rev-2','r-old','used_acknowledged','محاولة ثانية','u','u',3)")
+            with self.assertRaises(sqlite3.IntegrityError):
+                prior.execute("UPDATE repair_legacy_part_reviews SET evidence='تعديل' WHERE id='rev-1'")
+            with self.assertRaises(sqlite3.IntegrityError):
+                prior.execute("DELETE FROM repair_legacy_part_reviews WHERE id='rev-1'")
+            self.assertEqual(prior.execute('PRAGMA integrity_check').fetchone(), ('ok',))
+            self.assertEqual(prior.execute('PRAGMA foreign_key_check').fetchall(), [])
+        finally:
+            prior.close()
+
+    def test_exchange_appears_once_in_event_totals_and_details(self):
+        self.db.execute("INSERT INTO departments(id,name,kind,cost_method,created_by,updated_by,created_at,updated_at) VALUES('d-phone','موبايلات','phone','moving_average','u','u',0,0),('d-item','إكسسوار','item','moving_average','u','u',0,0)")
+        self.db.execute("INSERT INTO products(id,name,department_id,disposition,status,created_by,updated_by,created_at,updated_at) VALUES('p-old','كابل','d-item','quantity','active','u','u',0,0),('p-new','شاحن','d-item','quantity','active','u','u',0,0)")
+        self.sale('s-orig', 100, 20000, 12000)
+        self.db.execute("INSERT INTO sale_lines(id,sale_id,line_no,product_id,product_name,disposition,quantity,unit_selling_price_minor,line_total_minor,line_cost_minor,department_id,cost_method) VALUES('sl-orig','s-orig',1,'p-old','كابل','quantity',1,20000,20000,12000,'d-item','moving_average')")
+        self.db.execute("INSERT INTO sale_payments(id,sale_id,payment_no,method,amount_minor,occurred_at) VALUES('sp-orig','s-orig',1,'cash',20000,100)")
+
+        self.sale('s-ret', 200, 20000, 12000, 'reversal', 's-orig')
+        self.db.execute("INSERT INTO sale_lines(id,sale_id,line_no,product_id,product_name,disposition,quantity,unit_selling_price_minor,line_total_minor,line_cost_minor,department_id,cost_method,reverses_line_id,return_condition) VALUES('sl-ret','s-ret',1,'p-old','كابل','quantity',1,20000,20000,12000,'d-item','moving_average','sl-orig','intact')")
+        self.db.execute("INSERT INTO sale_payments(id,sale_id,payment_no,method,amount_minor,occurred_at) VALUES('sp-ret','s-ret',1,'cash',20000,200)")
+        self.db.execute("INSERT INTO refund_payment_allocations VALUES('sp-ret','sp-orig',20000)")
+
+        self.sale('s-ex', 200, 35000, 22000)
+        self.db.execute("INSERT INTO sale_lines(id,sale_id,line_no,product_id,product_name,disposition,quantity,unit_selling_price_minor,line_total_minor,line_cost_minor,department_id,cost_method) VALUES('sl-ex','s-ex',1,'p-new','شاحن','quantity',1,35000,35000,22000,'d-item','moving_average')")
+        self.db.execute("INSERT INTO sale_payments(id,sale_id,payment_no,method,amount_minor,occurred_at) VALUES('sp-ex','s-ex',1,'cash',35000,200)")
+
+        self.db.execute("INSERT INTO sale_returns(id,original_sale_id,return_sale_id,exchange_sale_id,refund_minor,cost_returned_minor,damaged_cost_minor,reason,actor_id,approved_by,occurred_at) VALUES('sr-ex','s-orig','s-ret','s-ex',20000,12000,0,'استبدال','u','u',200)")
+
+        totals_sql = (ROOT / 'src-tauri/src/data/repositories/sales/financial_events.sql').read_text(encoding='utf-8')
+        details_sql = (ROOT / 'src-tauri/src/data/repositories/sales/financial_event_details.sql').read_text(encoding='utf-8')
+        self.assertEqual(self.db.execute(totals_sql, (150, 250)).fetchone(), (1, 35000, 22000, 1, 20000, 12000, 0, 0, 0, 0, 0))
+        rows = self.db.execute(details_sql, (150, 250)).fetchall()
+        kinds = [(row[0], row[1], row[3]) for row in rows]
+        self.assertEqual(kinds.count(('sale', 'document', 's-ex')), 1)
+        self.assertEqual(kinds.count(('sale', 'line', 's-ex')), 1)
+        self.assertEqual(kinds.count(('sale', 'payment', 's-ex')), 1)
+        self.assertEqual(kinds.count(('return', 'document', 's-ret')), 1)
+        self.assertEqual(kinds.count(('return', 'line', 's-ret')), 1)
+        self.assertEqual(kinds.count(('return', 'payment', 's-ret')), 1)
+        self.assertEqual(kinds.count(('return', 'payment_allocation', 's-ret')), 1)
+        self.assertEqual(len(rows), 7)
 
 
 if __name__ == '__main__':

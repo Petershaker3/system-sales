@@ -3,7 +3,7 @@
  * Partial/full line return, damaged stock routing, and single-operation exchange modal
  * (Plan item 1.11, `ADR-026`, `PLAN.md` §10, §19).
  */
-import { computed, nextTick, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
 import { describeError } from '../../api/errors';
 import WalletNumberChips from './WalletNumberChips.vue';
@@ -64,6 +64,10 @@ const searchQuery = ref(props.initialSaleReference ?? '');
 const searchInput = ref<HTMLInputElement | null>(null);
 const recentSales = ref<readonly ReturnableSaleSummary[]>([]);
 const loadingList = ref(false);
+const loadingMoreSales = ref(false);
+const hasMoreSales = ref(false);
+let recentSalesRequest = 0;
+let searchDebounceTimer: ReturnType<typeof setTimeout> | null = null;
 const loadingSale = ref(false);
 const busy = ref(false);
 
@@ -83,19 +87,54 @@ function payMethodLabel(method: string): string {
   return m ? m.name : method;
 }
 
-async function loadRecentSales(): Promise<void> {
-  loadingList.value = true;
+async function loadRecentSales(append = false): Promise<void> {
+  if (!append && searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+  const requestId = ++recentSalesRequest;
+  if (append) loadingMoreSales.value = true;
+  else {
+    loadingList.value = true;
+    recentSales.value = [];
+  }
   try {
-    recentSales.value = await listRecentSalesForReturn(
+    const rows = await listRecentSalesForReturn(
       searchQuery.value.trim() || null,
-      20
+      51,
+      append ? recentSales.value.length : 0,
     );
+    if (requestId !== recentSalesRequest) return;
+    const page = rows.slice(0, 50);
+    recentSales.value = append ? [...recentSales.value, ...page] : page;
+    hasMoreSales.value = rows.length > 50;
   } catch (err) {
+    if (requestId !== recentSalesRequest) return;
     toast(describeError(err), 'err');
   } finally {
-    loadingList.value = false;
+    if (requestId === recentSalesRequest) {
+      loadingList.value = false;
+      loadingMoreSales.value = false;
+    }
   }
 }
+
+function scheduleRecentSalesSearch(): void {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+  }
+  searchDebounceTimer = setTimeout(() => {
+    searchDebounceTimer = null;
+    void loadRecentSales();
+  }, 180);
+}
+
+onBeforeUnmount(() => {
+  if (searchDebounceTimer !== null) {
+    clearTimeout(searchDebounceTimer);
+    searchDebounceTimer = null;
+  }
+});
 
 async function selectSale(idOrRef: string): Promise<void> {
   const target = idOrRef.trim();
@@ -348,7 +387,7 @@ onMounted(async () => {
           :dir="searchQuery ? 'ltr' : 'rtl'"
           placeholder="ابحث برقم الفاتورة أو اسم العميل أو الصنف أو IMEI..."
           data-return-search
-          @input="loadRecentSales"
+          @input="scheduleRecentSalesSearch()"
         />
         <button
           type="button"
@@ -366,10 +405,10 @@ onMounted(async () => {
       </form>
 
       <!-- Recent Sales Strip -->
+      <div v-if="recentSales.length > 0 || loadingList" class="return-sales-picker">
       <div
         v-if="recentSales.length > 0"
-        class="chips"
-        style="margin-bottom: 14px; max-height: 88px; overflow-y: auto"
+        class="chips return-sales-list"
         data-return-recent-list
       >
         <button
@@ -399,6 +438,18 @@ onMounted(async () => {
             مرتجع جزئي
           </span>
         </button>
+      </div>
+      <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
+        <span class="muted small">الفواتير الظاهرة: {{ recentSales.length }}</span>
+        <button
+          v-if="hasMoreSales"
+          type="button"
+          class="btn sm"
+          :disabled="loadingMoreSales"
+          data-return-load-more
+          @click="loadRecentSales(true)"
+        >{{ loadingMoreSales ? 'جاري تحميل فواتير أقدم...' : 'تحميل فواتير أقدم' }}</button>
+      </div>
       </div>
 
       <div v-if="!inspection && !loadingSale" class="empty">
@@ -475,6 +526,30 @@ onMounted(async () => {
             </button>
           </div>
         </div>
+
+        <section class="card return-reason" aria-labelledby="ret-reason-title">
+          <div class="field">
+            <label id="ret-reason-title" class="lbl" for="ret-reason">سبب المرتجع / الاستبدال *</label>
+            <div class="chips" style="margin-bottom: 6px">
+              <button
+                v-for="preset in RETURN_REASON_PRESETS"
+                :key="preset"
+                type="button"
+                class="chip"
+                :class="{ on: reasonText === preset }"
+                :data-return-reason-chip="preset"
+                @click="reasonText = preset"
+              >{{ preset }}</button>
+            </div>
+            <input
+              id="ret-reason"
+              v-model="reasonText"
+              class="in"
+              placeholder="اكتب سبب المرتجع..."
+              data-return-reason
+            />
+          </div>
+        </section>
 
         <!-- Invoice Lines Table -->
         <div class="table-wrap" style="margin-bottom: 12px">
@@ -619,30 +694,6 @@ onMounted(async () => {
 
         <!-- Reason & Refund Method -->
         <div class="g2" style="margin-bottom: 12px">
-          <div class="field">
-            <label class="lbl" for="ret-reason">سبب المرتجع / الاستبدال</label>
-            <div class="chips" style="margin-bottom: 6px">
-              <button
-                v-for="preset in RETURN_REASON_PRESETS"
-                :key="preset"
-                type="button"
-                class="chip"
-                :class="{ on: reasonText === preset }"
-                :data-return-reason-chip="preset"
-                @click="reasonText = preset"
-              >
-                {{ preset }}
-              </button>
-            </div>
-            <input
-              id="ret-reason"
-              v-model="reasonText"
-              class="in"
-              placeholder="اكتب سبب المرتجع..."
-              data-return-reason
-            />
-          </div>
-
           <div class="field">
             <span class="lbl">طريقة رد الفلوس</span>
             <div class="chips" style="margin-bottom: 6px">
@@ -820,6 +871,20 @@ onMounted(async () => {
 </template>
 
 <style scoped>
+.return-sales-list {
+  max-height: 40vh;
+  overflow-y: auto;
+  align-content: start;
+  margin-block-end: 0.5rem;
+  padding: 0.25rem;
+}
+
+.return-reason {
+  display: grid;
+  gap: 0.5rem;
+  margin-block: 0.75rem;
+}
+
 .chip.on .tag {
   background: rgba(255, 255, 255, 0.22);
   color: #fff;

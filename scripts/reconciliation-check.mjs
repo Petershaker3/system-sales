@@ -42,7 +42,8 @@ try {
   await page.evaluate(() => {
     const original = window.__TAURI_INTERNALS__.invoke;
     window.__reconciliationOriginalInvoke = original;
-    window.__TAURI_INTERNALS__.invoke = (cmd, ...args) => cmd === 'expenses_overview' ? Promise.reject({ code: 'LOCAL_STORAGE_UNAVAILABLE' }) : original(cmd, ...args);
+    window.__TAURI_INTERNALS__.invoke = (cmd, ...args) => ['expenses_overview', 'sales_financial_event_totals'].includes(cmd)
+      ? Promise.reject({ code: 'LOCAL_STORAGE_UNAVAILABLE' }) : original(cmd, ...args);
   });
   await clickText('.rail .nav-btn', 'التقارير');
   await page.waitForSelector('[data-reports-incomplete] button');
@@ -67,7 +68,21 @@ try {
       return original(cmd, args, ...rest);
     };
   });
-  await page.click('[data-reports-incomplete] button');
+  await page.waitForSelector('[data-reports-event-components] button');
+  await page.evaluate(() => {
+    const original = window.__reconciliationOriginalInvoke;
+    window.__TAURI_INTERNALS__.invoke = (cmd, args, ...rest) => {
+      if (cmd === 'list_sales_history') return Promise.resolve([]);
+      if (cmd === 'sales_financial_event_totals') return Promise.resolve({
+        saleCount: 0, saleTotalMinor: 0, saleCostMinor: 0,
+        returnCount: 0, refundMinor: 0, intactCostMinor: 0, damagedCostMinor: 0,
+        cancellationCount: 0, cancelledTotalMinor: 0, cancelledCostMinor: 0, inconsistentCancellationCount: 0,
+      });
+      if (cmd === 'expenses_overview') return Promise.resolve({ rows: [], totalMinor: 0, count: 0 });
+      return original(cmd, args, ...rest);
+    };
+  });
+  await page.click('[data-reports-event-components] button');
   await page.waitForSelector('[data-day-net]');
   assert.equal(await page.$('[data-reports-incomplete]'), null);
   console.log('PASS retry recovers the report after synthetic sources succeed');
@@ -107,7 +122,19 @@ try {
   await page.evaluate(() => {
     const original = window.__reconciliationOriginalInvoke;
     window.__TAURI_INTERNALS__.invoke = async (cmd, ...args) => {
+      if (cmd === 'expenses_overview') return { rows: [], totalMinor: 0, count: 0 };
+      if (cmd === 'sales_financial_event_totals') return {
+        saleCount: 1, saleTotalMinor: 10000, saleCostMinor: 4000,
+        returnCount: 1, refundMinor: 0, intactCostMinor: 0, damagedCostMinor: 0,
+        cancellationCount: 0, cancelledTotalMinor: 0, cancelledCostMinor: 0,
+        inconsistentCancellationCount: 0,
+      };
       const value = await original(cmd, ...args);
+      if (cmd === 'repairs_overview') return {
+        ...value,
+        hardware: { ...value.hardware, netProfitMinor: 0 },
+        software: { ...value.software, netProfitMinor: 0 },
+      };
       if (cmd !== 'list_sales_history') return value;
       if (value.length === 0) throw new Error('fixture needs sales');
       return value.map((sale, index) => index === 0 ? { ...sale, returnCount: 1, alreadyRefundedMinor: 0, isCancelled: false } : sale);
@@ -116,8 +143,14 @@ try {
   await clickText('.rail .nav-btn', 'التقارير');
   await page.waitForSelector('[data-reports-incomplete] button');
   assert.match(await page.$eval('[data-reports-incomplete]', el => el.textContent), /مرتجعات/);
-  assert.equal(await page.$('[data-day-net]'), null, 'zero refund return must not show a trusted total');
-  console.log('PASS zero-value return hides incomplete report');
+  assert.ok(await page.$('[data-reports-reversal-ledger]'), 'invoice ledger should remain visible');
+  assert.match(await page.$eval('[data-reports-reversal-invoice]', el => el.textContent), /Ù„Ù‡Ø§ Ù…Ø±ØªØ¬Ø¹ Ù…Ø³Ø¬Ù„/);
+  assert.ok(await page.$('[data-reports-day-event-summary]'), 'event-backed day summary should remain visible');
+  assert.ok((await page.$eval('[data-day-net]', el => el.textContent)).trim(), 'event-backed net should be shown');
+  assert.equal(await page.$eval('[data-reports-day-rating]', el => el.dataset.dayRating), 'event-based');
+  assert.equal(await page.$eval('[data-reports-wa-summary]', el => el.disabled), false, 'event-backed WhatsApp summary should remain available');
+  assert.equal(await page.$eval('[data-reports-export]', el => el.disabled), true, 'legacy detail export stays blocked until reversal details reconcile');
+  console.log('PASS zero-value return keeps event-backed net, rating and WhatsApp available while legacy export stays blocked');
   await page.click('[data-open-shift-modal]');
   await page.waitForSelector('[data-close-shift-view]');
   assert.equal(await page.$eval('[data-shift-counted-input]', el => el.value), '', 'count must not be invented from estimate');

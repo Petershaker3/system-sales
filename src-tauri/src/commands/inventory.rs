@@ -371,6 +371,50 @@ pub async fn set_unit_imei(
     Ok(imei_use_cases::set_imei(&ctx.pool, ctx.tokens.as_ref(), &unit_id, &imei).await?)
 }
 
+/// Edit all descriptive details of one unit that remains in stock. Cost is not
+/// part of this payload; changing it must create a stock adjustment movement.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnitDetailsInputDto {
+    pub imei: String,
+    pub imei2: Option<String>,
+    pub color: Option<String>,
+    pub condition_grade: Option<String>,
+    pub battery_health_pct: Option<i64>,
+    pub accessories: Option<String>,
+    pub seller_name: Option<String>,
+    pub seller_phone: Option<String>,
+    pub seller_national_id: Option<String>,
+    pub intake_note: Option<String>,
+}
+
+#[tauri::command]
+pub async fn update_unit_details(
+    ctx: Ctx<'_>,
+    unit_id: String,
+    details: UnitDetailsInputDto,
+) -> Result<(), InventoryCommandError> {
+    imei_use_cases::update_unit_details(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &unit_id,
+        imei_use_cases::UnitDetailsInput {
+            imei: details.imei,
+            imei2: details.imei2,
+            color: details.color,
+            condition_grade: details.condition_grade,
+            battery_health_pct: details.battery_health_pct,
+            accessories: details.accessories,
+            seller_name: details.seller_name,
+            seller_phone: details.seller_phone,
+            seller_national_id: details.seller_national_id,
+            intake_note: details.intake_note,
+        },
+    )
+    .await?;
+    Ok(())
+}
+
 /// What the stock is worth at cost, in one answer (`value`, owner 2026-11-02).
 #[tauri::command]
 pub async fn stock_value(ctx: Ctx<'_>) -> Result<StockValueDto, InventoryCommandError> {

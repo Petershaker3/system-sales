@@ -126,6 +126,7 @@ export const ErrorCode = {
   RECEIPT_REFERENCE_INVALID: 'RECEIPT_REFERENCE_INVALID',
   RECEIPT_DATE_INVALID: 'RECEIPT_DATE_INVALID',
   RECEIPT_NOTE_INVALID: 'RECEIPT_NOTE_INVALID',
+  STOCK_ADJUSTMENT_REASON_INVALID: 'STOCK_ADJUSTMENT_REASON_INVALID',
   RECEIPT_NO_UNTRACKED_PIECES: 'RECEIPT_NO_UNTRACKED_PIECES',
   PRODUCT_DEVICE_TYPE_INVALID: 'PRODUCT_DEVICE_TYPE_INVALID',
   UNIT_COLOR_TOO_LONG: 'UNIT_COLOR_TOO_LONG',
@@ -261,6 +262,7 @@ export const ErrorCode = {
   WALLET_OP_NOT_FOUND: 'WALLET_OP_NOT_FOUND',
   WALLET_OP_ALREADY_VOIDED: 'WALLET_OP_ALREADY_VOIDED',
   WALLET_VOID_REASON_REQUIRED: 'WALLET_VOID_REASON_REQUIRED',
+  WALLET_REPORT_PERIOD_INVALID: 'WALLET_REPORT_PERIOD_INVALID',
 
   // النواقص (البند 1.15، ADR-030)
   SHORTAGE_NAME_REQUIRED: 'SHORTAGE_NAME_REQUIRED',
@@ -455,6 +457,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'تاريخ الشراء لازم يكون يوم حقيقي بصيغة سنة-شهر-يوم.',
   [ErrorCode.RECEIPT_NOTE_INVALID]:
     'ملاحظة التوريد لازم تكون من 1 لـ 300 حرف.',
+  [ErrorCode.STOCK_ADJUSTMENT_REASON_INVALID]:
+    'سبب تعديل المخزون مطلوب وبحد أقصى 300 حرف.',
   [ErrorCode.RECEIPT_NO_UNTRACKED_PIECES]:
     'كل القطع اللي في المخزن مسجّل ليها IMEI بالفعل — مفيش جهاز من غير رقم تسجله.',
   [ErrorCode.PRODUCT_DEVICE_TYPE_INVALID]:
@@ -679,6 +683,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'العملية دي اتلغت قبل كده بالفعل.',
   [ErrorCode.WALLET_VOID_REASON_REQUIRED]:
     'اكتب سبب إلغاء العملية الأول.',
+  [ErrorCode.WALLET_REPORT_PERIOD_INVALID]:
+    'فترة التقرير غير صالحة. اختار تاريخ بداية ونهاية صحيحين.',
 
   // النواقص (البند 1.15، ADR-030)
   [ErrorCode.SHORTAGE_NAME_REQUIRED]:

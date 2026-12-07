@@ -431,22 +431,27 @@ onMounted(() => {
           <input v-model="formName" required autocomplete="off" data-autofocus data-edit-name />
         </label>
 
-        <label class="field">
-          <span>النوع</span>
-          <select v-model="formDisposition" data-edit-disposition>
-            <option value="quantity">كمّي</option>
-            <option value="serialized">مسلسّل</option>
-            <option value="one_off">قطعة تُباع مرة واحدة</option>
-          </select>
-        </label>
+        <fieldset class="field choice-field" data-edit-disposition>
+          <legend>النوع</legend>
+          <div class="choice-row" role="group" aria-label="نوع تتبع الصنف">
+            <button v-for="option in [
+              { value: 'quantity', label: 'كمّي' },
+              { value: 'serialized', label: 'مسلسّل' },
+              { value: 'one_off', label: 'قطعة تُباع مرة واحدة' },
+            ]" :key="option.value" type="button" class="btn sm"
+              :aria-pressed="formDisposition === option.value"
+              @click="formDisposition = option.value as Disposition">{{ option.label }}</button>
+          </div>
+        </fieldset>
 
-        <label class="field">
-          <span>التصنيف</span>
-          <select v-model="formCategory" data-edit-category>
-            <option value="">من غير تصنيف</option>
-            <option v-for="c in categoryOptions" :key="c.id" :value="c.id">{{ c.label }}</option>
-          </select>
-        </label>
+        <fieldset class="field choice-field" data-edit-category>
+          <legend>التصنيف</legend>
+          <div class="choice-row" role="group" aria-label="تصنيف الصنف">
+            <button type="button" class="btn sm" :aria-pressed="formCategory === ''" @click="formCategory = ''">من غير تصنيف</button>
+            <button v-for="c in categoryOptions" :key="c.id" type="button" class="btn sm"
+              :aria-pressed="formCategory === c.id" @click="formCategory = c.id">{{ c.label }}</button>
+          </div>
+        </fieldset>
 
         <label class="field">
           <span>الباركود (اختياري)</span>
@@ -641,5 +646,19 @@ onMounted(() => {
 }
 .item-name {
   font-weight: 600;
+}
+.choice-field {
+  min-inline-size: 0;
+  border: 0;
+  padding: 0;
+}
+.choice-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-2, 0.5rem);
+}
+.choice-row button[aria-pressed="true"] {
+  outline: 2px solid currentColor;
+  outline-offset: 2px;
 }
 </style>

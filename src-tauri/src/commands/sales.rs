@@ -566,12 +566,14 @@ pub async fn list_recent_sales_for_return(
     ctx: Ctx<'_>,
     query: Option<String>,
     limit: Option<u32>,
+    offset: Option<u32>,
 ) -> Result<Vec<ReturnableSaleSummaryDto>, SalesCommandError> {
     let rows = use_cases::list_recent_sales_for_return(
         &ctx.pool,
         ctx.tokens.as_ref(),
         query.as_deref(),
         limit,
+        offset,
     )
     .await?;
     Ok(rows
@@ -856,6 +858,14 @@ pub async fn sales_financial_event_totals(
     ctx: Ctx<'_>, from_ms: i64, to_ms_exclusive: i64,
 ) -> Result<crate::data::repositories::sales::FinancialEventTotals, SalesCommandError> {
     use_cases::financial_event_totals(&ctx.pool, ctx.tokens.as_ref(), from_ms, to_ms_exclusive)
+        .await.map_err(Into::into)
+}
+
+#[tauri::command]
+pub async fn sales_financial_event_details(
+    ctx: Ctx<'_>, from_ms: i64, to_ms_exclusive: i64,
+) -> Result<Vec<crate::data::repositories::sales::FinancialEventDetail>, SalesCommandError> {
+    use_cases::financial_event_details(&ctx.pool, ctx.tokens.as_ref(), from_ms, to_ms_exclusive)
         .await.map_err(Into::into)
 }
 

@@ -203,6 +203,14 @@ pub struct WalletsOverviewDto {
     pub services_window: ServicesWindowTotalsDto,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReportWalletFeeEventDto {
+    pub fee_minor: i64,
+    pub created_at: i64,
+    pub voided_at: Option<i64>,
+}
+
 impl From<WalletsOverview> for WalletsOverviewDto {
     fn from(o: WalletsOverview) -> Self {
         Self {
@@ -234,6 +242,21 @@ pub async fn wallets_overview(
     )
     .await?;
     Ok(overview.into())
+}
+
+/// Read manager-report commission events with both operation and void dates.
+#[tauri::command]
+pub async fn report_wallet_fee_events(
+    ctx: Ctx<'_>,
+    from_ms: i64,
+    to_ms_exclusive: i64,
+) -> Result<Vec<ReportWalletFeeEventDto>, WalletCommandError> {
+    let events = use_cases::report_fee_events(&ctx.pool, ctx.tokens.as_ref(), from_ms, to_ms_exclusive).await?;
+    Ok(events.into_iter().map(|event| ReportWalletFeeEventDto {
+        fee_minor: event.fee_minor,
+        created_at: event.created_at,
+        voided_at: event.voided_at,
+    }).collect())
 }
 
 /// Record a customer wallet operation (`deposit` or `withdraw`) with a typed commission (`fee_minor`).

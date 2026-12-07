@@ -19,6 +19,26 @@ export type WalletOpKind =
   | 'software';
 export type WalletVia = 'drawer' | 'out';
 
+export interface ReportWalletFeeEvent {
+  readonly feeMinor: number;
+  readonly createdAt: number;
+  readonly voidedAt: number | null;
+}
+
+export function reportWalletFeeEvents(fromMs: number, toMsExclusive: number): Promise<ReportWalletFeeEvent[]> {
+  if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMsExclusive) || fromMs >= toMsExclusive) {
+    return Promise.reject(new Error('WALLET_REPORT_PERIOD_INVALID'));
+  }
+  return invoke<ReportWalletFeeEvent[]>('report_wallet_fee_events', { fromMs, toMsExclusive }).then(events => {
+    if (!Array.isArray(events) || events.some(event =>
+      !Number.isSafeInteger(event.feeMinor) || event.feeMinor < 0 ||
+      !Number.isSafeInteger(event.createdAt) ||
+      (event.voidedAt !== null && !Number.isSafeInteger(event.voidedAt)),
+    )) throw new Error('WALLET_REPORT_EVENT_DATA_INVALID');
+    return events;
+  });
+}
+
 export interface WalletRecord {
   readonly id: string;
   readonly name: string;

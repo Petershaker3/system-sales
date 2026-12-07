@@ -23,16 +23,10 @@ import NewPhoneModal from './NewPhoneModal.vue';
 import NewUsedPhoneModal from './NewUsedPhoneModal.vue';
 import ImeiCheckModal from './ImeiCheckModal.vue';
 import LabelsModal from './LabelsModal.vue';
-import StockCountModal from './StockCountModal.vue';
 import ShortagesPanel from './ShortagesPanel.vue';
 import { type RegisteredUsedPhone, listBrands, type BrandEntry } from '../../api/brands';
 import { listAllProductUnits, listReceipts, stockValue, type ReceiptRow, type StockValue } from '../../api/inventory';
 import {
-  buildCountSheet,
-  type CountScope,
-  countScopePieces,
-  countSheetPieces,
-  filterCountRows,
   isDeviceProduct,
   storeFigures,
 } from './count-sheet';
@@ -47,7 +41,7 @@ const props = defineProps<{
   incomingNonce?: number;
 }>();
 
-const activeTab = ref<'items' | 'devices' | 'receive' | 'count' | 'shortages' | 'damaged'>(
+const activeTab = ref<'items' | 'devices' | 'receive' | 'shortages' | 'damaged'>(
   'items'
 );
 const shortagesCount = ref(0);
@@ -59,7 +53,6 @@ const newUsedMode = ref<'catalog' | 'opening'>('catalog');
 const newItem = ref(false);
 const showImeiCheck = ref(false);
 const showLabels = ref(false);
-const showStockCount = ref(false);
 const labelsInitialProductId = ref<string | null>(null);
 const labelsInitialUnitId = ref<string | null>(null);
 /** Bumped after an item is registered, so the panels read the catalogue again. */
@@ -141,19 +134,8 @@ const damagedTotalCostMinor = computed<number | null>(() => {
   return hasCost ? sum : null;
 });
 
-const companyOf = (brandId: string | null): string => {
-  if (!brandId) return 'بدون شركة';
-  return brands.value.find((b) => b.id === brandId)?.name ?? 'بدون شركة';
-};
-
-/** The count sheet: phones by shelf (زراير / تانش) and everything counted by quantity. */
-const countSheet = computed(() =>
-  buildCountSheet(deviceProducts.value, companyOf)
-);
-const countScope = ref<CountScope>('all');
-const countRows = computed(() => filterCountRows(countSheet.value.rows, countScope.value));
-const countPieces = computed(() => countSheetPieces(countSheet.value));
-const scopePieces = computed(() => countScopePieces(countSheet.value, countScope.value));
+const companyOf = (brandId: string | null): string =>
+  brands.value.find((brand) => brand.id === brandId)?.name ?? 'بدون شركة';
 
 /** The four figures above the tabs: wholesale value, pieces, shortages, no price. */
 const figures = computed(() =>
@@ -411,19 +393,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       <button
         type="button"
         role="tab"
-        :aria-selected="activeTab === 'count'"
-        :class="{ active: activeTab === 'count' }"
-        data-store-tab="count"
-        @click="activeTab = 'count'"
-      >
-        <Icon name="scan-line" /> الجرد
-        <span v-if="figures.totalPieces > 0" class="inv-badge num" data-store-count-badge>
-          {{ num(figures.totalPieces) }}
-        </span>
-      </button>
-      <button
-        type="button"
-        role="tab"
         :aria-selected="activeTab === 'damaged'"
         :class="{ active: activeTab === 'damaged' }"
         data-store-tab="damaged"
@@ -465,9 +434,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
         "
       >
         <Icon name="recycle" /> شراء مستعمل من عميل
-      </button>
-      <button type="button" class="btn soft" data-open-stock-count @click="showStockCount = true">
-        <Icon name="scan-line" /> جرد بالمسح
       </button>
       <button type="button" class="btn ghost" data-open-labels @click="openLabelsModal()">
         <Icon name="tag" /> طباعة ملصقات
@@ -560,93 +526,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
     </template>
 
     <!-- الجرد: بالعدد، ومقسوم زراير وتانش زي ما الرف متقسم -->
-    <template v-else-if="activeTab === 'count'">
-      <section class="card" data-store-count>
-        <h3><Icon name="scan-line" /> الجرد بالعدد</h3>
-        <p class="sub">
-          عدّ الرف وقارن برقم السيستم. زراير وتانش منفصلين، والأصناف لوحدها.
-        </p>
-
-        <div class="count-figs">
-          <button
-            type="button"
-            class="count-fig"
-            :class="{ active: countScope === 'keypad' }"
-            data-count-scope="keypad"
-            @click="countScope = 'keypad'"
-          >
-            <small>زراير</small>
-            <b class="num">{{ num(countSheet.keypad.pieces) }}</b>
-            <span class="muted">{{ num(countSheet.keypad.models) }} موديل</span>
-          </button>
-          <button
-            type="button"
-            class="count-fig"
-            :class="{ active: countScope === 'touch' }"
-            data-count-scope="touch"
-            @click="countScope = 'touch'"
-          >
-            <small>تانش</small>
-            <b class="num">{{ num(countSheet.touch.pieces) }}</b>
-            <span class="muted">{{ num(countSheet.touch.models) }} موديل</span>
-          </button>
-          <button
-            type="button"
-            class="count-fig"
-            :class="{ active: countScope === 'all' }"
-            data-count-scope="all"
-            @click="countScope = 'all'"
-          >
-            <small>الكل</small>
-            <b class="num">{{ num(countPieces) }}</b>
-            <span class="muted">{{ num(countSheet.items.pieces) }} قطعة أصناف</span>
-          </button>
-        </div>
-
-        <p class="sub" data-count-scope-pieces>
-          {{ countScope === 'all' ? 'كل المخزن' : countScope === 'keypad' ? 'الزراير' : 'التانش' }}:
-          <b class="num">{{ num(scopePieces) }}</b> قطعة
-        </p>
-
-        <div v-if="countRows.length === 0" class="muted" data-count-empty>
-          مفيش موديلات في القسم ده.
-        </div>
-        <div v-else class="table-wrap">
-          <table class="t" data-count-table>
-            <thead>
-              <tr>
-                <th>الموديل</th>
-                <th>الشركة</th>
-                <th>النوع</th>
-                <th class="ta-n">القطع في السيستم</th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="r in countRows" :key="r.productId" :data-count-row="r.productId">
-                <td><b><bdi dir="auto">{{ r.name }}</bdi></b></td>
-                <td><bdi dir="auto">{{ r.company }}</bdi></td>
-                <td>{{ r.kind === 'keypad' ? 'زراير' : r.kind === 'touch' ? 'تانش' : 'غير محدد' }}</td>
-                <td class="ta-n num"><b>{{ num(r.pieces) }}</b></td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-
-        <p class="note">
-          <Icon name="clipboard-list" />
-          <span>
-            العدّ والفرق والتسوية بالمسح في «جرد بالمسح» تحت — هو اللي بيثبت الفرق في المخزن.
-          </span>
-        </p>
-      </section>
-    </template>
-
-    <!--
-      «رف الموبايلات» (كان اسمه «الأجهزة»، 2026-11-05).
-      التبويب كان بيقول «ملخص» وما بيورّي حاجة، فصاحب المحل ما عرفش هو بتاع إيه.
-      بقى قايمة حقيقية: كل موديل موبايل عنده كام قطعة وسعره كام، واللي من غير سعر
-      بيتفلتر بضغطة واحدة عشان يتسعّر. الأجهزة نفسها بالـIMEI مكانها «الهواتف».
-    -->
     <template v-else-if="activeTab === 'devices'">
       <section class="card" data-store-devices>
         <h3><Icon name="smartphone" /> رف الموبايلات</h3>
@@ -917,11 +796,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       :initial-unit-id="labelsInitialUnitId"
       @close="showLabels = false"
       @barcode-generated="reload += 1"
-    />
-    <StockCountModal
-      v-if="showStockCount"
-      @close="showStockCount = false"
-      @reconciled="reload += 1"
     />
   </div>
 </template>

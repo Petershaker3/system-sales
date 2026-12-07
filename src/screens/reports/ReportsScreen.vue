@@ -11,10 +11,10 @@ import { listUsers, type Session, type UserSummary } from '../../api/identity';
 import { listAllProductUnits, type ProductUnit } from '../../api/inventory';
 import { posCatalog, type PosProduct } from '../../api/pos';
 import { repairsOverview, type RepairsOverview } from '../../api/repairs';
-import { listSalesHistory, salesFinancialEvents, type SaleHistoryEntry, type SalesFinancialEvents } from '../../api/sales';
+import { listSalesHistory, salesFinancialEventDetails, salesFinancialEvents, type SaleHistoryEntry, type SalesFinancialEventDetail, type SalesFinancialEvents } from '../../api/sales';
 import { currentShiftSummary, type CurrentShiftState } from '../../api/shift';
 import { shortagesOverview, type ShortagesOverview } from '../../api/shortages';
-import { walletsOverview, type WalletsOverview } from '../../api/wallet';
+import { reportWalletFeeEvents, walletsOverview, type ReportWalletFeeEvent, type WalletsOverview } from '../../api/wallet';
 import type { ScreenId } from '../../shell/nav';
 import { appearance } from '../../ui/appearance';
 import {
@@ -32,7 +32,8 @@ import {
 } from '../../ui/format';
 import { openChatUrl } from '../../ui/external';
 import Icon from '../../ui/Icon.vue';
-import { affectedHistoryInWindow, reportAvailability, reportSource, reportWindowHasReversals, sourceErrorParts, type ReportWindow, type SourceState } from './report-availability';
+import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, recordedDayNet, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportSource, reportWindowHasReversals, salesEventProfit, sourceErrorParts, walletFeesInWindow, type ReportAvailabilityInput, type ReportAvailabilityIssue, type ReportWindow, type SourceState } from './report-availability';
+import { salesEventBreakdown } from './sales-event-breakdown';
 import { toast } from '../../ui/toast';
 import { buildWhatsAppUrl, normalizeEgyptianPhone } from '../pos/receipt';
 import {
@@ -95,6 +96,18 @@ const users = ref<readonly UserSummary[]>([]);
 const shiftState = ref<CurrentShiftState | null>(null);
 const todayWallets = ref<WalletsOverview | null>(null);
 const monthWallets = ref<WalletsOverview | null>(null);
+const todayWalletFeeEvents = ref<readonly ReportWalletFeeEvent[] | null>(null);
+const monthWalletFeeEvents = ref<readonly ReportWalletFeeEvent[] | null>(null);
+const dayWalletFeesByEvent = computed(() => {
+  if (!todayWalletFeeEvents.value) return null;
+  const from = dayStart(dayDate.value).getTime();
+  return walletFeesInWindow(todayWalletFeeEvents.value, from, addDays(new Date(from), 1).getTime());
+});
+const monthWalletFeesByEvent = computed(() => {
+  if (!monthWalletFeeEvents.value) return null;
+  const from = monthStart(selectedMonth.value).getTime();
+  return walletFeesInWindow(monthWalletFeeEvents.value, from, addDays(monthEnd(selectedMonth.value), 1).getTime());
+});
 const todayRepairs = ref<RepairsOverview | null>(null);
 const todayExpenses = ref<ExpenseOverview | null>(null);
 const monthRepairs = ref<RepairsOverview | null>(null);
@@ -102,6 +115,7 @@ const activeRepairReport = computed(() =>
   activeTab.value === 'month' ? monthRepairs.value : todayRepairs.value
 );
 const monthExpenses = ref<ExpenseOverview | null>(null);
+const activeExpenses = computed(() => activeTab.value === 'month' ? monthExpenses.value : todayExpenses.value);
 const shortagesData = ref<ShortagesOverview | null>(null);
 const posProducts = ref<readonly PosProduct[]>([]);
 const allUnits = ref<readonly ProductUnit[]>([]);
@@ -117,43 +131,87 @@ const dayReversalState = ref<SourceState>('loading');
 const monthReversalState = ref<SourceState>('loading');
 const dayReversals = ref(false);
 const monthReversals = ref(false);
-const dayAvailability = computed(() => reportAvailability({
-  base: baseState.value, auxiliary: dayState.value === 'ready' ? dayReversalState.value : dayState.value, historyLength: history.value.length,
+const dayAvailabilityInput = computed<ReportAvailabilityInput>(() => ({
+  base: baseState.value, auxiliary: dayState.value === 'ready' ? dayEventState.value !== 'ready' ? dayEventState.value : dayEventProfit.value === null || dayWalletFeesByEvent.value === null ? 'failed' : dayReversalState.value : dayState.value, historyLength: history.value.length,
   historyLimit: HISTORY_LIMIT, salesCostsAvailable: history.value.every(s => s.costTotalMinor != null && s.profitMinor != null),
-  hasReturnsOrCancellations: dayReversals.value || dayGuardWindows.value.some(window => affectedHistoryInWindow(history.value, window)),
+  hasReturnsOrCancellations: dayReversals.value || Boolean(dayEventTotals.value && (dayEventTotals.value.returnCount > 0 || dayEventTotals.value.cancellationCount > 0)) || dayGuardWindows.value.some(window => affectedHistoryInWindow(history.value, window)),
+  hasIncompleteHistoryEvidence: dayGuardWindows.value.some(window => missingHistoryEvidenceInWindow(history.value, window)),
   repairHardwareProfit: todayRepairs.value?.hardware.netProfitMinor,
   repairSoftwareProfit: todayRepairs.value?.software.netProfitMinor,
 }));
-const monthAvailability = computed(() => reportAvailability({
-  base: baseState.value, auxiliary: monthState.value === 'ready' ? monthReversalState.value : monthState.value, historyLength: history.value.length,
+const monthAvailabilityInput = computed<ReportAvailabilityInput>(() => ({
+  base: baseState.value, auxiliary: monthState.value === 'ready' ? monthEventState.value !== 'ready' ? monthEventState.value : monthEventProfit.value === null || monthWalletFeesByEvent.value === null ? 'failed' : monthReversalState.value : monthState.value, historyLength: history.value.length,
   historyLimit: HISTORY_LIMIT, salesCostsAvailable: history.value.every(s => s.costTotalMinor != null && s.profitMinor != null),
-  hasReturnsOrCancellations: monthReversals.value || affectedHistoryInWindow(history.value, monthGuardWindow.value),
+  hasReturnsOrCancellations: monthReversals.value || Boolean(monthEventTotals.value && (monthEventTotals.value.returnCount > 0 || monthEventTotals.value.cancellationCount > 0)) || affectedHistoryInWindow(history.value, monthGuardWindow.value),
+  hasIncompleteHistoryEvidence: missingHistoryEvidenceInWindow(history.value, monthGuardWindow.value),
   repairHardwareProfit: monthRepairs.value?.hardware.netProfitMinor,
   repairSoftwareProfit: monthRepairs.value?.software.netProfitMinor,
 }));
+const dayAvailability = computed(() => reportAvailability(dayAvailabilityInput.value));
+const monthAvailability = computed(() => reportAvailability(monthAvailabilityInput.value));
 const activeAvailability = computed(() => activeTab.value === 'today' ? dayAvailability.value : monthAvailability.value);
-
-// Independent, explicitly provisional event components. They never unlock the
-// legacy report or feed its profit, exports, charts or WhatsApp summary.
-const eventTotals = ref<SalesFinancialEvents | null>(null);
-const eventState = ref<SourceState>('loading');
-let eventRequest = 0;
-async function loadEvents(): Promise<void> {
-  const request = ++eventRequest;
-  eventTotals.value = null;
-  eventState.value = 'loading';
-  const start = activeTab.value === 'today' ? dayStart(dayDate.value) : monthStart(selectedMonth.value);
-  const end = activeTab.value === 'today' ? addDays(start, 1) : addDays(monthEnd(selectedMonth.value), 1);
-  try {
-    const data = await salesFinancialEvents(start.getTime(), end.getTime());
-    if (request !== eventRequest) return;
-    eventTotals.value = data;
-    eventState.value = 'ready';
-  } catch {
-    if (request === eventRequest) eventState.value = 'failed';
-  }
+const activeDetailsAvailability = computed(() => reportDetailsAvailability(activeTab.value === 'today' ? dayAvailabilityInput.value : monthAvailabilityInput.value));
+const reversalInvoiceRows = computed(() => {
+  const from = activeTab.value === 'today' ? dayStart(dayDate.value).getTime() : monthStart(selectedMonth.value).getTime();
+  const to = activeTab.value === 'today'
+    ? addDays(new Date(from), 1).getTime()
+    : addDays(monthEnd(selectedMonth.value), 1).getTime();
+  return history.value
+    .filter(sale => sale.occurredAt >= from && sale.occurredAt < to)
+    .reverse();
+});
+function availabilityMessagesFor(input: ReportAvailabilityInput, periodProfit: ReturnType<typeof salesEventProfit>): string[] {
+  return reportAvailabilityIssues(input).map((issue: ReportAvailabilityIssue) => {
+    switch (issue) {
+      case 'base_failed': return 'تعذّر تحميل مصدر أساسي للتقرير.';
+      case 'auxiliary_failed': return 'تعذّر تحميل مصدر مساعد للتقرير أو التحقق من حركات البيع.';
+      case 'history_limit': return `وصل سجل المبيعات إلى حد التحميل (${num(HISTORY_LIMIT)} سجل)، لذلك قد تكون هناك فواتير لم تدخل في التحليل.`;
+      case 'sales_costs_missing': {
+        const missing = history.value.filter(s => s.costTotalMinor == null || s.profitMinor == null).length;
+        return `بيانات التكلفة أو الربح غير مكتملة في ${num(missing)} من ${num(history.value.length)} سجل مبيعات محمّل.`;
+      }
+      case 'sales_reversals': return periodProfit
+        ? 'توجد مرتجعات أو إلغاءات. الملخص المؤرخ يعرض أثرها، والتفاصيل والمقارنات تظهر مع تنبيه عند اختلاف مصدرها.'
+        : 'توجد مرتجعات أو إلغاءات، وتعذّر تحميل ملخص الحركة؛ تعرض الأقسام المتاحة مع توضيح النقص.';
+      case 'sales_history_evidence_missing': return 'دليل بعض الفواتير غير مكتمل. تظل تفاصيل السجل والمقارنات معروضة مع تنبيه، ولا تُستبدل القيم المفقودة بصفر.';
+      case 'repair_profit_missing': return 'بيانات تكلفة أو ربح الصيانة غير مكتملة؛ تعرض بقية الحسابات، وصافي الصيانة يظل غير محسوم.';
+    }
+  });
 }
-watch([activeTab, dayDate, selectedMonth], () => { void loadEvents(); }, { immediate: true });
+const activeAvailabilityMessages = computed(() => {
+  const input = activeTab.value === 'today' ? dayAvailabilityInput.value : monthAvailabilityInput.value;
+  return availabilityMessagesFor(input, eventProfit.value);
+});
+const monthAvailabilityMessages = computed(() =>
+  availabilityMessagesFor(monthAvailabilityInput.value, monthEventProfit.value),
+);
+const activeReversalNotice = computed(() => {
+  const input = activeTab.value === 'today' ? dayAvailabilityInput.value : monthAvailabilityInput.value;
+  return input.hasReturnsOrCancellations && activeDetailsAvailability.value === 'ready'
+    ? 'الفترة تحتوي على مرتجعات أو إلغاءات. تفاصيل السجل أدناه تظل ظاهرة للمراجعة، وقد تختلف مجاميعها عن ملخص الحركة المؤرخ أعلاه.'
+    : '';
+});
+
+// Event-date gross profit is separate because it is not reconciled to cash,
+// inventory, repairs or expenses.
+const dayEventTotals = ref<SalesFinancialEvents | null>(null);
+const monthEventTotals = ref<SalesFinancialEvents | null>(null);
+const dayEventState = ref<SourceState>('loading');
+const monthEventState = ref<SourceState>('loading');
+const dayEventDetails = ref<readonly SalesFinancialEventDetail[] | null>(null);
+const dayEventDetailsState = ref<SourceState>('loading');
+const monthEventDetails = ref<readonly SalesFinancialEventDetail[] | null>(null);
+const monthEventDetailsState = ref<SourceState>('loading');
+const eventTotals = computed(() => activeTab.value === 'today' ? dayEventTotals.value : monthEventTotals.value);
+const eventState = computed(() => activeTab.value === 'today' ? dayEventState.value : monthEventState.value);
+const activePeriodState = computed(() => activeTab.value === 'today' ? dayState.value : monthState.value);
+const activeEventDetails = computed(() => activeTab.value === 'today' ? dayEventDetails.value : monthEventDetails.value);
+const activeEventDetailsState = computed(() => activeTab.value === 'today' ? dayEventDetailsState.value : monthEventDetailsState.value);
+const activeSalesEventBreakdown = computed(() => activeEventDetails.value ? salesEventBreakdown(activeEventDetails.value) : null);
+const dayEventProfit = computed(() => dayEventState.value === 'ready' && dayEventTotals.value ? salesEventProfit(dayEventTotals.value) : null);
+const monthEventProfit = computed(() => monthEventState.value === 'ready' && monthEventTotals.value ? salesEventProfit(monthEventTotals.value) : null);
+const eventProfit = computed(() => activeTab.value === 'today' ? dayEventProfit.value : monthEventProfit.value);
+const activeWalletFeesByEvent = computed(() => activeTab.value === 'today' ? dayWalletFeesByEvent.value : monthWalletFeesByEvent.value);
 
 
 function categoryNameById(id: string, fallback = ''): string {
@@ -180,14 +238,14 @@ function weekdayName(dayIndex: number): string {
   return fmtDay(new Date(2024, 0, 7 + dayIndex));
 }
 
-const todayData = computed(() =>
-  todayReport(
+const todayData = computed(() => {
+  return todayReport(
     history.value,
     dayDate.value,
     (d) => fmtDay(d),
     isDayToday.value ? 'النهارده' : 'اليوم المختار',
-  ),
-);
+  );
+});
 
 const maxWeekSalesMinor = computed(() =>
   Math.max(1, ...todayData.value.week.map((w) => w.salesMinor)),
@@ -461,7 +519,7 @@ const todayServicesCount = computed(() => {
 });
 
 const todayServicesFeeMinor = computed(
-  () => todayWallets.value?.servicesWindow.servicesFeeMinor ?? 0,
+  () => dayWalletFeesByEvent.value ?? 0,
 );
 
 const todayHardwareRevenueMinor = computed(
@@ -494,6 +552,19 @@ const todayExpensesMinor = computed(() => todayExpenses.value?.totalMinor ?? 0);
 const todayDrawerExpensesMinor = computed(() => todayExpenses.value?.drawerMinor ?? 0);
 const todayOutsideExpensesMinor = computed(() => todayExpenses.value?.outsideMinor ?? 0);
 
+const salesCostsComplete = computed(() =>
+  baseState.value === 'ready' &&
+  history.value.every(s => s.costTotalMinor != null && s.profitMinor != null),
+);
+
+const todayLegacyNetReady = computed(() =>
+  salesCostsComplete.value &&
+  dayState.value === 'ready' &&
+  todayServicesProfitMinor.value !== null &&
+  dayWalletFeesByEvent.value !== null &&
+  todayExpenses.value !== null,
+);
+
 const todayRating = computed(() =>
   rateDay({
     salesMinor: todayData.value.salesMinor,
@@ -520,7 +591,11 @@ const expensesInMonthOnly = computed(() => appearance.expensesDeduct === 'month'
 
 /** One line that says the same thing as the word, in money. */
 const todayRatingLine = computed(() => {
-  if (todayServicesProfitMinor.value === null) return 'صافي اليوم غير محسوم بسبب تكلفة صيانة غير مكتملة';
+  if (!todayLegacyNetReady.value) {
+    return todayRepairs.value !== null && todayServicesProfitMinor.value === null
+      ? 'صافي اليوم غير محسوم بسبب تكلفة صيانة غير مكتملة'
+      : 'صافي اليوم غير محسوم لعدم اكتمال أحد مصادر الفترة';
+  }
   const r = todayRating.value;
   if (r.idle) return 'لسه مفيش حركة النهارده — التقييم بيبدأ أول ما تبيع أو تستلم شغل';
   if (r.netMinor < 0) {
@@ -528,6 +603,49 @@ const todayRatingLine = computed(() => {
   }
   return `صافي النهارده ${money(r.netMinor)} بعد ${money(todayExpensesMinor.value)} مصاريف`;
 });
+
+const dayEventSummaryReady = computed(() => {
+  const repairs = todayRepairs.value;
+  return dayState.value === 'ready' &&
+    dayEventState.value === 'ready' &&
+    dayEventProfit.value !== null &&
+    dayWalletFeesByEvent.value !== null &&
+    todayExpenses.value !== null &&
+    repairs !== null &&
+    repairs.hardware.netProfitMinor !== null &&
+    repairs.software.netProfitMinor !== null;
+});
+
+const dayRecordedNet = computed<number | null>(() => {
+  const repairs = todayRepairs.value;
+  const goods = dayEventProfit.value;
+  const fees = dayWalletFeesByEvent.value;
+  const expenses = todayExpenses.value;
+  if (dayState.value !== 'ready' || dayEventState.value !== 'ready' || !repairs || !goods || fees === null || !expenses) return null;
+  const hardware = repairs.hardware.netProfitMinor ?? repairs.hardware.recordedProfitMinor;
+  const software = repairs.software.netProfitMinor ?? repairs.software.recordedProfitMinor;
+  if (hardware == null || software == null) return null;
+  return recordedDayNet([goods.grossProfitMinor, hardware, software, fees, expensesInMonthOnly.value ? 0 : -expenses.totalMinor]);
+});
+
+const dayEventRating = computed(() => {
+  if (!dayEventSummaryReady.value || !dayEventTotals.value || !dayEventProfit.value) return null;
+  const repairs = todayRepairs.value;
+  if (!repairs) return null;
+  return rateDay({
+    salesMinor: dayEventProfit.value.netSalesMinor,
+    goodsProfitMinor: dayEventProfit.value.grossProfitMinor,
+    servicesProfitMinor: repairs.hardware.netProfitMinor! + repairs.software.netProfitMinor!,
+    walletFeesMinor: dayWalletFeesByEvent.value!,
+    expensesMinor: todayExpensesMinor.value,
+    invoices: dayEventTotals.value.saleCount,
+    vsYesterday: null,
+  });
+});
+
+const canSendDailySummary = computed(() =>
+  dayAvailability.value === 'ready' || dayEventRating.value !== null || dayRecordedNet.value !== null,
+);
 
 const currentShiftNumber = computed(
   () =>
@@ -545,18 +663,24 @@ const monthSoftwareRevenueMinor = computed(
 );
 
 const monthWalletFeesMinor = computed(
-  () => monthWallets.value?.servicesWindow.servicesFeeMinor ?? 0,
+  () => monthWalletFeesByEvent.value ?? 0,
 );
 
 const monthExpensesMinor = computed(() => monthExpenses.value?.totalMinor ?? 0);
 
 /** What the month made after the money that left it (`ADR-047`). */
 const monthNetMinor = computed(() => {
+  if (!salesCostsComplete.value || monthState.value !== 'ready') return null;
   const hardware = monthRepairs.value?.hardware.netProfitMinor;
   const software = monthRepairs.value?.software.netProfitMinor;
-  if (hardware == null || software == null) return null;
-  return monthRep.value.T.profitMinor + hardware + software +
-    monthWalletFeesMinor.value - monthExpensesMinor.value;
+  if (hardware == null || software == null || monthWalletFeesByEvent.value === null || monthExpenses.value === null) return null;
+  return recordedDayNet([
+    monthRep.value.T.profitMinor,
+    hardware,
+    software,
+    monthWalletFeesByEvent.value,
+    -monthExpenses.value.totalMinor,
+  ]);
 });
 
 const smartAlerts = computed(() =>
@@ -570,8 +694,45 @@ const smartAlerts = computed(() =>
   }),
 );
 
-const dailyWhatsAppSummaryText = computed(() =>
-  formatDailyWhatsAppSummary({
+const dailyWhatsAppSummaryText = computed(() => {
+  if (dayAvailability.value !== 'ready' && !dayEventRating.value && dayRecordedNet.value !== null && dayEventProfit.value && todayRepairs.value) {
+    const repairs = todayRepairs.value;
+    const hardware = repairs.hardware.netProfitMinor ?? repairs.hardware.recordedProfitMinor;
+    const software = repairs.software.netProfitMinor ?? repairs.software.recordedProfitMinor;
+    return [
+      `ملخص اليوم حسب المسجل: ${fmtLong(dayDate.value)}، ${appearance.shopName || 'المحل'}`,
+      `صافي مبيعات البضاعة: ${money(dayEventProfit.value.netSalesMinor)}.`,
+      `مجمل ربح البضاعة: ${money(dayEventProfit.value.grossProfitMinor)}.`,
+      `ربح الصيانة حسب المسجل: ${hardware == null ? 'غير متاح' : money(hardware)}.`,
+      `ربح السوفت وير حسب المسجل: ${software == null ? 'غير متاح' : money(software)}.`,
+      `عمولات المحافظ: ${money(dayWalletFeesByEvent.value!)}.`,
+      expensesInMonthOnly.value ? 'المصاريف تخص ملخص الشهر حسب إعداد المحل.' : `مصاريف اليوم: ${money(todayExpensesMinor.value)}.`,
+      `صافي اليوم حسب المسجل: ${money(dayRecordedNet.value)}.`,
+      `تسويات القطع المعلقة: ${(repairs.hardware.pendingPartsCount ?? 0) + (repairs.software.pendingPartsCount ?? 0)}، والاستردادات المعلقة: ${repairs.hardware.unresolvedRefundCount + repairs.software.unresolvedRefundCount}.`,
+      'الأرقام قد تتغير بعد المراجعة، والتقييم النهائي غير مكتمل. لم تتم مطابقة النقدية والمخزون.',
+    ].join('\n');
+  }
+  if (dayAvailability.value !== 'ready' && dayEventRating.value && dayEventTotals.value && dayEventProfit.value && todayRepairs.value) {
+    const expensesText = expensesInMonthOnly.value
+      ? 'المصاريف تخص ملخص الشهر حسب إعداد المحل.'
+      : `مصاريف اليوم: ${money(todayExpensesMinor.value)}.`;
+    return [
+      `ملخص اليوم حسب تاريخ الحركة: ${fmtLong(dayDate.value)}، ${appearance.shopName || 'المحل'}`,
+      `فواتير أصلية: ${num(dayEventTotals.value.saleCount)} بإجمالي ${money(dayEventTotals.value.saleTotalMinor)}.`,
+      `المرتجعات: ${num(dayEventTotals.value.returnCount)} بإجمالي ${money(dayEventTotals.value.refundMinor)}.`,
+      `الإلغاءات: ${num(dayEventTotals.value.cancellationCount)} بإجمالي ${money(dayEventTotals.value.cancelledTotalMinor)}.`,
+      `صافي مبيعات البضاعة: ${money(dayEventProfit.value.netSalesMinor)}.`,
+      `مجمل ربح البضاعة التقديري: ${money(dayEventProfit.value.grossProfitMinor)}.`,
+      `صافي الصيانة: ${money(todayRepairs.value.hardware.netProfitMinor!)}.`,
+      `صافي السوفت وير: ${money(todayRepairs.value.software.netProfitMinor!)}.`,
+      `عمولات المحافظ: ${money(dayWalletFeesByEvent.value!)}.`,
+      expensesText,
+      `صافي اليوم: ${money(dayEventRating.value.netMinor)}.`,
+      `التقييم: ${dayEventRating.value.word}.`,
+      'هذا ملخص تقديري حسب تاريخ الحركة، وليس مطابقة للنقدية أو المخزون. مقارنة الأداء وتفاصيل المنتجات وطرق الدفع تحتاج مراجعة مستقلة.',
+    ].join('\n');
+  }
+  return formatDailyWhatsAppSummary({
     shopName: appearance.shopName || 'موبايل ستور',
     date: dayDate.value,
     shiftNumber: currentShiftNumber.value,
@@ -583,11 +744,11 @@ const dailyWhatsAppSummaryText = computed(() =>
     walletFeesMinor: todayServicesFeeMinor.value,
     expectedDrawerCashMinor: null,
     alerts: smartAlerts.value,
-  }),
-);
+  });
+});
 
 async function sendDailySummaryWhatsApp(): Promise<void> {
-  if (dayAvailability.value !== 'ready') return;
+  if (!canSendDailySummary.value) return;
   showWaSummaryPreview.value = true;
   const msg = dailyWhatsAppSummaryText.value;
   try {
@@ -601,12 +762,22 @@ async function sendDailySummaryWhatsApp(): Promise<void> {
   } catch {
     // Non-blocking clipboard fallback
   }
-  const ownerPhone = normalizeEgyptianPhone(appearance.shopPhone || '01000000000');
-  if (ownerPhone) {
-    const url = buildWhatsAppUrl(ownerPhone, msg);
-    if (url) openChatUrl(url);
+  const ownerPhone = normalizeEgyptianPhone(appearance.shopPhone);
+  if (!ownerPhone) {
+    toast('المعاينة جاهزة. أضف رقم واتساب المالك في الإعدادات لفتح الرسالة.', 'info');
+    return;
   }
-  toast('اتبعت ملخص اليوم على واتساب المالك', 'ok');
+  const url = buildWhatsAppUrl(ownerPhone, msg);
+  if (!url) {
+    toast('تعذّر فتح واتساب. النص متاح في المعاينة للنسخ.', 'info');
+    return;
+  }
+  const openResult = openChatUrl(url);
+  if (openResult === 'blocked' || openResult === 'refused') {
+    toast('المعاينة جاهزة لكن تعذّر فتح واتساب تلقائياً. انسخ النص من المعاينة.', 'info');
+    return;
+  }
+  toast('اتفتح واتساب بمسودة ملخص اليوم؛ راجعها قبل الإرسال.', 'ok');
 }
 
 function sendOverdueRepairWhatsApp(customerName: string, customerPhone: string, deviceName: string, ticketNo: string, isReady: boolean): void {
@@ -694,29 +865,87 @@ function onKeydown(e: KeyboardEvent): void {
 async function loadDayAuxiliary(day: Date): Promise<void> {
   const fromMs = dayStart(day).getTime();
   const toMs = addDays(dayStart(day), 1).getTime() - 1;
+  const toMsExclusive = toMs + 1;
   const request = ++dayRequest;
   dayState.value = 'loading';
+  todayRepairs.value = null;
+  todayExpenses.value = null;
+  todayWallets.value = null;
+  dayEventState.value = 'loading';
+  dayEventTotals.value = null;
+  dayEventDetails.value = null;
+  dayEventDetailsState.value = 'loading';
+  todayWalletFeeEvents.value = null;
   showWaSummaryPreview.value = false;
-  try {
-    const [wOv, rOv, eOv] = await Promise.all([
+  let receivedTotals: SalesFinancialEvents | null = null;
+  let receivedDetails: readonly SalesFinancialEventDetail[] | null = null;
+  const reconcileDetails = () => {
+    if (request !== dayRequest || receivedDetails === null || receivedTotals === null) return;
+    if (!financialEventDetailsMatchTotals(receivedDetails, receivedTotals)) {
+      dayEventDetails.value = null;
+      dayEventDetailsState.value = 'failed';
+      reportError.value = 'تفاصيل الحركات لا تطابق إجماليات الفترة';
+      return;
+    }
+    dayEventDetails.value = receivedDetails;
+    dayEventDetailsState.value = 'ready';
+  };
+  const eventLoad = reportSource('حركات المبيعات', salesFinancialEvents(fromMs, toMsExclusive))
+    .then(salesEvents => {
+      if (request !== dayRequest) return;
+      receivedTotals = salesEvents;
+      dayEventTotals.value = salesEvents;
+      dayEventState.value = 'ready';
+      reconcileDetails();
+    })
+    .catch(error => {
+      if (request !== dayRequest) return;
+      dayEventTotals.value = null;
+      dayEventState.value = 'failed';
+      dayEventDetails.value = null;
+      dayEventDetailsState.value = 'failed';
+      const failure = sourceErrorParts(error);
+      reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
+    });
+  const detailsLoad = reportSource('تفاصيل حركات المبيعات', salesFinancialEventDetails(fromMs, toMsExclusive))
+    .then(rows => {
+      if (request !== dayRequest) return;
+      receivedDetails = rows;
+      reconcileDetails();
+    })
+    .catch(error => {
+      if (request !== dayRequest) return;
+      dayEventDetails.value = null;
+      dayEventDetailsState.value = 'failed';
+      const failure = sourceErrorParts(error);
+      reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
+    });
+  const auxiliaryLoad = (async () => {
+    try {
+      const [wOv, rOv, eOv, feeEvents] = await Promise.all([
       reportSource('المحافظ والخدمات', walletsOverview(fromMs, fromMs, toMs)),
       reportSource('الصيانة', repairsOverview({ fromTs: fromMs, toTs: toMs })),
       reportSource('المصاريف', expensesOverview(fromMs, toMs)),
-    ]);
-    if (request !== dayRequest) return;
-    todayWallets.value = wOv;
-    todayRepairs.value = rOv;
-    todayExpenses.value = eOv;
-    dayState.value = 'ready';
-  } catch (error) {
-    if (request !== dayRequest) return;
-    todayWallets.value = null;
-    todayRepairs.value = null;
-    todayExpenses.value = null;
-    dayState.value = 'failed';
-    const failure = sourceErrorParts(error);
-    reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
-  }
+      reportSource('حركات عمولات المحافظ', reportWalletFeeEvents(fromMs, toMsExclusive)),
+      ]);
+      if (request !== dayRequest) return;
+      todayWallets.value = wOv;
+      todayRepairs.value = rOv;
+      todayExpenses.value = eOv;
+      todayWalletFeeEvents.value = feeEvents;
+      dayState.value = 'ready';
+    } catch (error) {
+      if (request !== dayRequest) return;
+      todayWallets.value = null;
+      todayRepairs.value = null;
+      todayExpenses.value = null;
+      todayWalletFeeEvents.value = null;
+      dayState.value = 'failed';
+      const failure = sourceErrorParts(error);
+      reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
+    }
+  })();
+  await Promise.all([eventLoad, detailsLoad, auxiliaryLoad]);
 }
 
 /**
@@ -742,38 +971,132 @@ function backToToday(): void {
   setReportDay(isoDay(new Date()));
 }
 
+function financialEventDetailsMatchTotals(rows: readonly SalesFinancialEventDetail[], totals: SalesFinancialEvents): boolean {
+  const docs = rows.filter(row => row.detailKind === 'document');
+  const sum = (kind: SalesFinancialEventDetail['eventKind'], field: 'amountMinor' | 'costMinor' | 'damagedCostMinor') =>
+    docs.filter(row => row.eventKind === kind).reduce((value, row) => value + (row[field] ?? 0), 0);
+  return docs.filter(row => row.eventKind === 'sale').length === totals.saleCount
+    && sum('sale', 'amountMinor') === totals.saleTotalMinor
+    && sum('sale', 'costMinor') === totals.saleCostMinor
+    && docs.filter(row => row.eventKind === 'return').length === totals.returnCount
+    && sum('return', 'amountMinor') === totals.refundMinor
+    && sum('return', 'costMinor') === totals.intactCostMinor
+    && sum('return', 'damagedCostMinor') === totals.damagedCostMinor
+    && docs.filter(row => row.eventKind === 'cancellation').length === totals.cancellationCount
+    && sum('cancellation', 'amountMinor') === totals.cancelledTotalMinor
+    && sum('cancellation', 'costMinor') === totals.cancelledCostMinor;
+}
+
+function eventKindLabel(kind: SalesFinancialEventDetail['eventKind']): string {
+  return ({ sale: 'بيع أصلي', return: 'مرتجع', cancellation: 'إلغاء' })[kind];
+}
+
+function eventDetailKindLabel(kind: SalesFinancialEventDetail['detailKind']): string {
+  return ({
+    document: 'إجمالي المستند',
+    line: 'بند',
+    payment: 'دفعة مسجلة',
+    payment_allocation: 'ربط دفعة المرتجع بمصدرها',
+  })[kind];
+}
+
 async function loadMonthAuxiliary(monthDate: Date): Promise<void> {
   const fromMs = monthStart(monthDate).getTime();
   const toMs = addDays(monthEnd(monthDate), 1).getTime() - 1;
+  const toMsExclusive = toMs + 1;
   const todayStartMs = dayStart(nowDate.value).getTime();
   const request = ++monthRequest;
   monthState.value = 'loading';
-  try {
-    const [wOv, rOv, eOv] = await Promise.all([
+  monthRepairs.value = null;
+  monthExpenses.value = null;
+  monthWallets.value = null;
+  monthEventState.value = 'loading';
+  monthEventTotals.value = null;
+  monthEventDetails.value = null;
+  monthEventDetailsState.value = 'loading';
+  monthWalletFeeEvents.value = null;
+  let receivedTotals: SalesFinancialEvents | null = null;
+  let receivedDetails: readonly SalesFinancialEventDetail[] | null = null;
+  const reconcileDetails = () => {
+    if (request !== monthRequest || receivedDetails === null || receivedTotals === null) return;
+    if (!financialEventDetailsMatchTotals(receivedDetails, receivedTotals)) {
+      monthEventDetails.value = null;
+      monthEventDetailsState.value = 'failed';
+      reportError.value = 'تفاصيل الحركات لا تطابق إجماليات الفترة';
+      return;
+    }
+    monthEventDetails.value = receivedDetails;
+    monthEventDetailsState.value = 'ready';
+  };
+  const eventLoad = reportSource('حركات المبيعات', salesFinancialEvents(fromMs, toMsExclusive))
+    .then(salesEvents => {
+      if (request !== monthRequest) return;
+      receivedTotals = salesEvents;
+      monthEventTotals.value = salesEvents;
+      monthEventState.value = 'ready';
+      reconcileDetails();
+    })
+    .catch(error => {
+      if (request !== monthRequest) return;
+      monthEventTotals.value = null;
+      monthEventState.value = 'failed';
+      monthEventDetails.value = null;
+      monthEventDetailsState.value = 'failed';
+      const failure = sourceErrorParts(error);
+      reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
+    });
+  const detailsLoad = reportSource('تفاصيل حركات المبيعات', salesFinancialEventDetails(fromMs, toMsExclusive))
+    .then(rows => {
+      if (request !== monthRequest) return;
+      receivedDetails = rows;
+      reconcileDetails();
+    })
+    .catch(error => {
+      if (request !== monthRequest) return;
+      monthEventDetails.value = null;
+      monthEventDetailsState.value = 'failed';
+      const failure = sourceErrorParts(error);
+      reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
+    });
+  const auxiliaryLoad = (async () => {
+    try {
+      const [wOv, rOv, eOv, feeEvents] = await Promise.all([
       reportSource('المحافظ والخدمات', walletsOverview(todayStartMs, fromMs, toMs)),
       reportSource('الصيانة', repairsOverview({ fromTs: fromMs, toTs: toMs })),
       reportSource('المصاريف', expensesOverview(fromMs, toMs)),
-    ]);
-    if (request !== monthRequest) return;
-    monthWallets.value = wOv;
-    monthRepairs.value = rOv;
-    monthExpenses.value = eOv;
-    monthState.value = 'ready';
-  } catch (error) {
-    if (request !== monthRequest) return;
-    monthWallets.value = null;
-    monthRepairs.value = null;
-    monthExpenses.value = null;
-    monthState.value = 'failed';
-    const failure = sourceErrorParts(error);
-    reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
-  }
+      reportSource('حركات عمولات المحافظ', reportWalletFeeEvents(fromMs, toMsExclusive)),
+      ]);
+      if (request !== monthRequest) return;
+      monthWallets.value = wOv;
+      monthRepairs.value = rOv;
+      monthExpenses.value = eOv;
+      monthWalletFeeEvents.value = feeEvents;
+      monthState.value = 'ready';
+    } catch (error) {
+      if (request !== monthRequest) return;
+      monthWallets.value = null;
+      monthRepairs.value = null;
+      monthExpenses.value = null;
+      monthWalletFeeEvents.value = null;
+      monthState.value = 'failed';
+      const failure = sourceErrorParts(error);
+      reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
+    }
+  })();
+  await Promise.all([eventLoad, detailsLoad, auxiliaryLoad]);
+}
+
+function retryActiveEvents(): void {
+  if (activeTab.value === 'today') void loadDayAuxiliary(dayDate.value);
+  else void loadMonthAuxiliary(selectedMonth.value);
 }
 
 async function loadAll(): Promise<void> {
   baseState.value = 'loading';
   reportError.value = '';
   nowDate.value = new Date();
+  const dayEventsLoad = loadDayAuxiliary(dayDate.value);
+  const monthEventsLoad = loadMonthAuxiliary(selectedMonth.value);
   try {
     const [
       salesData,
@@ -796,17 +1119,16 @@ async function loadAll(): Promise<void> {
     categories.value = catsData;
     users.value = usersData;
     shiftState.value = shiftData;
-    await loadDayAuxiliary(dayDate.value);
     shortagesData.value = shOv;
     posProducts.value = posCat.products;
     allUnits.value = unitsList;
-    await loadMonthAuxiliary(selectedMonth.value);
     baseState.value = 'ready';
   } catch (err) {
     baseState.value = 'failed';
     const failure = sourceErrorParts(err);
     reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
   }
+  await Promise.all([dayEventsLoad, monthEventsLoad]);
 }
 
 watch(selectedMonth, (next) => {
@@ -814,14 +1136,105 @@ watch(selectedMonth, (next) => {
 });
 
 function exportCsv(): void {
-  if (monthAvailability.value !== 'ready') return;
   const R = monthRep.value;
+  if (monthAvailability.value !== 'ready' || monthEventState.value === 'ready') {
+    const totals = monthEventTotals.value;
+    const profit = monthEventProfit.value;
+
+    const escapeCsv = (value: unknown): string => {
+      const raw = String(value ?? '');
+      const safe = /^[=+\-@]/.test(raw) ? `'${raw}` : raw;
+      return `"${safe.replaceAll('"', '""')}"`;
+    };
+    const eventRows: unknown[][] = [
+      ['نوع السجل', 'البند', 'القيمة', 'ملاحظة'],
+      ['ملخص حركة مؤرخ', 'الشهر', fmtMonth(selectedMonth.value), 'معاينة غير مراجعة'],
+      ...monthAvailabilityMessages.value.map(message => ['تحذير التقرير', message, '', 'القيمة المعنية لم تُخفَ، راجع التنبيه']),
+      ...(monthEventDetailsState.value === 'ready' ? [] : [['تفاصيل الحركة', 'غير متاحة', '', 'تعذر تحميل التفاصيل، لم نستبدلها بصفر']]),
+      ['ملخص حركة مؤرخ', 'عدد فواتير البيع الأصلية', totals?.saleCount ?? '', totals ? 'حسب تاريخ البيع' : 'غير متاح: تعذر تحميل ملخص الحركة'],
+      ['ملخص حركة مؤرخ', 'إجمالي فواتير البيع الأصلية بالجنيه', totals ? totals.saleTotalMinor / 100 : '', 'قبل المرتجعات والإلغاءات'],
+      ['ملخص حركة مؤرخ', 'تكلفة فواتير البيع الأصلية بالجنيه', totals ? totals.saleCostMinor / 100 : '', 'حسب تكلفة مستند البيع'],
+      ['ملخص حركة مؤرخ', 'عدد المرتجعات', totals?.returnCount ?? '', 'حسب تاريخ حركة المرتجع'],
+      ['ملخص حركة مؤرخ', 'مبالغ المرتجعات بالجنيه', totals ? totals.refundMinor / 100 : '', 'حسب سجل المرتجعات'],
+      ['ملخص حركة مؤرخ', 'تكلفة المرتجع السليم بالجنيه', totals ? totals.intactCostMinor / 100 : '', 'تعود للمخزون وفق السجل'],
+      ['ملخص حركة مؤرخ', 'تكلفة المرتجع التالف بالجنيه', totals ? totals.damagedCostMinor / 100 : '', 'لا تعود للمخزون'],
+      ['ملخص حركة مؤرخ', 'عدد الإلغاءات', totals?.cancellationCount ?? '', 'حسب تاريخ حركة الإلغاء'],
+      ['ملخص حركة مؤرخ', 'مبالغ الإلغاءات بالجنيه', totals ? totals.cancelledTotalMinor / 100 : '', 'حسب سجل الإلغاءات'],
+      ['ملخص حركة مؤرخ', 'تكلفة الإلغاءات بالجنيه', totals ? totals.cancelledCostMinor / 100 : '', 'حسب تكلفة مستند الإلغاء'],
+      ['ملخص حركة مؤرخ', 'صافي المبيعات بعد العكس بالجنيه', profit ? profit.netSalesMinor / 100 : '', 'تقديري، لا يثبت مطابقة النقدية'],
+      ['ملخص حركة مؤرخ', 'مجمل ربح البضاعة التقديري بالجنيه', profit ? profit.grossProfitMinor / 100 : '', 'لا يثبت مطابقة المخزون'],
+      ...(monthEventDetailsState.value === 'ready' && monthEventDetails.value
+        ? salesEventBreakdown(monthEventDetails.value).categories.map(category => [
+          'تقسيم حسب نوع الصنف', category.label, category.netSalesMinor / 100,
+          `تكلفة صافية ${category.netCostMinor / 100}، ربح بضاعة تقديري ${category.estimatedGrossProfitMinor / 100}`,
+        ])
+        : [['تقسيم حسب نوع الصنف', 'غير متاح', '', 'تعذر تحميل التفاصيل']]),
+      ['تقسيم حسب نوع الصنف', 'فرق خصم أو زيادة غير موزع على البنود', monthEventDetails.value ? salesEventBreakdown(monthEventDetails.value).unallocatedAdjustmentMinor / 100 : '',
+        monthEventDetails.value ? 'يبقى منفصلًا عن ربح نوع الصنف' : 'التفاصيل غير متاحة'],
+      ...([['هاردوير', monthRepairs.value?.hardware], ['سوفت وير', monthRepairs.value?.software]] as const).flatMap(([name, bucket]) => [
+        ['نشاط الصيانة', `${name}: التحصيل المسجل`, bucket == null ? '' : bucket.totalRevenueMinor / 100, bucket == null ? (monthState.value === 'loading' ? 'المصدر قيد التحميل' : 'المصدر غير متاح') : 'بعد الاسترداد الموثق'],
+        ['نشاط الصيانة', `${name}: تكلفة مسجلة`, bucket?.recordedPartsCostMinor == null ? '' : bucket.recordedPartsCostMinor / 100, bucket == null && monthState.value === 'loading' ? 'المصدر قيد التحميل' : 'التكلفة المسجلة، وقد تحتاج تسوية'],
+        ['نشاط الصيانة', `${name}: ربح حسب المسجل`, bucket?.recordedProfitMinor == null ? '' : bucket.recordedProfitMinor / 100, bucket == null ? (monthState.value === 'loading' ? 'المصدر قيد التحميل' : 'المصدر غير متاح') : `تسويات قطع معلقة ${bucket.pendingPartsCount ?? 0}، استردادات معلقة ${bucket.unresolvedRefundCount}`],
+      ]),
+      ['تنبيه الصيانة', 'إلغاءات بدون تاريخ', monthRepairs.value == null ? '' : monthRepairs.value.undatedCancellations.length, monthRepairs.value == null ? (monthState.value === 'loading' ? 'المصدر قيد التحميل' : 'المصدر غير متاح') : 'لا يُفترض تاريخ للإلغاء'],
+      ['نشاط المحفظة', 'عمولات صافية', monthWalletFeesByEvent.value == null ? '' : monthWalletFeesByEvent.value / 100,
+        monthWalletFeesByEvent.value == null ? (monthState.value === 'loading' ? 'المصدر قيد التحميل' : 'المصدر غير متاح') : 'إضافة عند التسجيل وخصم عند الإلغاء'],
+      ['المصروفات', 'إجمالي المصروفات', monthExpenses.value == null ? '' : -monthExpenses.value.totalMinor / 100,
+        monthExpenses.value == null ? (monthState.value === 'loading' ? 'المصدر قيد التحميل' : 'مصدر المصروفات غير متاح') : `${monthExpenses.value.count} بند، درج ${monthExpenses.value.drawerMinor / 100}، خارج الدرج ${monthExpenses.value.outsideMinor / 100}`],
+      [],
+    ];
+    eventRows.push([]);
+    eventRows.push(['تفاصيل الحركة', 'النوع', 'تاريخ الحركة', 'المستند', 'الفاتورة الأصلية', 'الصنف', 'تصنيف الصنف', 'الصنف الأصلي المرتبط', 'الكمية', 'المبلغ ج.م', 'التكلفة ج.م', 'تكلفة التالف ج.م', 'حالة المرتجع', 'وسيلة الدفع', 'مبلغ الدفع ج.م', 'ملاحظة المطابقة']);
+    const details = monthEventDetails.value ?? [];
+    const kindLabel = (kind: SalesFinancialEventDetail['eventKind']) => ({ sale: 'بيع', return: 'مرتجع', cancellation: 'إلغاء' }[kind]);
+    const detailLabel = (kind: SalesFinancialEventDetail['detailKind']) => ({ document: 'مستند', line: 'بند', payment: 'دفعة', payment_allocation: 'ربط دفعة المرتجع بمصدرها' }[kind]);
+    for (const row of details) {
+      eventRows.push([
+        detailLabel(row.detailKind), kindLabel(row.eventKind), fmtLong(new Date(row.occurredAt)),
+        row.eventReference ?? 'رابط المستند غير موجود', row.originalReference ?? '', row.productName ?? '',
+        row.productKind === 'phone' ? 'هاتف' : row.productKind === 'item' ? 'إكسسوار' : row.detailKind === 'line' ? 'غير مصنف' : '',
+        row.linkedProductName ?? '', row.quantity ?? '', row.amountMinor == null ? '' : row.amountMinor / 100,
+        row.costMinor == null ? '' : row.costMinor / 100,
+        row.damagedCostMinor == null ? '' : row.damagedCostMinor / 100,
+        row.returnCondition ?? '', row.paymentMethod ?? '',
+        row.paymentAmountMinor == null ? '' : row.paymentAmountMinor / 100, '',
+      ]);
+    }
+    const documents = details.filter(row => row.detailKind === 'document');
+    for (const doc of documents) {
+      const matching = details.filter(row => row.eventKind === doc.eventKind && row.eventReference === doc.eventReference);
+      const linesTotal = matching.filter(row => row.detailKind === 'line').reduce((sum, row) => sum + (row.amountMinor ?? 0), 0);
+      const paymentsTotal = matching.filter(row => row.detailKind === 'payment').reduce((sum, row) => sum + (row.paymentAmountMinor ?? 0), 0);
+      const headerAmount = doc.amountMinor ?? 0;
+      const lineDifference = headerAmount - linesTotal;
+      const paymentDifference = headerAmount - paymentsTotal;
+      if (lineDifference !== 0) eventRows.push(['مطابقة المستند', kindLabel(doc.eventKind), fmtLong(new Date(doc.occurredAt)), doc.eventReference ?? '', doc.originalReference ?? '', '', '', '', '', lineDifference / 100, '', '', '', '', '', 'فرق إجمالي المستند عن مجموع البنود، يظل فرقًا على مستوى الفاتورة']);
+      if (paymentDifference !== 0) eventRows.push(['مطابقة الدفع', kindLabel(doc.eventKind), fmtLong(new Date(doc.occurredAt)), doc.eventReference ?? '', doc.originalReference ?? '', '', '', '', '', paymentDifference / 100, '', '', '', '', '', 'فرق إجمالي المستند عن الدفعات المسجلة، يحتاج مراجعة مصدر الدفع']);
+    }
+    const adjustmentRows = details.filter(row => row.detailKind === 'payment_allocation');
+    if (adjustmentRows.length === 0 && (totals?.returnCount ?? 0) > 0) {
+      eventRows.push(['مراجعة توزيع الدفع', '', '', '', '', '', '', '', '', '', '', '', '', '', '', 'لم تسجل روابط موثقة بين دفعات المرتجع ودفعات البيع الأصلية']);
+    }
+    const csv = eventRows.map(row => row.map(escapeCsv).join(',')).join('\n');
+    if (typeof window !== 'undefined' && !(typeof navigator !== 'undefined' && navigator.webdriver === true)) {
+      const blob = new Blob(['\uFEFF' + csv], { type: 'text/csv;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `report-${monthKey(selectedMonth.value)}-event-ledger.csv`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+    toast('تم تصدير ملخص الحركة وسجل الفواتير الأصلية', 'ok');
+    return;
+  }
   const lines = [
     ['تنبيه', 'تقديرات غير مُطابَقة وغير معتمدة مالياً'],
     ['الشهر', fmtMonth(R.from)],
     ['المبيعات (ج.م)', String(R.T.salesMinor / 100)],
     ['الربح التقديري غير المُطابَق (ج.م)', String(R.T.profitMinor / 100)],
     ['عدد الفواتير', String(R.T.invoices)],
+    ...monthAvailabilityMessages.value.map(message => ['تحذير التقرير', message]),
     ['إيراد الصيانة (ج.م)', String(monthHardwareRevenueMinor.value / 100)],
     ['إيراد السوفت وير (ج.م)', String(monthSoftwareRevenueMinor.value / 100)],
     ['عمولات المحافظ (ج.م)', String(monthWalletFeesMinor.value / 100)],
@@ -845,7 +1258,10 @@ function exportCsv(): void {
 }
 
 function printReport(): void {
-  if (activeAvailability.value !== 'ready') return;
+  if (activeAvailability.value === 'loading') {
+    toast('انتظر اكتمال تحميل التقرير قبل الطباعة', 'info');
+    return;
+  }
   if (
     typeof window !== 'undefined' &&
     typeof window.print === 'function' &&
@@ -928,15 +1344,16 @@ onBeforeUnmount(() => {
         type="button"
         class="btn primary"
         data-reports-wa-summary
-        :disabled="dayAvailability !== 'ready'"
+        :disabled="!canSendDailySummary"
+        :title="dayAvailability === 'ready' ? 'ملخص اليوم المعتاد' : 'ملخص يومي مبني على حركات البيع والمرتجع والإلغاء'"
         @click="sendDailySummaryWhatsApp"
       >
-        <Icon name="message-circle" /> ملخص اليوم واتساب للمالك
+        <Icon name="message-circle" /> {{ dayAvailability === 'ready' ? 'ملخص اليوم واتساب للمالك' : 'ملخص الحركات واتساب للمالك' }}
       </button>
-      <button type="button" class="btn" data-reports-export :disabled="monthAvailability !== 'ready'" @click="exportCsv">
-        <Icon name="download" /> تصدير Excel
+      <button type="button" class="btn" data-reports-export  @click="exportCsv">
+        <Icon name="download" /> تصدير الشهر Excel
       </button>
-      <button type="button" class="btn" data-reports-print :disabled="activeAvailability !== 'ready'" @click="printReport">
+      <button type="button" class="btn" data-reports-print :disabled="activeAvailability === 'loading'" @click="printReport">
         <Icon name="printer" /> طباعة
       </button>
     </div>
@@ -944,12 +1361,33 @@ onBeforeUnmount(() => {
     <div v-if="activeAvailability !== 'ready'" class="card" role="alert" data-reports-incomplete>
       <p v-if="activeAvailability === 'loading'">بيتحمّل التقرير…</p>
       <template v-else>
-        <p>التقرير غير مكتمل؛ تعذّر تحميل مصدر، أو بيانات التكلفة غير متاحة، أو سجل المبيعات بلغ حد التحميل. الأرقام مش معروضة كصفر.</p>
-        <p v-if="(activeTab === 'today' ? dayReversals || dayGuardWindows.some(window => affectedHistoryInWindow(history, window)) : monthReversals || affectedHistoryInWindow(history, monthGuardWindow))">الفترة أو مقارناتها تحتوي على مرتجعات أو إلغاءات، أو بيانات المرتجعات غير متاحة؛ التقرير الحالي لا يحسب أثرها حسب تاريخ الحركة.</p>
-        <p v-if="(activeTab === 'today' ? dayReversalState : monthReversalState) === 'failed'">تعذّر التحقق من حركات المرتجعات والإلغاءات؛ التقرير غير متاح.</p>
+        <p v-if="activeTab === 'today' && dayEventRating">تفاصيل المنتجات وطرق الدفع والمقارنات التاريخية غير مكتملة. صافي اليوم والتقييم وملخص واتساب أدناه محسوبة من الحركات المؤرخة، ولم نستبدل أي قيمة مفقودة بصفر:</p>
+        <p v-else>التقرير يعرض البيانات المتاحة، والتحذيرات التالية تشرح الحقول غير المكتملة. التصدير والطباعة يظلان متاحين، والقيمة التي لم يصل مصدرها تظهر فارغة أو غير متاحة بدل الصفر:</p>
+        <ul data-reports-unavailable-reasons>
+          <li v-for="message in activeAvailabilityMessages" :key="message">{{ message }}</li>
+        </ul>
         <p v-if="reportError">{{ reportError }}</p>
         <button type="button" class="btn" @click="loadAll">حاول تاني</button>
       </template>
+    </div>
+    <div v-if="activeReversalNotice" class="note warn" role="status" data-reports-reversal-notice>
+      {{ activeReversalNotice }}
+    </div>
+    <div
+      v-if="activeTab === 'month' && activeAvailability === 'loading'"
+      class="sv-bar"
+      data-reports-month-incomplete-nav
+      aria-label="التنقل بين الشهور"
+    >
+      <div class="day-nav">
+        <button type="button" class="icon-btn" data-reports-shift="-1" :disabled="atFirstMonth" aria-label="الشهر السابق" @click="shiftMonth(-1)">
+          <Icon name="chevron-right" />
+        </button>
+        <span class="day-pick static"><Icon name="calendar" /><span class="dl" data-reports-month-title>{{ monthTitle }}</span></span>
+        <button type="button" class="icon-btn" data-reports-shift="1" :disabled="atLastMonth" aria-label="الشهر التالي" @click="shiftMonth(1)">
+          <Icon name="chevron-left" />
+        </button>
+      </div>
     </div>
     <section
       v-if="activeRepairReport?.undatedCancellations.length"
@@ -965,11 +1403,137 @@ onBeforeUnmount(() => {
         مراجعة تواريخ الإلغاء
       </button>
     </section>
+    <section v-if="eventTotals && eventProfit" class="card" data-reports-event-profit>
+      <h3>ملخص المبيعات حسب تاريخ الحركة</h3>
+      <div class="cards no-chip" data-reports-event-summary-kpis>
+        <div class="card kpi" data-reports-event-kpi="sales">
+          <div class="label">صافي المبيعات بعد المرتجعات والإلغاءات</div>
+          <div class="value num">{{ money(eventProfit.netSalesMinor) }}</div>
+          <div class="sub muted">فواتير أصلية في الفترة: {{ num(eventTotals.saleCount) }}</div>
+        </div>
+        <div class="card kpi" data-reports-event-kpi="gross-profit">
+          <div class="label">مجمل ربح البضاعة التقديري</div>
+          <div class="value num">{{ money(eventProfit.grossProfitMinor) }}</div>
+          <div class="sub muted">بعد تكلفة الإلغاءات والمرتجعات السليمة</div>
+        </div>
+        <div v-if="activeWalletFeesByEvent !== null" class="card kpi" data-reports-event-kpi="wallet-fees">
+          <div class="label">صافي عمولات المحافظ في الفترة</div>
+          <div class="value num">{{ money(activeWalletFeesByEvent) }}</div>
+          <div class="sub muted">العملية في يوم تسجيلها، وإلغاؤها في يوم حدوثه</div>
+        </div>
+      </div>
+      <section v-if="activeSalesEventBreakdown" class="event-kind-breakdown" data-reports-event-kind-breakdown>
+        <h4>المبيعات حسب نوع الصنف</h4>
+        <div class="table-wrap">
+          <table class="t" aria-label="صافي المبيعات والتكلفة حسب نوع الصنف">
+            <thead><tr><th scope="col">النوع</th><th scope="col">صافي المبيعات</th><th scope="col">صافي التكلفة</th><th scope="col">مجمل الربح التقديري</th></tr></thead>
+            <tbody>
+              <tr v-for="category in activeSalesEventBreakdown.categories" :key="category.productKind">
+                <th scope="row">{{ category.label }}</th>
+                <td>{{ money(category.netSalesMinor) }}</td>
+                <td>{{ money(category.netCostMinor) }}</td>
+                <td>{{ money(category.estimatedGrossProfitMinor) }}</td>
+              </tr>
+              <tr><th scope="row">خصم أو زيادة غير موزعة</th><td colspan="3">{{ money(activeSalesEventBreakdown.unallocatedAdjustmentMinor) }}</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted">الخصم أو الزيادة على مستوى الفاتورة تظهر منفصلة، ولا نوزعها تخمينًا على الهواتف أو الإكسسوارات.</p>
+      </section>
+      <section class="event-kind-breakdown" data-reports-activity-breakdown>
+        <h4>الصيانة والخدمات والمصروفات</h4>
+        <div class="table-wrap">
+          <table class="t" aria-label="إيرادات وربح الصيانة والعمولات والمصروفات">
+            <thead><tr><th scope="col">القسم</th><th scope="col">الإيراد أو المبلغ</th><th scope="col">الربح المسجل</th><th scope="col">الحركة</th></tr></thead>
+            <tbody>
+              <tr>
+                <th scope="row">صيانة هاردوير</th>
+                <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.hardware.totalRevenueMinor) }}</td>
+                <td>{{ activeRepairReport?.hardware.recordedProfitMinor == null ? (activeRepairReport == null && activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.hardware.recordedProfitMinor) }}<span v-if="activeRepairReport?.hardware.netProfitMinor === null">، حسب المسجل ويحتاج مراجعة</span></td>
+                <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'بيتحمّل المصدر…' : 'تعذر تحميل المصدر') : `${num(activeRepairReport.hardware.deliveredCount)} تسليم` }}</td>
+              </tr>
+              <tr>
+                <th scope="row">سوفت وير</th>
+                <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.software.totalRevenueMinor) }}</td>
+                <td>{{ activeRepairReport?.software.recordedProfitMinor == null ? (activeRepairReport == null && activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.software.recordedProfitMinor) }}<span v-if="activeRepairReport?.software.netProfitMinor === null">، حسب المسجل ويحتاج مراجعة</span></td>
+                <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'بيتحمّل المصدر…' : 'تعذر تحميل المصدر') : `${num(activeRepairReport.software.deliveredCount)} تسليم` }}</td>
+              </tr>
+              <tr>
+                <th scope="row">عمولات المحافظ</th>
+                <td>{{ activeWalletFeesByEvent == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeWalletFeesByEvent) }}</td>
+                <td>{{ activeWalletFeesByEvent == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeWalletFeesByEvent) }}</td>
+                <td>{{ activeWalletFeesByEvent == null ? (activePeriodState === 'loading' ? 'بيتحمّل المصدر…' : 'تعذر تحميل المصدر') : 'صافي الإضافات والإلغاءات في الفترة' }}</td>
+              </tr>
+              <tr>
+                <th scope="row">المصروفات</th>
+                <td>{{ activeExpenses == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : `− ${money(activeExpenses.totalMinor)}` }}</td>
+                <td>تُخصم من صافي الفترة</td>
+                <td>{{ activeExpenses == null ? (activePeriodState === 'loading' ? 'بيتحمّل المصدر…' : 'تعذر تحميل المصدر') : `${num(activeExpenses.count)} بند، درج ${money(activeExpenses.drawerMinor)}، خارج الدرج ${money(activeExpenses.outsideMinor)}` }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="muted">تكلفة غير متاحة تظهر كغير متاح. التقرير معاينة تشغيلية، ولا يثبت مطابقة النقدية أو المخزون.</p>
+      </section>
+      <p>الجدول يعرض البضاعة والصيانة والسوفت وير وعمولات المحافظ والمصروفات كل قسم على حدة. الأرقام لا تثبت مطابقة النقدية أو المخزون. تفاصيل المنتجات والرسوم البيانية القديمة تعرض سجل الفواتير، وقد تختلف عن صافي الحركات المؤرخة عند وجود مرتجع أو إلغاء.</p>
+    </section>
+    <p v-else-if="eventState === 'ready'" role="alert" data-reports-event-profit-error>
+      لا يمكن حساب مجمل ربح حركة البضاعة بأمان من هذه البيانات؛ راجع قيم الحركات والتكاليف.
+    </p>
+    <section v-if="activeTab === 'today' && !dayEventSummaryReady && dayRecordedNet !== null" class="card" data-reports-recorded-day-net>
+      <h3>صافي اليوم حسب المسجّل</h3>
+      <strong class="num">{{ money(dayRecordedNet) }}</strong>
+      <p>الرقم يشمل الحركات والتكاليف المسجّلة، وقد يتغير بعد مراجعة تسويات قطع الصيانة والاستردادات المعلّقة. تقييم اليوم النهائي يحتاج اكتمال البيانات.</p>
+    </section>
+    <section
+      v-if="activeTab === 'today' && activeAvailability !== 'ready' && dayEventRating"
+      class="card"
+      data-reports-day-event-summary
+    >
+      <h3>ملخص اليوم وصافيه حسب تاريخ الحركة</h3>
+      <div
+        class="card day-rating-summary"
+        :class="dayEventRating.tone"
+        data-reports-day-rating
+        data-day-rating="event-based"
+      >
+        <div class="dr-word">
+          <small>تقييم اليوم من الحركات المؤرخة</small>
+          <strong data-day-rating-word>{{ dayEventRating.word }}</strong>
+        </div>
+        <div class="dr-body">
+          <p class="dr-line" data-day-rating-line>التقييم لا يعتمد مقارنة الأمس لأن سجل الفواتير يتأثر بحركات العكس.</p>
+          <ul v-if="dayEventRating.reasons.length" class="dr-reasons">
+            <li v-for="(reason, index) in dayEventRating.reasons" :key="index">{{ reason }}</li>
+          </ul>
+        </div>
+      </div>
+      <dl class="dl" data-reports-day-event-totals>
+        <div class="li"><span>صافي مبيعات البضاعة</span><span class="sp"></span><strong class="num">{{ money(dayEventProfit?.netSalesMinor ?? 0) }}</strong></div>
+        <div class="li"><span>مجمل ربح البضاعة التقديري</span><span class="sp"></span><strong class="num">{{ money(dayEventProfit?.grossProfitMinor ?? 0) }}</strong></div>
+        <div class="li"><span>صافي الصيانة والبرمجيات</span><span class="sp"></span><strong class="num">{{ money(todayServicesProfitMinor ?? 0) }}</strong></div>
+        <div class="li"><span>صافي عمولات المحافظ</span><span class="sp"></span><strong class="num">{{ money(dayWalletFeesByEvent ?? 0) }}</strong></div>
+        <div v-if="!expensesInMonthOnly" class="li"><span>مصاريف اليوم</span><span class="sp"></span><strong class="num">− {{ money(todayExpensesMinor) }}</strong></div>
+        <div class="li dr-total"><span data-day-net-label>{{ expensesInMonthOnly ? 'صافي اليوم قبل مصاريف الشهر' : 'صافي اليوم بعد المصاريف' }}</span><span class="sp"></span><strong class="num" data-day-net>{{ money(dayEventRating.netMinor) }}</strong></div>
+      </dl>
+      <p class="muted">الأرقام معروضة من سجل الحركات، لذلك لا تختفي عند وجود مرتجع. التقييم وصافي الربح تقديريان، ولا يثبتان مطابقة النقدية أو المخزون. تفاصيل المنتجات وطرق الدفع ومقارنة الأمس تحتاج مراجعة منفصلة.</p>
+    </section>
+    <section
+      v-if="showWaSummaryPreview && dayAvailability !== 'ready' && (dayEventRating || dayRecordedNet !== null)"
+      class="card"
+      data-reports-wa-preview
+    >
+      <div class="card-h">
+        <h3><Icon name="message-circle" /> معاينة ملخص الحركات قبل واتساب</h3>
+        <button type="button" class="btn sm ghost" @click="showWaSummaryPreview = false">إغلاق</button>
+      </div>
+      <pre class="muted" style="margin:0;white-space:pre-wrap;font-family:inherit">{{ dailyWhatsAppSummaryText }}</pre>
+    </section>
     <section class="card" data-reports-event-components aria-label="حركات المبيعات حسب التاريخ">
       <h3>حركات المبيعات حسب تاريخها — معاينة غير مُراجَعة</h3>
-      <p>الفترة يوم أو شهر عمل كامل وفق ساعة بداية اليوم وإعدادات التوقيت المحلية. المبيعات الأصلية تُسجّل في تاريخها، والمرتجعات والإلغاءات في تاريخ حركتها. هذه مكونات أولية وليست ربحاً أو تقريراً مالياً معتمداً؛ لم تتم مطابقة مصادر الدفع والمخزون بعد.</p>
+      <p>الفترة يوم أو شهر عمل كامل وفق ساعة بداية اليوم وإعدادات التوقيت المحلية. المبيعات الأصلية تُسجّل في تاريخها، والمرتجعات والإلغاءات في تاريخ حركتها. يظهر مجمل ربح تقديري للبضاعة من هذه الحركات، وليس ربحاً مالياً معتمداً؛ لم تتم مطابقة مصادر الدفع والمخزون بعد.</p>
       <p v-if="eventState === 'loading'">بيتحمّل ملخص الحركات…</p>
-      <p v-else-if="eventState === 'failed'" role="alert">ملخص الحركات غير متاح أو غير متسق؛ لم تُستبدل البيانات بأصفار. <button type="button" class="btn" @click="loadEvents">حاول تاني</button></p>
+      <p v-else-if="eventState === 'failed'" role="alert">ملخص الحركات غير متاح أو غير متسق؛ لم تُستبدل البيانات بأصفار. <button type="button" class="btn" @click="retryActiveEvents">حاول تاني</button></p>
       <dl v-else-if="eventTotals">
         <dt>فواتير البيع الأصلية</dt><dd>{{ num(eventTotals.saleCount) }} — {{ money(eventTotals.saleTotalMinor) }}</dd>
         <dt>تكلفة فواتير البيع الأصلية</dt><dd>{{ money(eventTotals.saleCostMinor) }}</dd>
@@ -979,11 +1543,45 @@ onBeforeUnmount(() => {
         <dt>حركات الإلغاء ومبالغها</dt><dd>{{ num(eventTotals.cancellationCount) }} — {{ money(eventTotals.cancelledTotalMinor) }}</dd>
         <dt>تكلفة فواتير الإلغاء</dt><dd>{{ money(eventTotals.cancelledCostMinor) }}</dd>
       </dl>
+      <p v-if="activeEventDetailsState === 'loading'" role="status">بيتحمّل سجل المستندات والبنود والدفعات للفترة…</p>
+      <p v-else-if="activeEventDetailsState === 'failed'" role="alert">
+        تعذّر تحميل تفاصيل الحركات أو لم تطابق إجمالي الفترة. لم نعرض سجلًا قديمًا مكانها.
+        <button type="button" class="btn" @click="retryActiveEvents">حاول تاني</button>
+      </p>
+      <details v-else-if="activeEventDetailsState === 'ready' && activeEventDetails" class="event-ledger" open data-reports-event-ledger>
+        <summary>عرض سجل الحركات التفصيلي ({{ num(activeEventDetails.length) }} صف)</summary>
+        <p class="muted">كل مستند وبند ودفعة يظهر في صف مستقل. صفوف الإجمالي والتفاصيل أدلة مختلفة، فلا تجمع مبالغها معًا. لو قيمة غير موجودة هتظهر فارغة، مش صفر.</p>
+        <div class="table-wrap">
+          <table class="t" aria-label="تفاصيل مستندات وبنود ودفعات المبيعات">
+            <thead>
+              <tr>
+                <th scope="col">نوع الحركة</th><th scope="col">نوع الصف</th><th scope="col">التاريخ والوقت</th>
+                <th scope="col">المستند</th><th scope="col">المستند الأصلي</th><th scope="col">الصنف</th>
+                <th scope="col">الصنف المرتبط</th><th scope="col">الكمية</th><th scope="col">المبلغ</th>
+                <th scope="col">التكلفة</th><th scope="col">وسيلة الدفع</th><th scope="col">مبلغ الدفعة</th>
+                <th scope="col">حالة المرتجع</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, index) in activeEventDetails" :key="`${row.eventKind}:${row.detailKind}:${row.eventReference}:${index}`">
+                <td>{{ eventKindLabel(row.eventKind) }}</td><td>{{ eventDetailKindLabel(row.detailKind) }}</td>
+                <td>{{ fmtLong(new Date(row.occurredAt)) }}</td><td>{{ row.eventReference ?? 'غير مسجل' }}</td>
+                <td>{{ row.originalReference ?? '—' }}</td><td>{{ row.productName ?? '—' }}</td>
+                <td>{{ row.linkedProductName ?? '—' }}</td><td>{{ row.quantity ?? '—' }}</td>
+                <td>{{ row.amountMinor == null ? '—' : money(row.amountMinor) }}</td>
+                <td>{{ row.costMinor == null ? '—' : money(row.costMinor) }}</td>
+                <td>{{ row.paymentMethod ?? '—' }}</td><td>{{ row.paymentAmountMinor == null ? '—' : money(row.paymentAmountMinor) }}</td>
+                <td>{{ row.returnCondition ?? '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </details>
     </section>
-    <template v-if="activeAvailability === 'ready'">
+    <template v-if="activeAvailability !== 'loading'">
     <!-- معاينة رسالة ملخص اليوم واتساب للمالك -->
     <div
-      v-if="showWaSummaryPreview && dayAvailability === 'ready'"
+      v-if="showWaSummaryPreview && canSendDailySummary"
       class="card"
       data-reports-wa-preview
       style="border-color: var(--ok)"
@@ -1019,17 +1617,17 @@ onBeforeUnmount(() => {
       <!-- تقييم النهارده في كلمة، فوق كل حاجة (`ADR-047`) -->
       <section
         class="card day-rating"
-        :class="todayServicesProfitMinor === null ? 'warn' : todayRating.tone"
+        :class="!todayLegacyNetReady ? 'warn' : todayRating.tone"
         data-reports-day-rating
-        :data-day-rating="todayServicesProfitMinor === null ? 'incomplete' : todayRating.key"
+        :data-day-rating="!todayLegacyNetReady ? 'incomplete' : todayRating.key"
       >
         <div class="dr-word">
           <small>تقييم النهارده</small>
-          <strong data-day-rating-word>{{ todayServicesProfitMinor === null ? 'غير محسوم' : todayRating.word }}</strong>
+          <strong data-day-rating-word>{{ !todayLegacyNetReady ? 'غير محسوم' : todayRating.word }}</strong>
         </div>
         <div class="dr-body">
           <p class="dr-line" data-day-rating-line>{{ todayRatingLine }}</p>
-          <ul v-if="todayServicesProfitMinor !== null && todayRating.reasons.length" class="dr-reasons">
+          <ul v-if="todayLegacyNetReady && todayRating.reasons.length" class="dr-reasons">
             <li v-for="(why, i) in todayRating.reasons" :key="i">{{ why }}</li>
           </ul>
         </div>
@@ -1048,12 +1646,12 @@ onBeforeUnmount(() => {
             </span>
             <span class="sp"></span>
             <b class="num">{{ money(todayData.salesMinor) }}</b>
-            <small class="muted">ربح {{ money(todayGoodsProfitMinor) }}</small>
+            <small class="muted">ربح {{ salesCostsComplete ? money(todayGoodsProfitMinor) : 'غير متاح' }}</small>
           </div>
           <div class="li" data-day-section="hardware">
             <span>صيانة</span>
             <span class="sp"></span>
-            <b class="num">{{ money(todayHardwareRevenueMinor) }}</b>
+            <b class="num">{{ todayRepairs == null ? 'غير متاح' : money(todayHardwareRevenueMinor) }}</b>
             <small class="muted">
               صافي
               {{ todayRepairs?.hardware.netProfitMinor == null ? 'غير محسوم' : money(todayRepairs.hardware.netProfitMinor) }}
@@ -1062,7 +1660,7 @@ onBeforeUnmount(() => {
           <div class="li" data-day-section="software">
             <span>سوفت وير</span>
             <span class="sp"></span>
-            <b class="num">{{ money(todaySoftwareRevenueMinor) }}</b>
+            <b class="num">{{ todayRepairs == null ? 'غير متاح' : money(todaySoftwareRevenueMinor) }}</b>
             <small class="muted">
               صافي
               {{ todayRepairs?.software.netProfitMinor == null ? 'غير محسوم' : money(todayRepairs.software.netProfitMinor) }}
@@ -1071,24 +1669,27 @@ onBeforeUnmount(() => {
           <div class="li" data-day-section="wallets">
             <span>عمولات محافظ وخدمات</span>
             <span class="sp"></span>
-            <b class="num">{{ money(todayServicesFeeMinor) }}</b>
+            <b class="num">{{ dayWalletFeesByEvent == null ? 'غير متاح' : money(todayServicesFeeMinor) }}</b>
           </div>
           <div class="li danger-t" data-day-section="expenses">
-            <span>مصاريف ({{ num(todayExpenses?.count ?? 0) }} بند)</span>
+            <span>مصاريف ({{ todayExpenses == null ? 'غير متاح' : `${num(todayExpenses.count)} بند` }})</span>
             <span class="sp"></span>
-            <b class="num">− {{ money(todayExpensesMinor) }}</b>
+            <b class="num">{{ todayExpenses == null ? 'غير متاح' : `− ${money(todayExpensesMinor)}` }}</b>
             <small class="muted">
-              من الدرج {{ money(todayDrawerExpensesMinor) }} · من برّه
-              {{ money(todayOutsideExpensesMinor) }}
-              <template v-if="expensesInMonthOnly"> · بتتحسب في ملخص الشهر</template>
+              <template v-if="todayExpenses == null">تعذر تحميل المصدر</template>
+              <template v-else>
+                من الدرج {{ money(todayDrawerExpensesMinor) }} · من برّه
+                {{ money(todayOutsideExpensesMinor) }}
+                <template v-if="expensesInMonthOnly"> · بتتحسب في ملخص الشهر</template>
+              </template>
             </small>
           </div>
         </div>
-        <div class="dr-total" :class="todayServicesProfitMinor === null ? 'warn' : todayRating.netMinor < 0 ? 'danger-t' : 'ok-t'">
+        <div class="dr-total" :class="!todayLegacyNetReady ? 'warn' : todayRating.netMinor < 0 ? 'danger-t' : 'ok-t'">
           <span data-day-net-label>
             {{ expensesInMonthOnly ? 'صافي النهارده قبل المصاريف (المصاريف في ملخص الشهر)' : 'صافي النهارده بعد المصاريف' }}
           </span>
-          <strong class="num" data-day-net>{{ todayServicesProfitMinor === null ? 'غير محسوم' : money(todayRating.netMinor) }}</strong>
+          <strong class="num" data-day-net>{{ !todayLegacyNetReady ? 'غير محسوم' : money(todayRating.netMinor) }}</strong>
         </div>
       </section>
 
@@ -1123,40 +1724,40 @@ onBeforeUnmount(() => {
 
         <div class="card kpi" data-reports-today-kpi="profit">
           <div class="label">الربح</div>
-          <div class="value num">{{ money(todayData.profitMinor) }}</div>
+          <div class="value num">{{ salesCostsComplete ? money(todayData.profitMinor) : 'غير متاح' }}</div>
           <div class="sub muted">
             هامش
             {{
-              num(
-                todayData.salesMinor
-                  ? Math.round((todayData.profitMinor / todayData.salesMinor) * 100)
-                  : 0,
-              )
-            }}%
+              salesCostsComplete
+                ? `${num(todayData.salesMinor ? Math.round((todayData.profitMinor / todayData.salesMinor) * 100) : 0)}%`
+                : 'غير متاح'
+            }}
           </div>
         </div>
 
         <div class="card kpi" data-reports-today-kpi="net-profit">
           <div class="label">صافي الربح</div>
-          <div class="value num" :class="{ 'danger-t': todayNetProfitMinor < 0 }">
-            {{ money(todayNetProfitMinor) }}
+          <div class="value num" :class="{ 'danger-t': todayLegacyNetReady && todayNetProfitMinor < 0 }">
+            {{ !todayLegacyNetReady ? 'غير مكتمل' : money(todayNetProfitMinor) }}
           </div>
           <div class="sub muted" data-today-net-sub>
             {{
               expensesInMonthOnly
                 ? 'قبل المصاريف — المصاريف بتظهر في ملخص الشهر'
-                : `بعد ${money(todayExpensesMinor)} مصاريف النهارده`
+                : todayExpenses == null
+                  ? 'مصدر المصروفات غير متاح'
+                  : `بعد ${money(todayExpensesMinor)} مصاريف النهارده`
             }}
           </div>
         </div>
 
         <div class="card kpi" data-reports-today-kpi="services">
           <div class="label">خدمات المحافظ والصيانة</div>
-          <div class="value num">{{ num(todayServicesCount) }}</div>
+          <div class="value num">{{ todayWallets == null || todayRepairs == null ? 'غير متاح' : num(todayServicesCount) }}</div>
           <div class="sub muted">
-            عمولات {{ money(todayServicesFeeMinor) }} · صيانة
-            {{ money(todayHardwareRevenueMinor) }} · سوفت
-            {{ money(todaySoftwareRevenueMinor) }}
+            عمولات {{ dayWalletFeesByEvent == null ? 'غير متاح' : money(todayServicesFeeMinor) }} · صيانة
+            {{ todayRepairs == null ? 'غير متاح' : money(todayHardwareRevenueMinor) }} · سوفت
+            {{ todayRepairs == null ? 'غير متاح' : money(todaySoftwareRevenueMinor) }}
           </div>
         </div>
 
@@ -1558,10 +2159,10 @@ onBeforeUnmount(() => {
 
         <div class="card kpi" data-reports-kpi="profit">
           <div class="label">الربح</div>
-          <div class="value num">{{ money(monthRep.T.profitMinor) }}</div>
-          <div class="sub muted">هامش {{ num(monthMarginPct) }}%</div>
+          <div class="value num">{{ salesCostsComplete ? money(monthRep.T.profitMinor) : 'غير متاح' }}</div>
+          <div class="sub muted">هامش {{ salesCostsComplete ? `${num(monthMarginPct)}%` : 'غير متاح' }}</div>
           <div
-            v-if="chProfit !== null"
+            v-if="salesCostsComplete && chProfit !== null"
             class="sub"
             :class="chProfit >= 0 ? 'ok-t' : 'danger-t'"
           >
@@ -1575,7 +2176,7 @@ onBeforeUnmount(() => {
           <div class="value num" :class="{ 'danger-t': monthNetMinor !== null && monthNetMinor < 0 }">
             {{ monthNetMinor === null ? 'غير محسوم' : money(monthNetMinor) }}
           </div>
-          <div class="sub muted">بعد {{ money(monthExpensesMinor) }} مصاريف الشهر</div>
+          <div class="sub muted">{{ monthExpenses == null ? 'مصدر المصروفات غير متاح' : `بعد ${money(monthExpensesMinor)} مصاريف الشهر` }}</div>
         </div>
 
         <div class="card kpi" data-reports-kpi="invoices">
@@ -1933,38 +2534,47 @@ onBeforeUnmount(() => {
         <div class="cards">
           <div class="card kpi" data-reports-month-hardware>
             <div class="label"><Icon name="wrench" /> فلوس الصيانة لوحدها</div>
-            <div class="value num">{{ money(monthHardwareRevenueMinor) }}</div>
+            <div class="value num">{{ monthRepairs == null ? 'غير متاح' : money(monthHardwareRevenueMinor) }}</div>
             <div class="sub muted">
-              {{ num(monthRepairs?.hardware.deliveredCount ?? 0) }} جهاز مُسلّم ·
-              صافي ربح
-              {{ monthRepairs?.hardware.netProfitMinor == null ? 'غير محسوم' : money(monthRepairs.hardware.netProfitMinor) }}
+              <template v-if="monthRepairs == null">تعذر تحميل المصدر</template>
+              <template v-else>
+                {{ num(monthRepairs.hardware.deliveredCount) }} جهاز مُسلّم ·
+                صافي ربح
+                {{ monthRepairs.hardware.netProfitMinor == null ? 'غير محسوم' : money(monthRepairs.hardware.netProfitMinor) }}
+              </template>
             </div>
           </div>
 
           <div class="card kpi" data-reports-month-software>
             <div class="label"><Icon name="smartphone" /> فلوس السوفت وير لوحدها</div>
-            <div class="value num">{{ money(monthSoftwareRevenueMinor) }}</div>
+            <div class="value num">{{ monthRepairs == null ? 'غير متاح' : money(monthSoftwareRevenueMinor) }}</div>
             <div class="sub muted">
-              {{ num(monthRepairs?.software.deliveredCount ?? 0) }} عملية سوفت ·
-              صافي ربح
-              {{ monthRepairs?.software.netProfitMinor == null ? 'غير محسوم' : money(monthRepairs.software.netProfitMinor) }}
+              <template v-if="monthRepairs == null">تعذر تحميل المصدر</template>
+              <template v-else>
+                {{ num(monthRepairs.software.deliveredCount) }} عملية سوفت ·
+                صافي ربح
+                {{ monthRepairs.software.netProfitMinor == null ? 'غير محسوم' : money(monthRepairs.software.netProfitMinor) }}
+              </template>
             </div>
           </div>
 
           <div class="card kpi" data-reports-month-wallet-fees>
             <div class="label"><Icon name="wallet" /> عمولات المحافظ والفواتير</div>
-            <div class="value num">{{ money(monthWalletFeesMinor) }}</div>
+            <div class="value num">{{ monthWalletFeesByEvent == null ? 'غير متاح' : money(monthWalletFeesMinor) }}</div>
             <div class="sub muted">
-              {{ num(monthWallets?.servicesWindow.servicesCount ?? 0) }} عملية خدمة
+              {{ monthWallets == null ? 'تعذر تحميل المصدر' : `${num(monthWallets.servicesWindow.servicesCount)} عملية خدمة` }}
             </div>
           </div>
 
           <div class="card kpi" data-reports-month-expenses>
             <div class="label"><Icon name="hand-coins" /> مصاريف الشهر</div>
-            <div class="value num danger-t">{{ money(monthExpensesMinor) }}</div>
+            <div class="value num danger-t">{{ monthExpenses == null ? 'غير متاح' : money(monthExpensesMinor) }}</div>
             <div class="sub muted">
-              من الدرج {{ money(monthExpenses?.drawerMinor ?? 0) }} · من برّه
-              {{ money(monthExpenses?.outsideMinor ?? 0) }}
+              <template v-if="monthExpenses == null">تعذر تحميل المصدر</template>
+              <template v-else>
+                من الدرج {{ money(monthExpenses.drawerMinor) }} · من برّه
+                {{ money(monthExpenses.outsideMinor) }}
+              </template>
             </div>
           </div>
         </div>
@@ -2098,6 +2708,26 @@ onBeforeUnmount(() => {
       </div>
     </template>
     </template>
+    <section v-if="activeAvailability !== 'ready' && activeDetailsAvailability === 'ready'" class="card" data-reports-reversal-ledger>
+      <h3>سجل فواتير البيع للفترة</h3>
+      <p class="muted">هذه فواتيرها الأصلية، وليست صافي المبيعات بعد المرتجعات والإلغاءات. التفاصيل المتاحة ظاهرة للمراجعة، وأي نقص موضح في التحذير أعلى التقرير.</p>
+      <div class="table-wrap">
+        <table class="t">
+          <thead><tr><th>الفاتورة</th><th>الوقت</th><th>البائع</th><th>العميل</th><th>المبلغ الأصلي</th><th>حالة السجل</th></tr></thead>
+          <tbody>
+            <tr v-for="sale in reversalInvoiceRows" :key="sale.saleId" data-reports-reversal-invoice>
+              <td class="num">{{ sale.reference }}</td>
+              <td>{{ fmtLong(new Date(sale.occurredAt)) }} {{ fmtTime(new Date(sale.occurredAt)) }}</td>
+              <td>{{ sale.sellerName }}</td>
+              <td>{{ sale.customerName || 'بدون عميل مسجل' }}</td>
+              <td class="num">{{ money(sale.totalMinor) }}</td>
+              <td>{{ sale.isCancelled ? 'ملغاة' : (sale.returnCount ?? 0) > 0 || sale.alreadyRefundedMinor > 0 ? 'لها مرتجع مسجل' : 'بيع أصلي' }}</td>
+            </tr>
+            <tr v-if="reversalInvoiceRows.length === 0"><td colspan="6" class="muted">لا توجد فواتير بيع مسجلة في الفترة.</td></tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
   </div>
 </template>
 
@@ -2109,6 +2739,14 @@ onBeforeUnmount(() => {
   gap: 16px;
   margin-bottom: 14px;
   border-inline-start: 5px solid var(--border);
+}
+
+.day-rating-summary {
+  display: flex;
+  align-items: stretch;
+  gap: 16px;
+  margin-bottom: 14px;
+  border: 1px solid var(--border);
 }
 
 .day-rating.good { border-inline-start-color: var(--ok); }
@@ -2140,6 +2778,10 @@ onBeforeUnmount(() => {
 .day-rating.ok .dr-word strong { color: var(--accent-text); }
 .day-rating.warn .dr-word strong { color: var(--warn); }
 .day-rating.danger .dr-word strong { color: var(--danger); }
+.day-rating-summary.good .dr-word strong { color: var(--ok); }
+.day-rating-summary.ok .dr-word strong { color: var(--accent-text); }
+.day-rating-summary.warn .dr-word strong { color: var(--warn); }
+.day-rating-summary.danger .dr-word strong { color: var(--danger); }
 
 .dr-body {
   display: grid;

@@ -50,6 +50,9 @@ export interface RepairTicket {
 }
 
 export interface RepairKindFinancialBucket {
+  readonly recordedPartsCostMinor?: number | null;
+  readonly recordedProfitMinor?: number | null;
+  readonly pendingPartsCount?: number;
   readonly serviceKind: string;
   readonly ticketsCount: number;
   readonly openCount: number;
@@ -70,6 +73,8 @@ export interface RepairKindFinancialBucket {
 }
 
 export interface RepairTechnicianSummary {
+  readonly recordedProfitMinor?: number | null;
+  readonly needsReview?: boolean;
   readonly technicianName: string;
   readonly hardwareCount: number;
   readonly softwareCount: number;
@@ -233,6 +238,7 @@ export interface RepairPartIssue {
   repairId: string;
   productId: string;
   productName: string;
+  stockMovementId: string;
   unitCostMinor: number;
   issuedAt: number;
   disposition: RepairPartDisposition | null;
@@ -283,4 +289,8 @@ export async function recordRepairPartDisposition(
   evidence: string,
 ): Promise<RepairPartIssue[]> {
   return invoke<RepairPartIssue[]>('record_repair_part_disposition', { issueId, disposition, evidence });
+}
+
+export async function acknowledgeLegacyRepairPartsUsed(repairId: string): Promise<void> {
+  return invoke<void>('acknowledge_legacy_repair_parts_used', { repairId });
 }

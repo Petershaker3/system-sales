@@ -3319,13 +3319,24 @@ fn used_phones_and_labels_slices_preserve_layer_and_schema_invariants() {
 
     for marker in [
         "شراء مستعمل من عميل",
-        "جرد بالمسح",
         "طباعة ملصقات",
         "فحص الـ IMEI",
     ] {
         assert!(
             STORE_SCREEN_VUE.contains(marker),
             "StoreScreen.vue must include `{marker}`"
+        );
+    }
+
+    for marker in [
+        "import StockCountModal from '../store/StockCountModal.vue'",
+        "data-phone-act=\"stock-count\" @click=\"stockCountOpen = true\"",
+        "data-phone-count",
+        "<StockCountModal v-if=\"stockCountOpen\"",
+    ] {
+        assert!(
+            PHONES_SCREEN_VUE.contains(marker),
+            "PhonesScreen.vue must preserve stock-count entry and StockCountModal wiring (`{marker}`)"
         );
     }
 

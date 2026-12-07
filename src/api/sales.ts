@@ -323,12 +323,14 @@ export async function inspectSaleForReturn(
 export async function listRecentSalesForReturn(
   query?: string | null,
   limit?: number,
+  offset?: number,
 ): Promise<readonly ReturnableSaleSummary[]> {
   return invoke<readonly ReturnableSaleSummary[]>(
     'list_recent_sales_for_return',
     {
       query: query ?? null,
       limit: limit ?? 25,
+      offset: offset ?? 0,
     },
   );
 }
@@ -512,6 +514,46 @@ export async function salesFinancialEvents(fromMs: number, toMsExclusive: number
   }
   if (result.inconsistentCancellationCount !== 0) throw new Error('SALES_REPORT_INCONSISTENT_CANCELLATION');
   return result;
+}
+
+export interface SalesFinancialEventDetail {
+  readonly eventKind: 'sale' | 'return' | 'cancellation';
+  readonly detailKind: 'document' | 'line' | 'payment' | 'payment_allocation';
+  readonly occurredAt: number;
+  readonly eventReference: string | null;
+  readonly originalReference: string | null;
+  readonly productName: string | null;
+  readonly quantity: number | null;
+  readonly amountMinor: number | null;
+  readonly costMinor: number | null;
+  readonly damagedCostMinor: number | null;
+  readonly returnCondition: string | null;
+  readonly paymentMethod: string | null;
+  readonly paymentAmountMinor: number | null;
+  readonly linkedProductName: string | null;
+  readonly productKind: 'phone' | 'item' | null;
+}
+
+export async function salesFinancialEventDetails(
+  fromMs: number,
+  toMsExclusive: number,
+): Promise<readonly SalesFinancialEventDetail[]> {
+  if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMsExclusive) || fromMs >= toMsExclusive) {
+    throw new Error('SALES_REPORT_PERIOD_INVALID');
+  }
+  const rows = await invoke<readonly SalesFinancialEventDetail[]>('sales_financial_event_details', {
+    fromMs,
+    toMsExclusive,
+  });
+  if (!Array.isArray(rows) || rows.some(row =>
+    !row || !['sale', 'return', 'cancellation'].includes(row.eventKind)
+    || !['document', 'line', 'payment', 'payment_allocation'].includes(row.detailKind)
+    || !Number.isSafeInteger(row.occurredAt)
+    || (row.productKind !== null && row.productKind !== 'phone' && row.productKind !== 'item')
+  )) {
+    throw new Error('SALES_REPORT_EVENT_DETAILS_INVALID');
+  }
+  return rows;
 }
 
 /** Historical electronic payments; a recorded wallet is not proof of receipt. */

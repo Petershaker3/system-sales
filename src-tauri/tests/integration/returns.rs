@@ -527,6 +527,14 @@ async fn financial_event_totals_include_over_5000_sales_without_multiplying_retu
     let second = sales_repo::financial_event_totals(&mut conn, 150, 250).await.expect("second period");
     assert_eq!((second.return_count, second.refund_minor, second.intact_cost_minor), (2, 1000, 600));
     assert_eq!(second.sale_count, 0);
+    let detail_rows = sales_repo::financial_event_details(&mut conn, 0, 250)
+        .await.expect("event-date details");
+    let document_rows = detail_rows.iter().filter(|row| row.detail_kind == "document").collect::<Vec<_>>();
+    assert_eq!(document_rows.iter().filter(|row| row.event_kind == "sale").count(), 5002);
+    assert_eq!(document_rows.iter().filter(|row| row.event_kind == "return").count(), 2);
+    assert_eq!(document_rows.iter().filter(|row| row.event_kind == "cancellation").count(), 0);
+    assert_eq!(document_rows.iter().filter(|row| row.event_kind == "sale").map(|row| row.amount_minor.unwrap()).sum::<i64>(), 50_020_000);
+    assert_eq!(document_rows.iter().filter(|row| row.event_kind == "return").map(|row| row.amount_minor.unwrap()).sum::<i64>(), 1000);
 }
 
 #[tokio::test]
@@ -536,6 +544,9 @@ async fn event_reporting_requires_manager_and_valid_period() {
     let denied = sales::financial_event_totals(&pool, tokens.as_ref(), 0, 1).await
         .expect_err("seller cannot inspect shop-wide costs");
     assert_eq!(denied.code(), "PERMISSION_DENIED");
+    let denied_details = sales::financial_event_details(&pool, tokens.as_ref(), 0, 1).await
+        .expect_err("seller cannot inspect shop-wide event details");
+    assert_eq!(denied_details.code(), "PERMISSION_DENIED");
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager login");
     let invalid = sales::financial_event_totals(&pool, tokens.as_ref(), 1, 1).await
         .expect_err("empty period is invalid");
@@ -543,6 +554,9 @@ async fn event_reporting_requires_manager_and_valid_period() {
     let empty = sales::financial_event_totals(&pool, tokens.as_ref(), 0, 1).await
         .expect("manager can read valid period");
     assert_eq!((empty.sale_count, empty.return_count, empty.cancellation_count), (0, 0, 0));
+    let empty_details = sales::financial_event_details(&pool, tokens.as_ref(), 0, 1).await
+        .expect("manager can read valid event details");
+    assert!(empty_details.is_empty());
     let _ = seller;
 }
 

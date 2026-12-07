@@ -122,6 +122,9 @@ pub const PRODUCT_IMAGE_REMOVED: &str = "product_image_removed";
 /// operation, and the schema forbids storing anything secret in `detail`.
 pub const STOCK_RECEIVED: &str = "stock_received";
 pub const STOCK_REMOVED: &str = "stock_removed";
+/// A phone's descriptive metadata changed while it remained in stock. The cost
+/// and quantity are never edited by this event.
+pub const STOCK_UNIT_DETAILS_UPDATED: &str = "stock_unit_details_updated";
 pub const COST_METHOD_SWITCHED: &str = "cost_method_switched";
 /// A stock position left by the retired FIFO method was collapsed into the
 /// moving average on first touch (plan item 1.3). Detail carries the product,
@@ -183,6 +186,8 @@ pub const SHORTAGE_DELETED: &str = "shortage_deleted";
     pub const REPAIR_CANCELLED: &str = "repair_cancelled";
     pub const REPAIR_PART_ISSUED: &str = "repair_part_issued";
     pub const REPAIR_PART_DISPOSITION_RECORDED: &str = "repair_part_disposition_recorded";
+    pub const REPAIR_LEGACY_PARTS_USED_ACKNOWLEDGED: &str =
+        "repair_legacy_parts_used_acknowledged";
 
     /// Used phone unit registration (`الموبايل المستعمل`, Plan item 2.2, ADR-032).
     pub const USED_PHONE_REGISTERED: &str = "used_phone_registered";

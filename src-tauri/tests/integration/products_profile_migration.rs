@@ -160,11 +160,8 @@ async fn all_migrations_apply_in_order_on_a_fresh_database() {
 
     assert_eq!(
         versions,
-        vec![
-            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27,
-            28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57,
-        ],
-        "every migration must be recorded in order, with 0057 (repair_part_issue_idempotency) last"
+        (1..=58).collect::<Vec<i64>>(),
+        "every migration must be recorded in order, with 0058 (repair_legacy_part_attestations) last"
     );
 }
 

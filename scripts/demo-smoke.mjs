@@ -2900,7 +2900,7 @@ check(
   await page.waitForSelector('[data-reports-screen]', { timeout: 3000 });
   await page.waitForSelector('[data-reports-incomplete] button', { timeout: 5000 });
   const guardText = await text('[data-reports-incomplete]');
-  check('Reports refuse actual demo history with returns or cancellations',
+  check('Reports block net outputs with returns or cancellations when other report sources are unresolved',
     guardText.includes('مرتجعات') && (await count('[data-reports-day-rating]')) === 0 &&
     (await page.$eval('[data-reports-export]', el => el.disabled)), guardText.replace(/\s+/g, ' '));
   // Separately exercise the existing report UI against reduced sales and repair

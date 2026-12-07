@@ -6,9 +6,22 @@ import {
   filterRepairTickets,
   nextKanbanStatus,
   payMethodLabel,
+  paginateRepairTickets,
   repairPeriodRange,
+  repairNamedDayRange,
+  replaceRepairTicket,
   serviceKindLabel,
 } from './repairs.ts';
+import { setBusinessDayStartHour } from '../sales/analytics.ts';
+
+test('selected repair date follows the named shop day, including late opening', () => {
+  try {
+    setBusinessDayStartHour(18);
+    const range = repairNamedDayRange(new Date(2026, 10, 26));
+    assert.equal(range.fromTs, new Date(2026, 10, 26, 18).getTime());
+    assert.equal(range.toTs, new Date(2026, 10, 27, 18).getTime() - 1);
+  } finally { setBusinessDayStartHour(0); }
+});
 
 function sampleTicket(overrides: Partial<RepairTicket> = {}): RepairTicket {
   return {
@@ -49,6 +62,30 @@ test('nextKanbanStatus advances through open Kanban stages only', () => {
   assert.equal(nextKanbanStatus('waiting'), 'ready');
   assert.equal(nextKanbanStatus('ready'), null);
   assert.equal(nextKanbanStatus('delivered'), null);
+});
+
+test('repair board reveals tickets in pages of fifteen', () => {
+  const tickets = Array.from({ length: 34 }, (_, index) =>
+    sampleTicket({ id: `rep-${index}`, ticketNo: `R-${index}` }),
+  );
+
+  assert.equal(paginateRepairTickets(tickets, 15).length, 15);
+  assert.equal(paginateRepairTickets(tickets, 30).length, 30);
+  assert.deepEqual(paginateRepairTickets(tickets, 15).map((ticket) => ticket.id),
+    tickets.slice(0, 15).map((ticket) => ticket.id));
+});
+
+test('repair status update replaces one ticket and keeps board stage ordering', () => {
+  const received = sampleTicket({ id: 'received', status: 'received', createdAt: 200 });
+  const diagnosing = sampleTicket({ id: 'diagnosing', status: 'diagnosing', createdAt: 100 });
+  const updated = { ...received, status: 'diagnosing' as const };
+
+  const result = replaceRepairTicket([received, diagnosing], updated);
+
+  assert.deepEqual(result.map((ticket) => ticket.id), ['received', 'diagnosing']);
+  assert.deepEqual(result.map((ticket) => ticket.status), ['diagnosing', 'diagnosing']);
+  assert.equal(received.status, 'received');
+  assert.equal(result[0], updated);
 });
 
 test('filterRepairTickets separates hardware and software tracks and filters by technician and Arabic query', () => {

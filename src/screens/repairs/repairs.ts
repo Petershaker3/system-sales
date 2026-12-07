@@ -1,4 +1,4 @@
-import { addDays, dayEnd, dayStart } from '../sales/analytics.ts';
+import { addDays, dayEnd, dayStart, shopDayStart } from '../sales/analytics.ts';
 import type {
   RepairPayMethod,
   RepairServiceKind,
@@ -21,6 +21,32 @@ export const REPAIR_KANBAN_STATUSES: readonly RepairStatusMeta[] = [
   { id: 'ready', name: 'جاهز للتسليم', tone: 'ok' },
   { id: 'delivered', name: 'اتسلّم', tone: 'muted' },
 ] as const;
+
+const REPAIR_TICKET_STATUS_ORDER: readonly RepairStatusId[] = [
+  'received', 'diagnosing', 'waiting', 'ready', 'delivered', 'cancelled',
+];
+
+export function paginateRepairTickets(
+  tickets: readonly RepairTicket[],
+  visibleCount: number,
+): RepairTicket[] {
+  return tickets.slice(0, Math.max(0, Math.trunc(visibleCount)));
+}
+
+export function replaceRepairTicket(
+  tickets: readonly RepairTicket[],
+  updated: RepairTicket,
+): RepairTicket[] {
+  if (!tickets.some((ticket) => ticket.id === updated.id)) return [...tickets];
+
+  const remaining = tickets.filter((ticket) => ticket.id !== updated.id);
+  const updatedOrder = REPAIR_TICKET_STATUS_ORDER.indexOf(updated.status);
+  const insertionIndex = remaining.findIndex(
+    (ticket) => REPAIR_TICKET_STATUS_ORDER.indexOf(ticket.status) >= updatedOrder,
+  );
+  remaining.splice(insertionIndex < 0 ? remaining.length : insertionIndex, 0, updated);
+  return remaining;
+}
 
 export const HARDWARE_QUICK_ISSUES: readonly string[] = [
   'شاشة',
@@ -88,6 +114,11 @@ export type RepairPeriodId = 'today' | 'yesterday' | 'week' | 'month' | 'all';
 export interface RepairPeriodRange {
   readonly fromTs: number | null;
   readonly toTs: number | null;
+}
+
+export function repairNamedDayRange(date: Date): RepairPeriodRange {
+  const start = shopDayStart(new Date(date.getFullYear(), date.getMonth(), date.getDate()));
+  return { fromTs: start.getTime(), toTs: addDays(start, 1).getTime() - 1 };
 }
 
 export function repairPeriodRange(

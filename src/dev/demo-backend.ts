@@ -141,6 +141,12 @@ const seededShop =
 const includeUndatedRepairFixture =
   typeof window !== 'undefined' &&
   new URLSearchParams(window.location.search).has('undatedRepair');
+const includePendingRepairPartsFixture =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).has('pendingRepairParts');
+const includeLegacyPartAttestationFixture =
+  typeof window !== 'undefined' &&
+  new URLSearchParams(window.location.search).has('legacyPartAttestation');
 const openShop = !seededShop && !emptyDevice;
 
 /** The open operator: a manager row with no password anybody knows and no PIN. */
@@ -1411,9 +1417,78 @@ const demoRepairs: DemoRepair[] = [
     createdAt: DEMO_PAST_TS + 10_800_000,
     deliveredAt: DEMO_PAST_TS + 14_400_000,
   },
+  ...(includePendingRepairPartsFixture
+    ? [{
+        id: 'rep-pending-parts-demo',
+        ticketNo: 'R-DEMO-PARTS-01',
+        serviceKind: 'hardware' as const,
+        customerName: 'عميل تجريبي',
+        customerPhone: '',
+        deviceName: 'هاتف تجريبي للصيانة',
+        imei: null,
+        deviceLock: '',
+        issue: 'مثال اصطناعي لتسوية قطعة بعد إلغاء الصيانة',
+        accessories: '',
+        dueLabel: 'تجربة',
+        status: 'cancelled' as const,
+        estimatedPriceMinor: 1_000_00,
+        finalPriceMinor: 0,
+        partsCostMinor: 0,
+        depositMinor: 0,
+        payMethod: 'cash' as const,
+        technicianName: 'فني تجريبي',
+        warrantyDays: 0,
+        note: 'بيانات تجريبية فقط، لا تمثل معاملة محل',
+        createdBy: 'u-peter',
+        createdAt: DEMO_PAST_TS + 18_000_000,
+        deliveredAt: null,
+        cancelledAt: DEMO_PAST_TS + 19_000_000,
+        cancelledPartsStatus: null,
+      }]
+    : []),
+  ...(includeLegacyPartAttestationFixture
+    ? [{
+        id: 'rep-legacy-part-ack-demo',
+        ticketNo: 'R-DEMO-LEGACY-01',
+        serviceKind: 'hardware' as const,
+        customerName: 'Demo attestation ticket',
+        customerPhone: '',
+        deviceName: 'Demo device, no stock link',
+        imei: null,
+        deviceLock: '',
+        issue: 'Synthetic historical parts acknowledgement',
+        accessories: '',
+        dueLabel: 'Demo',
+        status: 'cancelled' as const,
+        estimatedPriceMinor: 100_000,
+        finalPriceMinor: 0,
+        partsCostMinor: 85_000,
+        depositMinor: 0,
+        payMethod: 'cash' as const,
+        technicianName: 'Demo technician',
+        warrantyDays: 0,
+        note: 'Synthetic data only, not a shop transaction',
+        createdBy: 'u-peter',
+        createdAt: DEMO_PAST_TS + 21_600_000,
+        deliveredAt: null,
+        cancelledAt: DEMO_PAST_TS + 22_200_000,
+        cancelledPartsStatus: null,
+      }]
+    : []),
 ];
 
-const demoRepairPartIssues: DemoRepairPartIssue[] = [];
+const demoRepairPartIssues: DemoRepairPartIssue[] = includePendingRepairPartsFixture
+  ? [{
+      id: 'repair-part-pending-demo',
+      repairId: 'rep-pending-parts-demo',
+      productId: 'product-demo-part',
+      productName: 'شاشة تجريبية، قطعة مصروفة',
+      unitCostMinor: 125_00,
+      issuedAt: DEMO_PAST_TS + 18_600_000,
+      disposition: null,
+      evidence: null,
+    }]
+  : [];
 const demoRepairPartIssueRequests = new Map<string, { repairId: string; productId: string; issue: DemoRepairPartIssue }>();
 
 // Explicitly enabled by ?undatedRepair for the isolated browser review. The
@@ -2044,6 +2119,9 @@ function emptyDemoRepairBucket(serviceKind: string, includeCost: boolean) {
     cardCollectedMinor: 0,
     partsCostMinor: includeCost ? 0 : (null as number | null),
     netProfitMinor: includeCost ? 0 : (null as number | null),
+    recordedPartsCostMinor: includeCost ? 0 : (null as number | null),
+    recordedProfitMinor: includeCost ? 0 : (null as number | null),
+    pendingPartsCount: 0,
   };
 }
 
@@ -2069,6 +2147,13 @@ function buildDemoRepairsOverview(
     cancelledInPeriod: boolean,
     isOpen: boolean
   ) => {
+    if (b.recordedPartsCostMinor !== null) {
+      if (rep.deliveredAt !== null && deliveredInPeriod) b.recordedPartsCostMinor += rep.partsCostMinor;
+      if (rep.status === 'cancelled' && cancelledInPeriod) {
+        if (rep.cancelledPartsStatus === 'used_acknowledged' && rep.deliveredAt === null) b.recordedPartsCostMinor += rep.partsCostMinor;
+        else if (rep.cancelledPartsStatus !== 'used_acknowledged' && rep.cancelledPartsStatus !== 'no_parts') b.pendingPartsCount += 1;
+      }
+    }
     if (isOpen) {
       b.openCount += 1;
       if (rep.status === 'ready') b.readyCount += 1;
@@ -2095,8 +2180,6 @@ function buildDemoRepairsOverview(
       b.totalRevenueMinor += slice;
       addPay(rep.payMethod, slice);
       if (b.partsCostMinor !== null) b.partsCostMinor += rep.partsCostMinor;
-    } else if (rep.status !== 'delivered' && rep.status !== 'cancelled' && createdInPeriod && rep.partsCostMinor > 0) {
-      if (b.partsCostMinor !== null) b.partsCostMinor += rep.partsCostMinor;
     }
     if (rep.status === 'cancelled' && cancelledInPeriod) {
       b.cancelledCount += 1;
@@ -2105,12 +2188,19 @@ function buildDemoRepairsOverview(
         b.netProfitMinor = null;
       }
       if (b.partsCostMinor !== null) {
-        if (rep.cancelledPartsStatus !== 'no_parts') b.partsCostMinor = null;
+        if (rep.cancelledPartsStatus === 'used_acknowledged') {
+          // Preserve the legacy recorded cost without inventing a stock movement.
+          if (rep.deliveredAt == null) b.partsCostMinor += rep.partsCostMinor;
+        } else if (rep.cancelledPartsStatus !== 'no_parts') {
+          b.partsCostMinor = null;
+          b.netProfitMinor = null;
+        }
       }
     }
     if (b.partsCostMinor !== null && b.unresolvedRefundCount === 0) {
       b.netProfitMinor = b.totalRevenueMinor - b.partsCostMinor;
     }
+    b.recordedProfitMinor = b.recordedPartsCostMinor === null ? null : b.totalRevenueMinor - b.recordedPartsCostMinor;
   };
 
   const techMap = new Map<
@@ -3079,6 +3169,115 @@ const handlers: Record<string, (args: Args) => unknown> = {
       };
     });
   },
+  sales_financial_event_totals: (args) => {
+    requireUser();
+    const fromMs = numArg(args, 'fromMs');
+    const toMsExclusive = numArg(args, 'toMsExclusive');
+    if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMsExclusive) || fromMs >= toMsExclusive) {
+      fail('SALES_REPORT_PERIOD_INVALID');
+    }
+    const allSales = [...demoHistoricalSales, ...sales];
+    const inWindow = (at: number) => at >= fromMs && at < toMsExclusive;
+    const saleEvents = allSales.filter(s => s.kind === 'sale' && inWindow(s.occurredAt));
+    const returnEvents = demoSaleReturns.filter(r => inWindow(r.occurredAt));
+    const returnReversalIds = new Set(returnEvents.map(r => r.reversalSaleId));
+    const cancellationEvents = allSales.filter(s =>
+      s.kind === 'reversal' && !returnReversalIds.has(s.id) && inWindow(s.occurredAt));
+    const inconsistentCancellationCount = cancellationEvents.filter(reversal => {
+      const original = allSales.find(s => s.id === reversal.reversesSaleId);
+      return !original || !original.isCancelled || reversal.totalMinor !== original.totalMinor ||
+        reversal.costTotalMinor !== original.costTotalMinor;
+    }).length;
+    return {
+      saleCount: saleEvents.length,
+      saleTotalMinor: saleEvents.reduce((sum, s) => sum + s.totalMinor, 0),
+      saleCostMinor: saleEvents.reduce((sum, s) => sum + s.costTotalMinor, 0),
+      returnCount: returnEvents.length,
+      refundMinor: returnEvents.reduce((sum, r) => sum + r.refundMinor, 0),
+      intactCostMinor: returnEvents.reduce((sum, r) => sum + r.costReversedMinor, 0),
+      damagedCostMinor: returnEvents.reduce((sum, r) => sum + r.damagedCostMinor, 0),
+      cancellationCount: cancellationEvents.length,
+      cancelledTotalMinor: cancellationEvents.reduce((sum, s) => sum + s.totalMinor, 0),
+      cancelledCostMinor: cancellationEvents.reduce((sum, s) => sum + s.costTotalMinor, 0),
+      inconsistentCancellationCount,
+    };
+  },
+  sales_financial_event_details: (args) => {
+    requireManager(false);
+    const fromMs = numArg(args, 'fromMs');
+    const toMsExclusive = numArg(args, 'toMsExclusive');
+    if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(toMsExclusive) || fromMs >= toMsExclusive) {
+      fail('SALES_REPORT_PERIOD_INVALID');
+    }
+    const allSales = [...demoHistoricalSales, ...sales];
+    const inWindow = (at: number) => at >= fromMs && at < toMsExclusive;
+    const rows: Record<string, unknown>[] = [];
+    const pushDoc = (eventKind: string, sale: DemoSale, originalReference: string | null, amount: number, cost: number, damaged = 0) => rows.push({
+      eventKind, detailKind: 'document', occurredAt: sale.occurredAt, eventReference: sale.reference,
+      originalReference, productName: null, quantity: null, amountMinor: amount, costMinor: cost,
+      damagedCostMinor: damaged, returnCondition: null, paymentMethod: null, paymentAmountMinor: null,
+      linkedProductName: null, productKind: null,
+    });
+    const pushLines = (eventKind: string, sale: DemoSale, originalReference: string | null, linked = false) => {
+      for (const line of sale.lines) rows.push({
+        eventKind, detailKind: 'line', occurredAt: sale.occurredAt, eventReference: sale.reference,
+        originalReference, productName: line.productName, quantity: line.quantity,
+        amountMinor: line.lineTotalMinor, costMinor: line.lineCostTotalMinor, damagedCostMinor: null,
+        returnCondition: null, paymentMethod: null, paymentAmountMinor: null,
+        linkedProductName: linked ? line.productName : null,
+        productKind: (() => {
+          const kind = categories.find(c => c.id === products.find(p => p.id === line.productId)?.categoryId)?.kind;
+          return kind === 'phone' || kind === 'used' ? 'phone' : kind === 'item' ? 'item' : null;
+        })(),
+      });
+    };
+    const pushPayments = (eventKind: string, sale: DemoSale, originalReference: string | null) => {
+      for (const payment of sale.payments) rows.push({
+        eventKind, detailKind: 'payment', occurredAt: sale.occurredAt, eventReference: sale.reference,
+        originalReference, productName: null, quantity: null, amountMinor: null, costMinor: null,
+        damagedCostMinor: null, returnCondition: null, paymentMethod: payment.method,
+        paymentAmountMinor: payment.amountMinor, linkedProductName: null, productKind: null,
+      });
+    };
+    for (const sale of allSales.filter(s => s.kind === 'sale' && inWindow(s.occurredAt))) {
+      pushDoc('sale', sale, null, sale.totalMinor, sale.costTotalMinor);
+      pushLines('sale', sale, null);
+      pushPayments('sale', sale, null);
+    }
+    const returns = demoSaleReturns.filter(r => inWindow(r.occurredAt));
+    const returnIds = new Set(returns.map(r => r.reversalSaleId));
+    for (const ret of returns) {
+      const reversal = allSales.find(s => s.id === ret.reversalSaleId);
+      const original = allSales.find(s => s.id === ret.originalSaleId);
+      if (!reversal) continue;
+      pushDoc('return', reversal, original?.reference ?? null, ret.refundMinor, ret.costReversedMinor, ret.damagedCostMinor);
+      for (const retLine of ret.lines) {
+        const originalLine = original?.lines.find(line => line.id === retLine.saleLineId);
+        rows.push({
+          eventKind: 'return', detailKind: 'line', occurredAt: ret.occurredAt,
+          eventReference: ret.returnReference, originalReference: original?.reference ?? null,
+          productName: originalLine?.productName ?? null, quantity: retLine.quantity,
+          amountMinor: retLine.refundMinor,
+          costMinor: retLine.condition === 'intact' ? retLine.lineCostTotalMinor : 0,
+          damagedCostMinor: null, returnCondition: retLine.condition, paymentMethod: null,
+          paymentAmountMinor: null, linkedProductName: originalLine?.productName ?? null,
+          productKind: (() => {
+            const kind = categories.find(c => c.id === products.find(p => p.id === originalLine?.productId)?.categoryId)?.kind;
+            return kind === 'phone' || kind === 'used' ? 'phone' : kind === 'item' ? 'item' : null;
+          })(),
+        });
+      }
+      pushPayments('return', reversal, original?.reference ?? null);
+    }
+    const cancellations = allSales.filter(s => s.kind === 'reversal' && !returnIds.has(s.id) && inWindow(s.occurredAt));
+    for (const reversal of cancellations) {
+      const original = allSales.find(s => s.id === reversal.reversesSaleId);
+      pushDoc('cancellation', reversal, original?.reference ?? null, reversal.totalMinor, reversal.costTotalMinor);
+      pushLines('cancellation', reversal, original?.reference ?? null, true);
+      pushPayments('cancellation', reversal, original?.reference ?? null);
+    }
+    return rows;
+  },
   set_sale_customer_name: (args) => {
     requireUser();
     if (!sales.some((s) => s.id === str(args, 'saleId'))) fail('SALE_NOT_FOUND');
@@ -3187,10 +3386,12 @@ const handlers: Record<string, (args: Args) => unknown> = {
     requireUser();
     const q = str(args, 'query').trim().toLowerCase();
     const limit = Math.min(100, Math.max(1, numArg(args, 'limit') || 20));
+    const offset = Math.min(1_000_000, Math.max(0, numArg(args, 'offset') || 0));
     const origSales = sales
       .filter((s) => s.kind === 'sale')
       .sort((a, b) => b.occurredAt - a.occurredAt);
     const out = [];
+    let matchedCount = 0;
     for (const s of origSales) {
       const cust = s.customerId
         ? (customers.find((c) => c.id === s.customerId) ?? null)
@@ -3206,6 +3407,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
         );
         if (!hitRef && !hitCust && !hitProd) continue;
       }
+      if (matchedCount++ < offset) continue;
       const prevReturns = demoSaleReturns.filter((r) => r.originalSaleId === s.id);
       const alreadyRefundedMinor = s.isCancelled
         ? s.totalMinor
@@ -4096,6 +4298,50 @@ const handlers: Record<string, (args: Args) => unknown> = {
     };
     productUnits.push(unit);
     return { ...unit };
+  },
+  update_unit_details: (args) => {
+    requireManager();
+    const unitId = str(args, 'unitId');
+    const unit = productUnits.find((row) => row.id === unitId && row.status === 'in_stock');
+    if (!unit) return fail('IMEI_UNIT_NOT_AVAILABLE');
+    const details = ((args ?? {})['details'] ?? {}) as Record<string, unknown>;
+    const imei = demoNormalizeImei(String(details['imei'] ?? ''));
+    const imei2 = demoNormalizeImei(String(details['imei2'] ?? '')).trim() || null;
+    if (!/^\d{15}$/.test(imei)) fail('IMEI_LENGTH_INVALID');
+    if (!demoLuhn(imei)) fail('IMEI_CHECK_DIGIT_INVALID');
+    if (imei2 && (!/^\d{15}$/.test(imei2) || !demoLuhn(imei2))) fail('IMEI_LENGTH_INVALID');
+    if (imei2 === imei) fail('IMEI_SECONDARY_MATCHES_PRIMARY');
+    const duplicate = productUnits.some((row) => row.id !== unitId && (row.imei === imei || row.imei2 === imei || (imei2 && (row.imei === imei2 || row.imei2 === imei2))));
+    if (duplicate) fail('IMEI_ALREADY_REGISTERED');
+    const optional = (key: string) => String(details[key] ?? '').trim() || null;
+    const bounded = (key: string, limit: number) => {
+      const value = optional(key);
+      if (value && [...value].length > limit) fail(key === 'color' ? 'UNIT_COLOR_TOO_LONG' : 'UNIT_NOTE_TOO_LONG');
+      return value;
+    };
+    const nextColor = bounded('color', 40);
+    const nextGrade = optional('conditionGrade');
+    if (nextGrade && !['A', 'B', 'C'].includes(nextGrade)) fail('UNIT_GRADE_INVALID');
+    const rawBattery = details['batteryHealthPct'];
+    const nextBattery = rawBattery === null || rawBattery === '' ? null : Number(rawBattery);
+    if (nextBattery !== null && (!Number.isInteger(nextBattery) || nextBattery < 1 || nextBattery > 100)) fail('UNIT_BATTERY_HEALTH_INVALID');
+    const nextNationalId = optional('sellerNationalId');
+    if (nextNationalId && !/^\d{14}$/.test(demoNormalizeImei(nextNationalId))) fail('UNIT_NATIONAL_ID_INVALID');
+    const nextAccessories = bounded('accessories', 240);
+    const nextSellerName = bounded('sellerName', 120);
+    const nextSellerPhone = bounded('sellerPhone', 40);
+    const nextIntakeNote = bounded('intakeNote', 400);
+    unit.imei = imei;
+    unit.imei2 = imei2;
+    unit.color = nextColor;
+    unit.conditionGrade = nextGrade as 'A' | 'B' | 'C' | null;
+    unit.batteryHealthPct = nextBattery;
+    unit.accessories = nextAccessories;
+    unit.sellerName = nextSellerName;
+    unit.sellerPhone = nextSellerPhone;
+    unit.sellerNationalId = nextNationalId ? demoNormalizeImei(nextNationalId) : null;
+    unit.intakeNote = nextIntakeNote;
+    return null;
   },
   receive_opening_stock: (args) => {
     requireManager();
@@ -4988,6 +5234,19 @@ const handlers: Record<string, (args: Args) => unknown> = {
       servicesWindow: demoServicesWindowTotals(periodFromMs, periodToMs),
     };
   },
+  report_wallet_fee_events: (args) => {
+    requireUser();
+    const fromMs = numArg(args, 'fromMs');
+    const toMsExclusive = numArg(args, 'toMsExclusive');
+    if (fromMs >= toMsExclusive) fail('INVALID_REPORT_PERIOD');
+    return demoWalletOps
+      .filter((op) => ['deposit', 'withdraw', 'bill', 'card', 'software'].includes(op.kind))
+      .filter((op) =>
+        (op.createdAt >= fromMs && op.createdAt < toMsExclusive) ||
+        (op.voidedAt != null && op.voidedAt >= fromMs && op.voidedAt < toMsExclusive),
+      )
+      .map((op) => ({ feeMinor: op.feeMinor, createdAt: op.createdAt, voidedAt: op.voidedAt }));
+  },
   record_wallet_op: (args) => {
     const user = requireUser();
     const walletId = str(args, 'walletId').trim();
@@ -5741,6 +6000,17 @@ const handlers: Record<string, (args: Args) => unknown> = {
         .reduce((total, item) => total + item.unitCostMinor, 0);
     }
     return issues;
+  },
+  acknowledge_legacy_repair_parts_used: (args) => {
+    requireManager();
+    const repairId = str(args, 'repairId').trim();
+    const repair = demoRepairs.find((item) => item.id === repairId) ?? fail('REPAIR_NOT_FOUND');
+    if (repair.status !== 'cancelled' || repair.cancelledPartsStatus ||
+        demoRepairPartIssues.some((item) => item.repairId === repairId)) {
+      fail('REPAIR_AMOUNT_INVALID');
+    }
+    repair.cancelledPartsStatus = 'used_acknowledged';
+    return null;
   },
   cancel_repair: (args) => {
     // The one-press undo (`ADR-046`): delivered tickets too, because every repair

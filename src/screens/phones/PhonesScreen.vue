@@ -30,6 +30,15 @@ import { toast } from '../../ui/toast';
 import { holdPendingTradeIn, pendingTradeIn } from '../pos/pendingTradeIn';
 import { imeiLabel, isPlaceholderImei } from '../pos/imei';
 import ImeiEditModal from './ImeiEditModal.vue';
+import UnitEditModal from './UnitEditModal.vue';
+import StockCountModal from '../store/StockCountModal.vue';
+import {
+  buildCountSheet,
+  countScopePieces,
+  countSheetPieces,
+  filterCountRows,
+  type CountScope,
+} from '../store/count-sheet';
 import Icon from '../../ui/Icon.vue';
 import {
   buildPhoneModels,
@@ -61,6 +70,8 @@ import {
  */
 const imeiCheckOpen = ref(false);
 const tradeInOpen = ref(false);
+const stockCountOpen = ref(false);
+const countScope = ref<CountScope>('all');
 
 const loadState = ref<'loading' | 'ready' | 'error'>('loading');
 const loadError = ref('');
@@ -88,6 +99,7 @@ onMounted(load);
 
 /** The handset whose stand-in number is being replaced by the real one. */
 const editingImei = ref<PhoneHandset | null>(null);
+const editingUnit = ref<ProductUnit | null>(null);
 
 function openImeiEdit(handset: PhoneHandset): void {
   editingImei.value = handset;
@@ -98,8 +110,23 @@ async function onImeiSaved(): Promise<void> {
   await load();
 }
 
+function openUnitEdit(unitId: string): void {
+  editingUnit.value = units.value.find((unit) => unit.id === unitId) ?? null;
+}
+
+async function onUnitSaved(): Promise<void> {
+  editingUnit.value = null;
+  await load();
+}
+
 const productById = computed(() => new Map(products.value.map((p) => [p.id, p])));
 const brandById = computed(() => new Map(brands.value.map((b) => [b.id, b])));
+const phoneCountSheet = computed(() =>
+  buildCountSheet(products.value.filter(isPhoneProduct), (brandId) => brandById.value.get(brandId ?? '')?.name ?? 'بدون شركة'),
+);
+const phoneCountRows = computed(() => filterCountRows(phoneCountSheet.value.rows, countScope.value));
+const phoneCountTotal = computed(() => countSheetPieces(phoneCountSheet.value));
+const phoneCountScopeTotal = computed(() => countScopePieces(phoneCountSheet.value, countScope.value));
 
 /** Only handsets: a screen protector is stock, not a phone. */
 const phoneProducts = computed(() => products.value.filter(isPhoneProduct));
@@ -291,6 +318,9 @@ function receiveMore(productId: string): void {
       </button>
       <button type="button" class="btn sm" data-phone-act="imei" @click="imeiCheckOpen = true">
         <Icon name="search" /> فحص الآيمي (IMEI Check)
+      </button>
+      <button type="button" class="btn sm" data-phone-act="stock-count" @click="stockCountOpen = true">
+        <Icon name="scan-line" /> جرد المخزون بالحركة الموثقة
       </button>
     </div>
 
@@ -593,8 +623,17 @@ function receiveMore(productId: string): void {
                 {{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}
               </td>
               <td class="ta-n num">{{ num(daysInStock(handset.createdAt, now)) }} يوم</td>
-              <!-- a handset is not a delivery: only the model above it can be topped up -->
-              <td></td>
+              <td class="unit-actions">
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :data-phone-unit-edit="handset.id"
+                  :aria-label="`تعديل بيانات ${handset.name}, IMEI ${handset.imei}`"
+                  @click="openUnitEdit(handset.id)"
+                >
+                  <Icon name="pencil" :size="12" /> تعديل الجهاز
+                </button>
+              </td>
             </tr>
 
             <tr v-if="card.unregistered > 0" :key="`${card.productId}-gap`" class="gap-row">
@@ -645,6 +684,46 @@ function receiveMore(productId: string): void {
       @close="editingImei = null"
       @saved="onImeiSaved"
     />
+    <UnitEditModal
+      v-if="editingUnit !== null"
+      :unit="editingUnit"
+      :device-name="productById.get(editingUnit.productId)?.name ?? 'جهاز مخزون'"
+      @close="editingUnit = null"
+      @saved="onUnitSaved"
+    />
+
+    <section class="card phone-count" data-phone-count>
+      <div class="row phone-count-head">
+        <div>
+          <h3><Icon name="scan-line" /> جرد الهواتف</h3>
+          <p class="sub">الأعداد المعروضة من رصيد النظام. المطابقة الفعلية تُسجَّل من زر الجرد بالحركة الموثقة.</p>
+        </div>
+        <strong class="num">{{ num(phoneCountTotal) }} جهاز</strong>
+      </div>
+      <div class="chips" role="group" aria-label="تصفية جرد الهواتف">
+        <button type="button" class="chip" :class="{ active: countScope === 'all' }" @click="countScope = 'all'">الكل: {{ num(phoneCountTotal) }}</button>
+        <button type="button" class="chip" :class="{ active: countScope === 'keypad' }" @click="countScope = 'keypad'">زراير: {{ num(phoneCountSheet.keypad.pieces) }}</button>
+        <button type="button" class="chip" :class="{ active: countScope === 'touch' }" @click="countScope = 'touch'">تانش: {{ num(phoneCountSheet.touch.pieces) }}</button>
+      </div>
+      <p class="sub" data-phone-count-scope-total>
+        {{ countScope === 'all' ? 'كل الهواتف' : countScope === 'keypad' ? 'هواتف الزراير' : 'هواتف التانش' }}:
+        <b class="num">{{ num(phoneCountScopeTotal) }}</b> جهاز
+      </p>
+      <div v-if="phoneCountRows.length" class="table-wrap">
+        <table class="t">
+          <thead><tr><th>الموديل</th><th>الشركة</th><th>النوع</th><th class="ta-n">الرصيد</th></tr></thead>
+          <tbody>
+            <tr v-for="row in phoneCountRows" :key="row.productId" :data-phone-count-row="row.productId">
+              <td><bdi dir="auto">{{ row.name }}</bdi></td>
+              <td><bdi dir="auto">{{ row.company }}</bdi></td>
+              <td>{{ row.kind === 'keypad' ? 'زراير' : row.kind === 'touch' ? 'تانش' : 'غير محدد' }}</td>
+              <td class="ta-n num"><b>{{ num(row.pieces) }}</b></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <p v-else class="note"><Icon name="info" /> لا توجد موديلات هواتف في هذا التصنيف.</p>
+    </section>
 
     <!-- النوافذ اللي بيفتحها الشريط فوق -->
     <NewUsedPhoneModal
@@ -654,6 +733,7 @@ function receiveMore(productId: string): void {
       @saved="onTradeInSaved"
     />
     <ImeiCheckModal v-if="imeiCheckOpen" @close="imeiCheckOpen = false" />
+    <StockCountModal v-if="stockCountOpen" @close="stockCountOpen = false" @reconciled="() => void load()" />
     <!-- the phone rules, and where they live ------------------------------- -->
     <section class="setup">
       <h3><Icon name="sliders-horizontal" /> إعدادات الهواتف</h3>
@@ -731,6 +811,15 @@ function receiveMore(productId: string): void {
   align-items: center;
   gap: 10px;
   flex-wrap: wrap;
+}
+.phone-count-head {
+  justify-content: space-between;
+  gap: var(--space-3, 0.75rem);
+  flex-wrap: wrap;
+}
+.unit-actions {
+  min-width: 8rem;
+  text-align: end;
 }
 .count-switch {
   display: flex;
