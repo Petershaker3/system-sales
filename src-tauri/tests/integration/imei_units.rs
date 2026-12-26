@@ -1009,4 +1009,348 @@ async fn stock_count_reconciliation_requires_owner_approval_and_retires_missing_
     assert!(added_approver.is_some());
 }
 
+#[tokio::test]
+async fn stock_count_audit_failure_rolls_back_position_movement_audit_and_owner_approval() {
+    let shop = shop().await;
+    let product_id = create_accessory_product(&shop, "Counted Cable", 25_000).await;
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &product_id,
+        3,
+        10_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive counted stock");
+    owner_approves(&shop).await;
 
+    let position_before: (i64, i64) =
+        sqlx::query_as("SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("position before reconciliation");
+    let movements_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("movement count before reconciliation");
+    let audits_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("audit count before reconciliation");
+
+    sqlx::query(
+        "CREATE TRIGGER reject_stock_count_audit BEFORE INSERT ON audit_events
+         WHEN NEW.event_type = 'stock_removed'
+         BEGIN SELECT RAISE(ABORT, 'injected stock count audit failure'); END",
+    )
+    .execute(&shop.pool)
+    .await
+    .expect("inject late audit failure");
+
+    let refused = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Count audit rollback",
+        &[inventory::StockCountItemInput {
+            product_id: product_id.clone(),
+            counted_quantity: 2,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        }],
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "the injected audit failure must reach the caller"
+    );
+
+    let position_after: (i64, i64) =
+        sqlx::query_as("SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("position after failed reconciliation");
+    assert_eq!(
+        position_after, position_before,
+        "position write rolled back"
+    );
+    let movements_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("movement count after failed reconciliation");
+    assert_eq!(movements_after, movements_before, "movement rolled back");
+    let audits_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("audit count after failed reconciliation");
+    assert_eq!(audits_after, audits_before, "audit row did not persist");
+
+    sqlx::query("DROP TRIGGER reject_stock_count_audit")
+        .execute(&shop.pool)
+        .await
+        .expect("remove injected failure");
+    let retried = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Count approval rollback check",
+        &[inventory::StockCountItemInput {
+            product_id,
+            counted_quantity: 2,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        }],
+    )
+    .await;
+    assert!(
+        retried.is_ok(),
+        "failed transaction must not consume owner approval"
+    );
+}
+
+#[tokio::test]
+async fn stock_count_late_failure_on_second_product_rolls_back_the_whole_batch() {
+    let shop = shop().await;
+    let first_product = create_accessory_product(&shop, "First Count Cable", 25_000).await;
+    let second_product = create_accessory_product(&shop, "Second Count Cable", 25_000).await;
+    for product_id in [&first_product, &second_product] {
+        inventory::receive(
+            &shop.pool,
+            shop.tokens.as_ref(),
+            product_id,
+            3,
+            10_000,
+            Sensitivity::Routine,
+            None,
+        )
+        .await
+        .expect("receive counted stock");
+    }
+    owner_approves(&shop).await;
+
+    let position_before: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT product_id, quantity, total_cost_minor FROM stock_levels
+         WHERE product_id IN (?1, ?2) ORDER BY product_id",
+    )
+    .bind(&first_product)
+    .bind(&second_product)
+    .fetch_all(&shop.pool)
+    .await
+    .expect("positions before reconciliation");
+    let movements_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id IN (?1, ?2)")
+            .bind(&first_product)
+            .bind(&second_product)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("movement count before reconciliation");
+    let audits_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("audit count before reconciliation");
+
+    sqlx::query(
+        "CREATE TRIGGER reject_second_stock_count_audit BEFORE INSERT ON audit_events
+         WHEN NEW.event_type = 'stock_received'
+          AND json_extract(NEW.detail, '$.product') =
+              (SELECT id FROM products WHERE name = 'Second Count Cable')
+         BEGIN SELECT RAISE(ABORT, 'injected second product audit failure'); END",
+    )
+    .execute(&shop.pool)
+    .await
+    .expect("inject failure for the second product only");
+
+    let refused = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Two product count",
+        &[
+            inventory::StockCountItemInput {
+                product_id: first_product.clone(),
+                counted_quantity: 2,
+                missing_unit_ids: vec![],
+                unit_cost_minor: None,
+            },
+            inventory::StockCountItemInput {
+                product_id: second_product.clone(),
+                counted_quantity: 4,
+                missing_unit_ids: vec![],
+                unit_cost_minor: None,
+            },
+        ],
+    )
+    .await;
+    assert!(
+        refused.is_err(),
+        "the second product audit failure must reach the caller"
+    );
+
+    let position_after: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT product_id, quantity, total_cost_minor FROM stock_levels
+         WHERE product_id IN (?1, ?2) ORDER BY product_id",
+    )
+    .bind(&first_product)
+    .bind(&second_product)
+    .fetch_all(&shop.pool)
+    .await
+    .expect("positions after failed reconciliation");
+    assert_eq!(
+        position_after, position_before,
+        "both position writes rolled back"
+    );
+    let movements_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id IN (?1, ?2)")
+            .bind(&first_product)
+            .bind(&second_product)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("movement count after failed reconciliation");
+    assert_eq!(
+        movements_after, movements_before,
+        "both movements rolled back"
+    );
+    let audits_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("audit count after failed reconciliation");
+    assert_eq!(audits_after, audits_before, "no batch audit row persisted");
+
+    sqlx::query("DROP TRIGGER reject_second_stock_count_audit")
+        .execute(&shop.pool)
+        .await
+        .expect("remove injected failure");
+    let retried = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Two product count retry",
+        &[
+            inventory::StockCountItemInput {
+                product_id: first_product,
+                counted_quantity: 2,
+                missing_unit_ids: vec![],
+                unit_cost_minor: None,
+            },
+            inventory::StockCountItemInput {
+                product_id: second_product,
+                counted_quantity: 4,
+                missing_unit_ids: vec![],
+                unit_cost_minor: None,
+            },
+        ],
+    )
+    .await;
+    assert!(
+        retried.is_ok(),
+        "failed batch must not consume owner approval"
+    );
+}
+
+#[tokio::test]
+async fn stock_count_rejects_invalid_reason_negative_quantity_and_unknown_product_without_writes() {
+    let shop = shop().await;
+    let product_id = create_accessory_product(&shop, "Count Input Cable", 25_000).await;
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &product_id,
+        3,
+        10_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive counted stock");
+    owner_approves(&shop).await;
+
+    let position_before: (i64, i64) =
+        sqlx::query_as("SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("position before invalid inputs");
+    let movements_before: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("movement count before invalid inputs");
+    let audits_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("audit count before invalid inputs");
+
+    let empty_reason =
+        inventory::reconcile_stock_count(&shop.pool, shop.tokens.as_ref(), "   ", &[]).await;
+    assert_eq!(
+        empty_reason.err().map(|e| e.code()),
+        Some("STOCK_ADJUSTMENT_REASON_INVALID")
+    );
+
+    let long_reason =
+        inventory::reconcile_stock_count(&shop.pool, shop.tokens.as_ref(), &"x".repeat(301), &[])
+            .await;
+    assert_eq!(
+        long_reason.err().map(|e| e.code()),
+        Some("STOCK_ADJUSTMENT_REASON_INVALID")
+    );
+
+    let negative_count = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Negative count",
+        &[inventory::StockCountItemInput {
+            product_id: product_id.clone(),
+            counted_quantity: -1,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        }],
+    )
+    .await;
+    assert_eq!(
+        negative_count.err().map(|e| e.code()),
+        Some("COST_NEGATIVE_QUANTITY")
+    );
+
+    let unknown_product = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Unknown product",
+        &[inventory::StockCountItemInput {
+            product_id: "not-a-product".to_owned(),
+            counted_quantity: 1,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        }],
+    )
+    .await;
+    assert_eq!(
+        unknown_product.err().map(|e| e.code()),
+        Some("STOCK_PRODUCT_NOT_FOUND")
+    );
+
+    let position_after: (i64, i64) =
+        sqlx::query_as("SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("position after invalid inputs");
+    assert_eq!(position_after, position_before);
+    let movements_after: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1")
+            .bind(&product_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("movement count after invalid inputs");
+    assert_eq!(movements_after, movements_before);
+    let audits_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM audit_events")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("audit count after invalid inputs");
+    assert_eq!(audits_after, audits_before);
+}
