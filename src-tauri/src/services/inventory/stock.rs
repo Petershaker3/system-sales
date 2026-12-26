@@ -791,6 +791,367 @@ impl StockPositionView {
     }
 }
 
+/// Count the shelf and set the position to what was counted (`INV-08`).
+///
+/// A stocktake is **never** a direct write to the balance. It posts an
+/// adjustment movement equal to the signed difference, so the ledger stays the
+/// authority the position is rebuilt from (`ADR-013`, `ADR-015`) and a wrong
+/// count is a visible, attributable event rather than a silently corrected number.
+///
+/// `Sensitive`, not `Routine`: the operator is changing stock VALUE without a
+/// document behind it, which is exactly what re-authentication and the Pattern
+/// are for.
+///
+/// # How the difference is valued (D12)
+///
+/// At the current average unit cost. A count carries no cost of its own, so the
+/// only honest figure available is the one the shop already holds — and using it
+/// keeps the average from drifting because of a count.
+///
+/// # FIFO (D13)
+///
+/// The difference comes off the **oldest** layer first, and a count that finds
+/// more than expected opens a new layer valued at the oldest known cost. FIFO
+/// consumption order is oldest-first everywhere else in this engine, so a
+/// stocktake that removed from the newest layer would leave the remaining stock
+/// costing something a real sale would never have charged.
+pub async fn stocktake(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    product_id: &str,
+    counted: i64,
+    sensitivity: Sensitivity,
+) -> Result<StockOutcome, StockServiceError> {
+    let session = authorize(pool, tokens, sensitivity).await?;
+    let now = Timestamp::now();
+    let actor = session.user_id();
+
+    if counted < 0 {
+        return Err(CostError::NegativeQuantity.into());
+    }
+
+    let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
+
+    let department_id = product_department(&mut *tx, product_id).await?;
+    let method = resolve_cost_method(&mut *tx, department_id.as_deref()).await?;
+    let position = load_position(&mut *tx, product_id).await?;
+    // The invariant check, not a value: reading the layers unconditionally is
+    // what makes a Moving Average product that has layers visible at all. The
+    // FIFO branch reloads the rows it needs with their identity.
+    load_layers_under(&mut *tx, product_id, method).await?;
+
+    // What the book says today, before anything is written.
+    let current_units: i64 = position
+        .as_ref()
+        .map(|row| row.quantity)
+        .unwrap_or_default();
+    let delta = counted
+        .checked_sub(current_units)
+        .ok_or(CostError::Overflow)?;
+
+    match method {
+        CostMethod::MovingAverage => {
+            let current = average_position(product_id, position.as_ref())?;
+            let adjustment = current.adjust_to_count(counted)?;
+
+            repo::upsert_position(
+                &mut tx,
+                &repo::StockPosition {
+                    product_id: product_id.to_owned(),
+                    quantity: adjustment.position.on_hand,
+                    total_cost_minor: Some(adjustment.position.total_cost_minor),
+                },
+                &actor,
+                now.as_millis(),
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+
+            sales_repo::insert_movement(
+                &mut tx,
+                &MovementRecord {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    product_id: product_id.to_owned(),
+                    kind: "adjustment".to_owned(),
+                    quantity_delta: adjustment.quantity_delta,
+                    unit_cost_minor: adjustment.unit_cost_minor,
+                    cost_delta_minor: adjustment.cost_delta_minor,
+                    occurred_at: now.as_millis(),
+                    actor_id: actor.as_str().to_owned(),
+                    sale_id: None,
+                    sale_line_id: None,
+                    fifo_layer_id: None,
+                    fifo_received_at: None,
+                    reverses_movement_id: None,
+                    // A count is not a purchase.
+                    supplier_name: None,
+                },
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+
+            finish_stocktake(
+                &mut tx,
+                actor,
+                product_id,
+                counted,
+                delta,
+                adjustment.cost_delta_minor,
+                method,
+                adjustment.position.on_hand,
+                now,
+            )
+            .await?;
+            tx.commit().await.map_err(|_| DomainError::StorageUnavailable)?;
+
+            Ok(StockOutcome {
+                quantity: adjustment.position.on_hand,
+                cost_minor: 0,
+            })
+        }
+        CostMethod::Fifo => {
+            // The layers are the authority under FIFO (`ADR-015`), so there is no
+            // stored total to reconcile: the count is applied to the layers and
+            // the position is whatever they now sum to.
+            let outcome = apply_fifo_stocktake(
+                &mut tx,
+                actor,
+                product_id,
+                counted,
+                now.as_millis(),
+            )
+            .await?;
+
+            finish_stocktake(
+                &mut tx,
+                actor,
+                product_id,
+                counted,
+                delta,
+                outcome.cost_delta_minor,
+                method,
+                outcome.quantity,
+                now,
+            )
+            .await?;
+            tx.commit().await.map_err(|_| DomainError::StorageUnavailable)?;
+
+            Ok(StockOutcome {
+                quantity: outcome.quantity,
+                cost_minor: 0,
+            })
+        }
+    }
+}
+
+/// What a FIFO stocktake did to the layers.
+struct FifoStocktake {
+    quantity: i64,
+    cost_delta_minor: i64,
+}
+
+/// Walk the layers oldest-first, absorbing the signed difference (D13).
+///
+/// The difference is derived from the LAYERS, not from the position row: under
+/// FIFO the layers are the authority (`ADR-015`) and a stored total is not
+/// written at all, so reading a delta from anywhere else would be reading a
+/// number this method is about to replace.
+async fn apply_fifo_stocktake(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    actor: UserId,
+    product_id: &str,
+    counted: i64,
+    now_ms: i64,
+) -> Result<FifoStocktake, StockServiceError> {
+    // Oldest first. `list_layer_rows` already orders by `(received_at, id)`, the
+    // same order a FIFO sale consumes in, and it carries the identity a removal
+    // needs — updating the exact rows it consumed rather than re-inserting
+    // survivors, which would reset arrival times and destroy the identity a
+    // reversal relies on.
+    let layers = repo::list_layer_rows(tx, product_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+
+    let on_hand: i64 = layers.iter().map(|layer| layer.quantity).sum();
+    let difference = counted
+        .checked_sub(on_hand)
+        .ok_or(CostError::Overflow)?;
+    if difference == 0 {
+        // A count that agrees with the layers is not a correction, exactly as it
+        // is not under Moving Average. Refusing here keeps both methods refusing
+        // the same no-op rather than one of them posting a zero movement.
+        return Err(CostError::ZeroUnits.into());
+    }
+
+    // Units that must come OFF the shelf. Positive for a short count, negative
+    // when the count found more than the layers hold.
+    let mut shortage = on_hand - counted;
+    let mut cost_delta_minor: i64 = 0;
+
+    for layer in &layers {
+        if shortage <= 0 {
+            break;
+        }
+        if shortage >= layer.quantity {
+            // The whole layer is gone. It is removed rather than zeroed, because
+            // a layer at zero is a record of an arrival that no longer exists.
+            let cost = layer
+                .quantity
+                .checked_mul(layer.unit_cost_minor)
+                .ok_or(CostError::Overflow)?;
+            cost_delta_minor = cost_delta_minor
+                .checked_sub(cost)
+                .ok_or(CostError::Overflow)?;
+            shortage -= layer.quantity;
+            sales_repo::insert_movement(
+                tx,
+                &MovementRecord {
+                    id: uuid::Uuid::now_v7().to_string(),
+                    product_id: product_id.to_owned(),
+                    kind: "adjustment".to_owned(),
+                    quantity_delta: -layer.quantity,
+                    unit_cost_minor: layer.unit_cost_minor,
+                    cost_delta_minor: -cost,
+                    occurred_at: now_ms,
+                    actor_id: actor.as_str().to_owned(),
+                    sale_id: None,
+                    sale_line_id: None,
+                    fifo_layer_id: Some(layer.id.clone()),
+                    fifo_received_at: Some(layer.received_at),
+                    reverses_movement_id: None,
+                    supplier_name: None,
+                },
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+            repo::delete_layer(tx, &layer.id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+            continue;
+        }
+        // Part of the layer is gone; what stays keeps its cost and its arrival
+        // time, which is what a reversal of this adjustment relies on.
+        let cost = shortage
+            .checked_mul(layer.unit_cost_minor)
+            .ok_or(CostError::Overflow)?;
+        cost_delta_minor = cost_delta_minor
+            .checked_sub(cost)
+            .ok_or(CostError::Overflow)?;
+        sales_repo::insert_movement(
+            tx,
+            &MovementRecord {
+                id: uuid::Uuid::now_v7().to_string(),
+                product_id: product_id.to_owned(),
+                kind: "adjustment".to_owned(),
+                quantity_delta: -shortage,
+                unit_cost_minor: layer.unit_cost_minor,
+                cost_delta_minor: -cost,
+                occurred_at: now_ms,
+                actor_id: actor.as_str().to_owned(),
+                sale_id: None,
+                sale_line_id: None,
+                fifo_layer_id: Some(layer.id.clone()),
+                fifo_received_at: Some(layer.received_at),
+                reverses_movement_id: None,
+                supplier_name: None,
+            },
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+        let left = layer.quantity - shortage;
+        repo::update_layer_quantity(tx, &layer.id, left, &actor)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+
+    // A surplus: the count found more than the layers hold. It opens ONE new
+    // layer rather than being merged into an existing one, because layers are a
+    // record of when stock arrived and a count happened today.
+    //
+    // Valued at the OLDEST known cost: there is no purchase document for stock a
+    // count found, and the oldest layer is the price the shop has actually been
+    // paying for this product. With no layer at all there is no such figure, and
+    // the count is refused rather than valued at a guess.
+    if shortage < 0 {
+        let surplus = shortage.checked_neg().ok_or(CostError::Overflow)?;
+        let unit_cost_minor = layers
+            .iter()
+            .map(|layer| layer.unit_cost_minor)
+            .min()
+            .ok_or(CostError::NoAverageCost)?;
+        let layer_id = uuid::Uuid::now_v7().to_string();
+        let layer = FifoLayer::new(surplus, unit_cost_minor)?;
+        repo::insert_layer(tx, &layer_id, product_id, &layer, now_ms, &actor)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        let cost = surplus
+            .checked_mul(unit_cost_minor)
+            .ok_or(CostError::Overflow)?;
+        cost_delta_minor = cost_delta_minor
+            .checked_add(cost)
+            .ok_or(CostError::Overflow)?;
+
+        sales_repo::insert_movement(
+            tx,
+            &MovementRecord {
+                id: uuid::Uuid::now_v7().to_string(),
+                product_id: product_id.to_owned(),
+                kind: "adjustment".to_owned(),
+                quantity_delta: surplus,
+                unit_cost_minor,
+                cost_delta_minor: cost,
+                occurred_at: now_ms,
+                actor_id: actor.as_str().to_owned(),
+                sale_id: None,
+                sale_line_id: None,
+                fifo_layer_id: Some(layer_id),
+                fifo_received_at: Some(now_ms),
+                reverses_movement_id: None,
+                supplier_name: None,
+            },
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+
+    // FIFO owns no stored total: the layers are the authority (`ADR-015`), so a
+    // stocktake must not write one. `ADR-013` rejects the alternative precisely
+    // because two representations drift apart.
+    Ok(FifoStocktake {
+        quantity: counted,
+        cost_delta_minor,
+    })
+}
+
+/// Audit a stocktake. Shared by both costing methods so neither can forget the
+/// audit. Committing is left to the caller, which owns the transaction.
+async fn finish_stocktake(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    actor: UserId,
+    product_id: &str,
+    counted: i64,
+    delta: i64,
+    cost_delta_minor: i64,
+    method: CostMethod,
+    on_hand: i64,
+    now: Timestamp,
+) -> Result<(), StockServiceError> {
+    audit::append(
+        tx,
+        actor,
+        audit::event::STOCK_COUNTED,
+        now,
+        Some(format!(
+            r#"{{"product":"{}","counted":{},"delta":{},"cost_delta_minor":{},"method":"{}","on_hand":{}}}"#,
+            product_id, counted, delta, cost_delta_minor, method, on_hand
+        )),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+
+    Ok(())
+}
+
 /// Read a product's stock position. No mutation, no transaction.
 ///
 /// `ManageInventory` for the stock itself, plus `ViewCostAndProfit` because this

@@ -144,6 +144,71 @@ impl AveragePosition {
             on_hand,
         })
     }
+
+    /// Set the position to a counted quantity, valuing the difference at the
+    /// current average (owner decision D12).
+    ///
+    /// A stocktake has no cost of its own, so the only figure available for the
+    /// difference is what the shop already holds: the current average. That keeps
+    /// two things true at once — the average does not drift because of a count,
+    /// and the value stays consistent with the quantity that is now on the shelf.
+    ///
+    /// Refusals are all fail-closed. A negative count is a typo, not a
+    /// correction. A count equal to the book is not a correction either: posting
+    /// a zero movement would put a row in the ledger that says nothing happened,
+    /// and an audit that cannot tell a real adjustment from a no-op is an audit
+    /// nobody can rely on.
+    pub fn adjust_to_count(&self, counted: i64) -> Result<Adjustment, CostError> {
+        if counted < 0 {
+            return Err(CostError::NegativeQuantity);
+        }
+        let delta = counted
+            .checked_sub(self.on_hand)
+            .ok_or(CostError::Overflow)?;
+        if delta == 0 {
+            return Err(CostError::ZeroUnits);
+        }
+
+        // The average, ceiled exactly as a removal values it, so the unit cost on
+        // the adjustment ledger row is the same number a sale of those units
+        // would have cost.
+        let unit_cost_minor = self.unit_cost_minor().ok_or(CostError::NoAverageCost)?;
+        let cost_delta_minor = delta
+            .checked_mul(unit_cost_minor)
+            .ok_or(CostError::Overflow)?;
+        let total_cost_minor = self
+            .total_cost_minor
+            .checked_add(cost_delta_minor)
+            .ok_or(CostError::Overflow)?;
+        if total_cost_minor < 0 {
+            // Only reachable through a position that was already inconsistent.
+            // Storing it would put a negative value on the shelf.
+            return Err(CostError::NegativeTotal);
+        }
+
+        Ok(Adjustment {
+            unit_cost_minor,
+            quantity_delta: delta,
+            cost_delta_minor,
+            position: Self {
+                total_cost_minor,
+                on_hand: counted,
+            },
+        })
+    }
+}
+
+/// What a stocktake changed, and what it left behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Adjustment {
+    /// The current average, which is what the difference is valued at (D12).
+    pub unit_cost_minor: i64,
+    /// Signed: negative when the count found less than the book held.
+    pub quantity_delta: i64,
+    /// The value of `quantity_delta` at `unit_cost_minor`.
+    pub cost_delta_minor: i64,
+    /// The position afterwards, for the caller to store.
+    pub position: AveragePosition,
 }
 
 /// What one removal cost and what it left behind.
@@ -158,6 +223,45 @@ pub struct Removal {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_is_valued_at_the_current_average_and_the_average_does_not_move() {
+        // D12: the difference is valued at what the shop already holds, which
+        // leaves the average exactly where it was.
+        let position = AveragePosition::new(1000, 10).unwrap();
+        let adjustment = position.adjust_to_count(7).unwrap();
+        assert_eq!(adjustment.quantity_delta, -3);
+        assert_eq!(adjustment.unit_cost_minor, 100);
+        assert_eq!(adjustment.cost_delta_minor, -300);
+        assert_eq!(adjustment.position.on_hand, 7);
+        assert_eq!(adjustment.position.total_cost_minor, 700);
+        assert_eq!(adjustment.position.unit_cost_minor(), Some(100));
+    }
+
+    #[test]
+    fn a_count_equal_to_the_book_is_refused_rather_than_posted_as_zero() {
+        let position = AveragePosition::new(1000, 10).unwrap();
+        assert_eq!(position.adjust_to_count(10), Err(CostError::ZeroUnits));
+        // Counting to zero IS a change — everything left the shelf.
+        assert_eq!(position.adjust_to_count(0).map(|a| a.quantity_delta), Ok(-10));
+    }
+
+    #[test]
+    fn a_negative_count_is_refused() {
+        let position = AveragePosition::new(1000, 10).unwrap();
+        assert_eq!(
+            position.adjust_to_count(-1),
+            Err(CostError::NegativeQuantity)
+        );
+    }
+
+    #[test]
+    fn finding_stock_where_the_book_holds_none_is_refused() {
+        // Nothing on hand means no average to value the surplus at. Refused, so
+        // the shop is never told its stock is worth zero or worth a guess.
+        let empty = AveragePosition::new(0, 0).unwrap();
+        assert_eq!(empty.adjust_to_count(5), Err(CostError::NoAverageCost));
+    }
 
     #[test]
     fn removal_is_ceiling_of_the_average() {

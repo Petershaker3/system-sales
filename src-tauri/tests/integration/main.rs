@@ -770,3 +770,6 @@ mod schema_probe;
 // XC-11: no silent drop of a financial transaction — failure injected late in
 // the transaction, so the rollback actually has something to roll back.
 mod no_drop;
+
+// Stocktake: the counted quantity replaces the book quantity (INV-08).
+mod stocktake;

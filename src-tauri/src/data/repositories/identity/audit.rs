@@ -63,6 +63,8 @@ pub const DEPARTMENT_ARCHIVED: &str = "department_archived";
 /// operation, and the schema forbids storing anything secret in `detail`.
 pub const STOCK_RECEIVED: &str = "stock_received";
 pub const STOCK_REMOVED: &str = "stock_removed";
+/// A counted quantity replaced the book quantity (`INV-08`).
+pub const STOCK_COUNTED: &str = "stock_counted";
 pub const COST_METHOD_SWITCHED: &str = "cost_method_switched";
 
 /// Sales (SP-5). Detail carries the reference and the money that moved, never a

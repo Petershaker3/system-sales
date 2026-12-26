@@ -1,0 +1,51 @@
+name: Automatic release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+concurrency:
+  group: automatic-release-main
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: github.actor != 'github-actions[bot]'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the latest main branch and tags
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Update release version and changelog
+        id: prepare
+        env:
+          GITHUB_EVENT_BEFORE: ${{ github.event.before }}
+          RELEASE_NOTES_PATH: ${{ runner.temp }}/release-notes.md
+        run: |
+          git fetch origin main --tags
+          git checkout -B release-main origin/main
+          node scripts/prepare-release.mjs >> "$GITHUB_OUTPUT"
+
+      - name: Commit release files and tag the version
+        env:
+          VERSION: ${{ steps.prepare.outputs.version }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add CHANGELOG.md package.json package-lock.json src-tauri/Cargo.toml src-tauri/Cargo.lock src-tauri/tauri.conf.json
+          git commit -m "chore(release): v$VERSION"
+          git tag -a "v$VERSION" -m "Release v$VERSION"
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/v$VERSION"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ steps.prepare.outputs.version }}
+          RELEASE_NOTES_PATH: ${{ runner.temp }}/release-notes.md
+        run: gh release create "v$VERSION" --title "Mobile Shop System v$VERSION" --notes-file "$RELEASE_NOTES_PATH"

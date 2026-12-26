@@ -55,6 +55,14 @@ pub enum CostError {
     ZeroUnits,
     /// The result did not fit in `i64` minor units.
     Overflow,
+    /// A count found stock where the book holds none, so there is no average to
+    /// value the difference at.
+    ///
+    /// Refused rather than valued at zero or at an arbitrary figure: the shop
+    /// would be told its stock is worth nothing, or worth whatever this software
+    /// guessed. The operator's fix is to receive the stock, which carries a real
+    /// cost.
+    NoAverageCost,
 }
 
 impl CostError {
@@ -67,6 +75,7 @@ impl CostError {
             Self::InsufficientStock { .. } => "COST_INSUFFICIENT_STOCK",
             Self::ZeroUnits => "COST_ZERO_UNITS",
             Self::Overflow => "COST_OVERFLOW",
+            Self::NoAverageCost => "COST_NO_AVERAGE",
         }
     }
 }
@@ -85,6 +94,10 @@ impl std::fmt::Display for CostError {
             ),
             Self::ZeroUnits => write!(f, "removing zero units is not a costing operation"),
             Self::Overflow => write!(f, "the costing result does not fit in an integer amount"),
+            Self::NoAverageCost => write!(
+                f,
+                "a count found stock that has no cost on record; receive it first"
+            ),
         }
     }
 }
