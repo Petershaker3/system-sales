@@ -1245,10 +1245,11 @@ async fn stock_count_late_failure_on_second_product_rolls_back_the_whole_batch()
         ],
     )
     .await;
-    assert!(
-        retried.is_ok(),
-        "failed batch must not consume owner approval"
-    );
+    let retried = retried.expect("failed batch must not consume owner approval");
+    assert_eq!(retried.adjusted_products, 2);
+    assert_eq!(retried.retired_units, 0);
+    assert_eq!(retried.net_quantity_delta, 0);
+    assert_eq!(retried.net_cost_delta_minor, 0);
 }
 
 #[tokio::test]
