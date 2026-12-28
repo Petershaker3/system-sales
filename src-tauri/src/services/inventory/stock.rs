@@ -111,6 +111,8 @@ pub enum StockError {
     ReceiptNoteInvalid,
     /// A stock-count adjustment reason is longer than the movement ledger allows.
     AdjustmentReasonInvalid,
+    /// A stock count found surplus units without a positive cost to value them.
+    CountUnitCostRequired,
     /// Every piece on the shelf already carries a serial number, so registering
     /// one more would claim a device the shop does not have (`0035`).
     NoUntrackedPieces,
@@ -129,6 +131,7 @@ impl StockError {
             Self::ReceiptDateInvalid => "RECEIPT_DATE_INVALID",
             Self::ReceiptNoteInvalid => "RECEIPT_NOTE_INVALID",
             Self::AdjustmentReasonInvalid => "STOCK_ADJUSTMENT_REASON_INVALID",
+            Self::CountUnitCostRequired => "STOCK_COUNT_UNIT_COST_REQUIRED",
             Self::NoUntrackedPieces => "RECEIPT_NO_UNTRACKED_PIECES",
         }
     }
@@ -154,6 +157,9 @@ impl fmt::Display for StockError {
             Self::ReceiptDateInvalid => write!(f, "the purchase day is not a calendar day"),
             Self::ReceiptNoteInvalid => write!(f, "the delivery note is not valid"),
             Self::AdjustmentReasonInvalid => write!(f, "the stock adjustment reason is not valid"),
+            Self::CountUnitCostRequired => {
+                write!(f, "a positive unit cost is required for a surplus on zero stock")
+            }
             Self::NoUntrackedPieces => {
                 write!(f, "every piece on hand already carries a serial number")
             }
@@ -2106,9 +2112,13 @@ pub async fn reconcile_stock_count(
             net_cost_delta_minor -= total_cost_removed;
         } else if qty_delta > 0 {
             let add_qty = qty_delta;
-            let unit_cost = current
-                .unit_cost_minor()
-                .unwrap_or_else(|| item.unit_cost_minor.unwrap_or(0).max(0));
+            let unit_cost = match current.unit_cost_minor() {
+                Some(unit_cost) => unit_cost,
+                None => match item.unit_cost_minor {
+                    Some(unit_cost) if unit_cost > 0 => unit_cost,
+                    _ => return Err(StockError::CountUnitCostRequired.into()),
+                },
+            };
             let updated = current.receive(add_qty, unit_cost)?;
             let cost_added = updated
                 .total_cost_minor

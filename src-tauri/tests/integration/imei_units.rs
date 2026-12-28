@@ -1633,3 +1633,237 @@ async fn stock_count_surplus_resolves_the_product_shortage_in_the_same_operation
         .expect("shortage resolution timestamp after stock count");
     assert!(resolved_at.is_some(), "stock count resolves the active shortage");
 }
+
+#[tokio::test]
+async fn stock_count_surplus_on_zero_stock_requires_a_positive_unit_cost() {
+    let shop = shop().await;
+    let stocked_product_id =
+        create_accessory_product(&shop, "Stocked Count Cable", 25_000).await;
+    let product_id = create_accessory_product(&shop, "Zero Stock Count Cable", 25_000).await;
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &stocked_product_id,
+        1,
+        500,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive stock before atomicity check");
+
+    for unit_cost_minor in [None, Some(0), Some(-1)] {
+        owner_approves(&shop).await;
+        let result = inventory::reconcile_stock_count(
+            &shop.pool,
+            shop.tokens.as_ref(),
+            "Zero stock surplus without cost",
+            &[
+                inventory::StockCountItemInput {
+                    product_id: stocked_product_id.clone(),
+                    counted_quantity: 2,
+                    missing_unit_ids: vec![],
+                    unit_cost_minor: None,
+                },
+                inventory::StockCountItemInput {
+                    product_id: product_id.clone(),
+                    counted_quantity: 2,
+                    missing_unit_ids: vec![],
+                    unit_cost_minor,
+                },
+            ],
+        )
+        .await;
+        assert!(matches!(
+            result,
+            Err(inventory::StockServiceError::Stock(
+                inventory::StockError::CountUnitCostRequired
+            ))
+        ), "unexpected stock count result: {result:?}");
+    }
+
+    let quantity: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM stock_levels WHERE product_id = ?1",
+    )
+    .bind(&product_id)
+    .fetch_optional(&shop.pool)
+    .await
+    .expect("read stock quantity after rejected counts")
+    .unwrap_or(0);
+    assert_eq!(quantity, 0);
+    let movement_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1",
+    )
+    .bind(&product_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("count stock movements after rejected counts");
+    assert_eq!(movement_count, 0);
+    let (stocked_quantity, adjustment_count): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT quantity FROM stock_levels WHERE product_id = ?1),
+            (SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1 AND kind = 'adjustment')",
+    )
+    .bind(&stocked_product_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("read earlier product after rejected batch");
+    assert_eq!((stocked_quantity, adjustment_count), (1, 0));
+
+    owner_approves(&shop).await;
+    let outcome = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Zero stock surplus with cost",
+        &[inventory::StockCountItemInput {
+            product_id: product_id.clone(),
+            counted_quantity: 2,
+            missing_unit_ids: vec![],
+            unit_cost_minor: Some(1_250),
+        }],
+    )
+    .await
+    .expect("positive unit cost permits zero stock surplus");
+    assert_eq!(outcome.net_quantity_delta, 2);
+    assert_eq!(outcome.net_cost_delta_minor, 2_500);
+
+    let (quantity, total_cost): (i64, i64) = sqlx::query_as(
+        "SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1",
+    )
+    .bind(&product_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("read stock position after accepted count");
+    assert_eq!((quantity, total_cost), (2, 2_500));
+}
+
+#[tokio::test]
+async fn stock_count_ignores_unknown_foreign_and_sold_missing_unit_ids_with_owner_approval() {
+    let shop = shop().await;
+    let counted_product = create_phone_product(&shop, "Counted Phone", 925_000).await;
+    let other_product = create_phone_product(&shop, "Other Phone", 945_000).await;
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &counted_product,
+        1,
+        750_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_1.to_string()],
+    )
+    .await
+    .expect("receive first counted unit");
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &counted_product,
+        1,
+        810_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_2.to_string()],
+    )
+    .await
+    .expect("receive second counted unit");
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &other_product,
+        1,
+        820_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_3.to_string()],
+    )
+    .await
+    .expect("receive unit belonging to other product");
+
+    let units = inventory::list_all_units_in_stock(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("list units before sale");
+    let sold_unit_id = units
+        .iter()
+        .find(|unit| unit.imei == IMEI_1)
+        .expect("first counted unit")
+        .id
+        .clone();
+    let foreign_unit_id = units
+        .iter()
+        .find(|unit| unit.imei == IMEI_3)
+        .expect("foreign product unit")
+        .id
+        .clone();
+    sales_service::record_sale_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &[SaleLineWithUnitInput {
+            product_id: counted_product.clone(),
+            quantity: 1,
+            warranty_start: None,
+            warranty_end: None,
+            imei: Some(IMEI_1.to_string()),
+        }],
+        Some(925_000),
+    )
+    .await
+    .expect("sell one counted unit before reconciliation");
+
+    let item = inventory::StockCountItemInput {
+        product_id: counted_product.clone(),
+        counted_quantity: 1,
+        missing_unit_ids: vec![
+            "unit-that-does-not-exist".to_owned(),
+            foreign_unit_id,
+            sold_unit_id.clone(),
+        ],
+        unit_cost_minor: None,
+    };
+    let without_approval = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Ignore invalid missing IMEI ids",
+        std::slice::from_ref(&item),
+    )
+    .await;
+    assert_eq!(
+        without_approval.err().map(|error| error.code()),
+        Some("OWNER_APPROVAL_REQUIRED")
+    );
+
+    owner_approves(&shop).await;
+    let outcome = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Ignore invalid missing IMEI ids",
+        &[item],
+    )
+    .await
+    .expect("ignore invalid missing IMEI ids after owner approval");
+    assert_eq!(outcome.adjusted_products, 0);
+    assert_eq!(outcome.retired_units, 0);
+    assert_eq!(outcome.net_quantity_delta, 0);
+    assert_eq!(outcome.net_cost_delta_minor, 0);
+
+    let (counted_quantity, foreign_quantity): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT quantity FROM stock_levels WHERE product_id = ?1),
+            (SELECT quantity FROM stock_levels WHERE product_id = ?2)",
+    )
+    .bind(&counted_product)
+    .bind(&other_product)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("read both stock positions");
+    assert_eq!((counted_quantity, foreign_quantity), (1, 1));
+
+    let sold_status: String = sqlx::query_scalar("SELECT status FROM units WHERE id = ?1")
+        .bind(sold_unit_id)
+        .fetch_one(&shop.pool)
+        .await
+        .expect("read previously sold unit");
+    assert_eq!(sold_status, "sold");
+}

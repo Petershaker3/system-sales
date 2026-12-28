@@ -358,17 +358,24 @@ export function computeStockCountSummary(
  * Only rows with a quantity discrepancy or missing IMEI units are included.
  */
 export function buildReconcilePayload(
-  rows: readonly StockCountRowState[]
+  rows: readonly StockCountRowState[],
+  zeroStockSurplusCosts: Readonly<Record<string, number | null>> = {}
 ): StockCountItemInput[] {
   const items: StockCountItemInput[] = [];
   for (const row of rows) {
     const missingUnitIds = row.units.filter((u) => !u.scanned).map((u) => u.id);
     if (row.countedQty !== row.expectedQty || missingUnitIds.length > 0) {
-      items.push({
+      const item: StockCountItemInput = {
         productId: row.productId,
         countedQuantity: row.countedQty,
         missingUnitIds,
-      });
+      };
+      const unitCostMinor = zeroStockSurplusCosts[row.productId];
+      items.push(
+        row.expectedQty === 0 && row.countedQty > 0
+          ? { ...item, unitCostMinor: unitCostMinor ?? null }
+          : item
+      );
     }
   }
   return items;

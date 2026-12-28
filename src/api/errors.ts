@@ -127,6 +127,7 @@ export const ErrorCode = {
   RECEIPT_DATE_INVALID: 'RECEIPT_DATE_INVALID',
   RECEIPT_NOTE_INVALID: 'RECEIPT_NOTE_INVALID',
   STOCK_ADJUSTMENT_REASON_INVALID: 'STOCK_ADJUSTMENT_REASON_INVALID',
+  STOCK_COUNT_UNIT_COST_REQUIRED: 'STOCK_COUNT_UNIT_COST_REQUIRED',
   RECEIPT_NO_UNTRACKED_PIECES: 'RECEIPT_NO_UNTRACKED_PIECES',
   PRODUCT_DEVICE_TYPE_INVALID: 'PRODUCT_DEVICE_TYPE_INVALID',
   UNIT_COLOR_TOO_LONG: 'UNIT_COLOR_TOO_LONG',
@@ -459,6 +460,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'ملاحظة التوريد لازم تكون من 1 لـ 300 حرف.',
   [ErrorCode.STOCK_ADJUSTMENT_REASON_INVALID]:
     'سبب تعديل المخزون مطلوب وبحد أقصى 300 حرف.',
+  [ErrorCode.STOCK_COUNT_UNIT_COST_REQUIRED]:
+    'اكتب تكلفة موجبة للوحدات الزيادة لأن الصنف ما عندوش رصيد أو تكلفة مسجلة.',
   [ErrorCode.RECEIPT_NO_UNTRACKED_PIECES]:
     'كل القطع اللي في المخزن مسجّل ليها IMEI بالفعل — مفيش جهاز من غير رقم تسجله.',
   [ErrorCode.PRODUCT_DEVICE_TYPE_INVALID]:

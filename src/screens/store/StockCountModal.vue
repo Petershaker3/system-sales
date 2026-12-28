@@ -13,7 +13,7 @@ import {
 } from '../../api/inventory';
 import { posCatalog, type PosProduct } from '../../api/pos';
 import { withOwnerApproval } from '../../shell/approval';
-import { money, num } from '../../ui/format';
+import { money, moneyUnitWord, num, parseMoney } from '../../ui/format';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
@@ -56,6 +56,7 @@ const scanFeedback = ref<{
 
 const selectedReason = ref<string>('');
 const extraNote = ref('');
+const surplusCostInputs = ref<Record<string, string>>({});
 
 async function loadData(): Promise<void> {
   loading.value = true;
@@ -125,7 +126,23 @@ const filteredRows = computed<readonly StockCountRowState[]>(() => {
   });
 });
 
-const reconcileItems = computed(() => buildReconcilePayload(scopedRows.value));
+const reconcileItems = computed(() =>
+  buildReconcilePayload(
+    scopedRows.value,
+    Object.fromEntries(
+      scopedRows.value.map((row) => [
+        row.productId,
+        parseMoney(surplusCostInputs.value[row.productId] ?? ''),
+      ])
+    )
+  )
+);
+
+function handleSurplusCostInput(productId: string, event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) return;
+  surplusCostInputs.value = { ...surplusCostInputs.value, [productId]: target.value };
+}
 
 /** A camera reading is submitted exactly like a scanner wedge's Enter. */
 function onScan(reading: ScanReading): void {
@@ -192,6 +209,16 @@ async function submitReconciliation(): Promise<void> {
   const payload = reconcileItems.value;
   if (payload.length === 0) {
     error.value = 'مفيش أي فروق أو IMEI ناقص عشان تتسجّل تسوية جرد.';
+    return;
+  }
+  const missingSurplusCost = scopedRows.value.find(
+    (row) =>
+      row.expectedQty === 0 &&
+      row.countedQty > 0 &&
+      (parseMoney(surplusCostInputs.value[row.productId] ?? '') ?? 0) <= 0
+  );
+  if (missingSurplusCost) {
+    error.value = `اكتب تكلفة موجبة للوحدات الزيادة في صنف ${missingSurplusCost.name}.`;
     return;
   }
   const baseReason = selectedReason.value.trim();
@@ -485,6 +512,24 @@ async function submitReconciliation(): Promise<void> {
               </div>
             </div>
 
+            <label
+              v-if="row.expectedQty === 0 && row.countedQty > 0"
+              class="sc-surplus-cost"
+              :for="`sc-surplus-cost-${row.productId}`"
+            >
+              <span>تكلفة الوحدة الزيادة، {{ moneyUnitWord() }}</span>
+              <input
+                :id="`sc-surplus-cost-${row.productId}`"
+                type="text"
+                inputmode="decimal"
+                class="input sm mono"
+                :value="surplusCostInputs[row.productId] ?? ''"
+                :aria-label="`تكلفة وحدة الزيادة لصنف ${row.name} بـ${moneyUnitWord()}`"
+                :data-sc-surplus-cost="row.productId"
+                @input="handleSurplusCostInput(row.productId, $event)"
+              />
+            </label>
+
             <!-- Registered IMEI units inside this product row -->
             <div v-if="row.units.length > 0" class="sc-unit-chips">
               <button
@@ -750,6 +795,14 @@ async function submitReconciliation(): Promise<void> {
   display: flex;
   align-items: center;
   gap: 4px;
+}
+.sc-surplus-cost {
+  display: grid;
+  grid-template-columns: 1fr minmax(96px, 132px);
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
 }
 .sc-qty-in {
   width: 56px;

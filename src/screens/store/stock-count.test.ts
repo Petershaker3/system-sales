@@ -70,6 +70,33 @@ test('createStockCountRows starts IMEI units unscanned to reveal missing IMEIs',
   assert.equal(summary.shortageQtyTotal, 2);
 });
 
+test('buildReconcilePayload includes a positive cost for a zero-stock surplus', () => {
+  const rows = createStockCountRows(
+    [
+      {
+        id: 'p-zero',
+        name: 'Cable',
+        categoryId: null,
+        categoryLabel: 'Accessories',
+        barcode: null,
+        isSerialized: false,
+        onHand: 0,
+      },
+    ],
+    []
+  );
+  const counted = setRowCountedQty(rows, 'p-zero', 2);
+  assert.deepEqual(buildReconcilePayload(counted, { 'p-zero': 1_250 }), [
+    {
+      productId: 'p-zero',
+      countedQuantity: 2,
+      missingUnitIds: [],
+      unitCostMinor: 1_250,
+    },
+  ]);
+  assert.equal(buildReconcilePayload(counted)[0]?.unitCostMinor, null);
+});
+
 test('resolveScanInput matches 15-digit IMEI, prevents duplicate scan, and leaves remaining IMEI missing', () => {
   let rows = createStockCountRows(SAMPLE_PRODUCTS, SAMPLE_UNITS);
 
