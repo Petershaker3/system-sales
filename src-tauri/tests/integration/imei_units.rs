@@ -1530,3 +1530,50 @@ async fn stock_count_rejects_invalid_reason_negative_quantity_and_unknown_produc
         .expect("audit count after invalid inputs");
     assert_eq!(audits_after, audits_before);
 }
+
+#[tokio::test]
+async fn stock_count_accepts_the_maximum_reason_length_and_records_it() {
+    let shop = shop().await;
+    let product_id = create_accessory_product(&shop, "Maximum Reason Cable", 25_000).await;
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &product_id,
+        2,
+        10_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive counted stock");
+    owner_approves(&shop).await;
+
+    let reason = "x".repeat(300);
+    let outcome = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &reason,
+        &[inventory::StockCountItemInput {
+            product_id: product_id.clone(),
+            counted_quantity: 1,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        }],
+    )
+    .await
+    .expect("the maximum allowed reason length is accepted");
+    assert_eq!(outcome.adjusted_products, 1);
+    assert_eq!(outcome.net_quantity_delta, -1);
+
+    let recorded_reason: String = sqlx::query_scalar(
+        "SELECT json_extract(detail, '$.reason') FROM audit_events
+         WHERE event_type = 'stock_removed'
+           AND json_extract(detail, '$.product') = ?1
+         ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&product_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("stock count reason in audit");
+    assert_eq!(recorded_reason, reason);
+}
