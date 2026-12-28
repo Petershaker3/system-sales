@@ -1253,6 +1253,181 @@ async fn stock_count_late_failure_on_second_product_rolls_back_the_whole_batch()
 }
 
 #[tokio::test]
+async fn stock_count_prices_mixed_missing_imei_and_untracked_units_separately() {
+    let shop = shop().await;
+    let phone_id = create_phone_product(&shop, "Galaxy A35 Mixed Count", 1_350_000).await;
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        1,
+        1_000_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_1.to_string()],
+    )
+    .await
+    .expect("receive first registered unit");
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        1,
+        1_150_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_2.to_string()],
+    )
+    .await
+    .expect("receive second registered unit");
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        3,
+        500_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive untracked units");
+    let missing_unit = inventory::list_units_in_stock(&shop.pool, shop.tokens.as_ref(), &phone_id)
+        .await
+        .expect("list registered units")
+        .into_iter()
+        .find(|unit| unit.imei == IMEI_2)
+        .expect("second registered unit");
+    owner_approves(&shop).await;
+
+    let outcome = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Mixed missing stock count",
+        &[inventory::StockCountItemInput {
+            product_id: phone_id.clone(),
+            counted_quantity: 2,
+            missing_unit_ids: vec![missing_unit.id.clone()],
+            unit_cost_minor: None,
+        }],
+    )
+    .await
+    .expect("reconcile mixed registered and untracked stock");
+
+    assert_eq!(outcome.adjusted_products, 1);
+    assert_eq!(outcome.retired_units, 1);
+    assert_eq!(outcome.net_quantity_delta, -3);
+    assert_eq!(outcome.net_cost_delta_minor, -2_150_000);
+    let position: (i64, i64) = sqlx::query_as(
+        "SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("reconciled stock position");
+    assert_eq!(position, (2, 1_500_000));
+    let retired_status: String =
+        sqlx::query_scalar("SELECT status FROM units WHERE id = ?1")
+            .bind(&missing_unit.id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("missing registered unit status");
+    assert_eq!(retired_status, "retired");
+    let remaining_units = inventory::list_units_in_stock(&shop.pool, shop.tokens.as_ref(), &phone_id)
+        .await
+        .expect("remaining registered unit");
+    assert_eq!(remaining_units.len(), 1);
+    assert_eq!(remaining_units[0].imei, IMEI_1);
+}
+
+#[tokio::test]
+async fn stock_count_to_zero_retires_registered_units_after_untracked_stock_is_removed() {
+    let shop = shop().await;
+    let phone_id = create_phone_product(&shop, "Galaxy A35 Empty Count", 1_350_000).await;
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        1,
+        1_000_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_1.to_string()],
+    )
+    .await
+    .expect("receive first registered unit");
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        1,
+        1_150_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_2.to_string()],
+    )
+    .await
+    .expect("receive second registered unit");
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        3,
+        500_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive untracked units");
+    let registered_units = inventory::list_units_in_stock(&shop.pool, shop.tokens.as_ref(), &phone_id)
+        .await
+        .expect("list registered units");
+    owner_approves(&shop).await;
+
+    let outcome = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "All units missing",
+        &[inventory::StockCountItemInput {
+            product_id: phone_id.clone(),
+            counted_quantity: 0,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        }],
+    )
+    .await
+    .expect("reconcile empty physical stock");
+
+    assert_eq!(outcome.adjusted_products, 1);
+    assert_eq!(outcome.retired_units, 2);
+    assert_eq!(outcome.net_quantity_delta, -5);
+    assert_eq!(outcome.net_cost_delta_minor, -3_650_000);
+    let position: (i64, i64) = sqlx::query_as(
+        "SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("empty reconciled stock position");
+    assert_eq!(position, (0, 0));
+    let in_stock_units = inventory::list_units_in_stock(&shop.pool, shop.tokens.as_ref(), &phone_id)
+        .await
+        .expect("no registered units remain in stock");
+    assert!(in_stock_units.is_empty());
+    for unit in registered_units {
+        let status: String = sqlx::query_scalar("SELECT status FROM units WHERE id = ?1")
+            .bind(unit.id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("registered unit status");
+        assert_eq!(status, "retired");
+    }
+}
+
+#[tokio::test]
 async fn stock_count_rejects_invalid_reason_negative_quantity_and_unknown_product_without_writes() {
     let shop = shop().await;
     let product_id = create_accessory_product(&shop, "Count Input Cable", 25_000).await;
