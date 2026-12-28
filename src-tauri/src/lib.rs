@@ -154,6 +154,7 @@ pub fn run() {
             commands::repair::issue_repair_part,
             commands::repair::record_repair_part_disposition,
             commands::repair::acknowledge_legacy_repair_parts_used,
+            commands::repair::record_historical_cancelled_repair_parts_cost,
             commands::repair::record_manual_repair_cancellation_date,
             commands::repair::create_repair,
             commands::repair::update_repair_status,

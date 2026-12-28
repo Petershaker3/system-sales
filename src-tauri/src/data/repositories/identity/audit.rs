@@ -188,6 +188,8 @@ pub const SHORTAGE_DELETED: &str = "shortage_deleted";
     pub const REPAIR_PART_DISPOSITION_RECORDED: &str = "repair_part_disposition_recorded";
     pub const REPAIR_LEGACY_PARTS_USED_ACKNOWLEDGED: &str =
         "repair_legacy_parts_used_acknowledged";
+    pub const REPAIR_HISTORICAL_PART_COST_RECORDED: &str =
+        "repair_historical_part_cost_recorded";
 
     /// Used phone unit registration (`الموبايل المستعمل`, Plan item 2.2, ADR-032).
     pub const USED_PHONE_REGISTERED: &str = "used_phone_registered";

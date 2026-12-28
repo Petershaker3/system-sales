@@ -9,9 +9,26 @@ test('recorded net distinguishes a real zero from missing, invalid or unsafe amo
   assert.equal(recordedDayNet([100, Number.NaN]), null);
   assert.equal(recordedDayNet([Number.MAX_SAFE_INTEGER, 1]), null);
 });
-import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportWindowHasReversals, salesEventProfit, type ReportAvailabilityInput } from './report-availability.ts';
+import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, repairNetProfitBlockers, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportWindowHasReversals, salesEventProfit, type ReportAvailabilityInput } from './report-availability.ts';
 const ok: ReportAvailabilityInput = { base: 'ready', auxiliary: 'ready', historyLength: 0, historyLimit: 5000, salesCostsAvailable: true, hasReturnsOrCancellations: false, repairHardwareProfit: 0, repairSoftwareProfit: 0 };
 test('real zero values remain valid', () => assert.equal(reportAvailability(ok), 'ready'));
+test('net profit blockers distinguish pending repair parts and unresolved refunds', () => {
+  assert.deepEqual(repairNetProfitBlockers([
+    { netProfitMinor: null, pendingPartsCount: 1, unresolvedRefundCount: 0 },
+    { netProfitMinor: 0, pendingPartsCount: 0, unresolvedRefundCount: 0 },
+  ]), {
+    unavailableBuckets: 1,
+    pendingPartsCount: 1,
+    unresolvedRefundCount: 0,
+  });
+  assert.deepEqual(repairNetProfitBlockers([
+    { netProfitMinor: null, unresolvedRefundCount: 2 },
+  ]), {
+    unavailableBuckets: 1,
+    pendingPartsCount: 0,
+    unresolvedRefundCount: 2,
+  });
+});
 test('failed, missing and redacted data cannot be trusted as zero', () => {
   for (const changes of [{ base: 'failed' as const }, { auxiliary: 'failed' as const }, { salesCostsAvailable: false }, { repairHardwareProfit: null }, { repairSoftwareProfit: undefined }]) {
     assert.equal(reportAvailability({ ...ok, ...changes }), 'incomplete');

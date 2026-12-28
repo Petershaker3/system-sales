@@ -14,6 +14,7 @@ import {
   repairDamagedStock,
   recordRepairPartDisposition,
   acknowledgeLegacyRepairPartsUsed,
+  recordHistoricalCancelledRepairPartsCost,
   type RepairPartDisposition,
   type RepairPartIssue,
   type RepairPartProduct,
@@ -29,7 +30,7 @@ import { listCustomers, type Customer } from '../../api/customer';
 import { appearance } from '../../ui/appearance';
 import { withOwnerApproval } from '../../shell/approval';
 import { describeError } from '../../api/errors';
-import { fmtLong, money, moneyInputValue, moneyUnitWord } from '../../ui/format';
+import { fmtLong, money, moneyInputValue, moneyUnitWord, parseMoney } from '../../ui/format';
 import WalletNumberChips from '../pos/WalletNumberChips.vue';
 import { openChatUrl } from '../../ui/external';
 import Icon from '../../ui/Icon.vue';
@@ -202,6 +203,8 @@ const selectedRepairPartProduct = ref<RepairPartProduct | null>(null);
 const repairPartEvidence = ref('');
 const repairPartSubmitting = ref(false);
 const legacyPartsUsedConfirmed = ref(false);
+const historicalPartsCostInput = ref('');
+const historicalPartsCostEvidence = ref('');
 const repairPartListOpen = ref(false);
 const activeRepairPartOption = ref(0);
 const pendingPartSettlementExpanded = ref(false);
@@ -261,7 +264,10 @@ const stageVisibleLimits = ref<Record<RepairStatusId, number>>({
 
 const pendingPartSettlementTickets = computed(() =>
   tickets.value.filter(
-    (ticket) => ticket.status === 'cancelled' && ticket.cancelledPartsStatus == null,
+    (ticket) => ticket.status === 'cancelled' && (
+      ticket.cancelledPartsStatus == null ||
+      (ticket.cancelledPartsStatus === 'used' && ticket.cancelledPartsCostMinor == null)
+    ),
   ),
 );
 
@@ -791,6 +797,8 @@ async function openDetailModal(ticket: RepairTicket): Promise<void> {
   repairPartProductOptions.value = [];
   repairPartEvidence.value = '';
   legacyPartsUsedConfirmed.value = false;
+  historicalPartsCostInput.value = '';
+  historicalPartsCostEvidence.value = '';
   selectedRepairPartProduct.value = null;
   repairPartProductQuery.value = '';
   if (props.session.role === 'manager') {
@@ -957,6 +965,39 @@ async function acknowledgeLegacyPartsUsed(): Promise<void> {
     if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
       detailTarget.value = { ...ticket, cancelledPartsStatus: 'used_acknowledged' };
       legacyPartsUsedConfirmed.value = false;
+    }
+    await loadOverview();
+    emit('changed');
+  } catch (error) {
+    if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
+      detailError.value = describeError(error);
+    }
+  } finally {
+    if (detailSessionId.value === sessionId) repairPartSubmitting.value = false;
+  }
+}
+
+async function saveHistoricalPartsCost(): Promise<void> {
+  const ticket = detailTarget.value;
+  const costMinor = parseMoney(historicalPartsCostInput.value);
+  const evidenceReference = historicalPartsCostEvidence.value.trim();
+  if (!ticket || ticket.status !== 'cancelled' || ticket.cancelledPartsStatus !== 'used' ||
+      ticket.cancelledPartsCostMinor != null || costMinor == null || evidenceReference.length === 0 ||
+      props.session.role !== 'manager' || repairPartSubmitting.value) return;
+  const ticketId = ticket.id;
+  const sessionId = detailSessionId.value;
+  repairPartSubmitting.value = true;
+  detailError.value = '';
+  try {
+    const outcome = await withOwnerApproval(
+      () => recordHistoricalCancelledRepairPartsCost(ticketId, costMinor, evidenceReference),
+      `تسجيل تكلفة تاريخية موثقة للتذكرة ${ticket.ticketNo}`,
+    );
+    if (outcome.status === 'cancelled') return;
+    if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
+      detailTarget.value = { ...ticket, cancelledPartsCostMinor: costMinor };
+      historicalPartsCostInput.value = '';
+      historicalPartsCostEvidence.value = '';
     }
     await loadOverview();
     emit('changed');
@@ -1233,9 +1274,9 @@ onMounted(async () => {
             <span class="sub muted small">{{ hardwareBucket.openCount }} جهاز مفتوح</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
-            <span class="lbl">صافي فلوس الصيانة</span>
+            <span class="lbl">{{ hardwareBucket.netProfitMinor != null ? 'صافي فلوس الصيانة' : hardwareBucket.recordedProfitMinor != null ? 'الربح المسجل (مؤقت)' : 'الربح غير متاح' }}</span>
             <strong class="val num ok-txt" data-hw-profit>{{ hardwareBucket.netProfitMinor !== null ? egp(hardwareBucket.netProfitMinor) : hardwareBucket.recordedProfitMinor != null ? egp(hardwareBucket.recordedProfitMinor) : 'البيانات غير متاحة' }}</strong>
-            <span class="sub muted small">بعد خصم قطع الغيار</span>
+            <span class="sub muted small">{{ hardwareBucket.netProfitMinor != null ? 'بعد خصم قطع الغيار' : hardwareBucket.recordedProfitMinor != null ? 'حسب الحركات المسجلة فقط؛ يحتاج مراجعة قبل الاعتماد' : 'بيانات الربح المسجل غير متاحة' }}</span>
           </div>
         </div>
       </section>
@@ -1269,9 +1310,9 @@ onMounted(async () => {
             <span class="sub muted small">{{ softwareBucket.openCount }} مفتوح حالياً</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
-            <span class="lbl">صافي فلوس السوفت وير</span>
+            <span class="lbl">{{ softwareBucket.netProfitMinor != null ? 'صافي فلوس السوفت وير' : softwareBucket.recordedProfitMinor != null ? 'الربح المسجل (مؤقت)' : 'الربح غير متاح' }}</span>
             <strong class="val num ok-txt" data-sw-profit>{{ softwareBucket.netProfitMinor !== null ? egp(softwareBucket.netProfitMinor) : softwareBucket.recordedProfitMinor != null ? egp(softwareBucket.recordedProfitMinor) : 'البيانات غير متاحة' }}</strong>
-            <span class="sub muted small">ربح السوفت وير المستقل</span>
+            <span class="sub muted small">{{ softwareBucket.netProfitMinor != null ? 'ربح السوفت وير المستقل' : softwareBucket.recordedProfitMinor != null ? 'حسب الحركات المسجلة فقط؛ يحتاج مراجعة قبل الاعتماد' : 'بيانات الربح المسجل غير متاحة' }}</span>
           </div>
         </div>
       </section>
@@ -1437,7 +1478,7 @@ onMounted(async () => {
         <div class="list-item"><strong>مستهلكة أو مركبة:</strong> أبقِ تكلفتها على الصيانة. لا تخمّن إذا غاب الدليل.</div>
         <div v-for="ticket in pendingPartSettlementTickets" :key="ticket.id" class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
           <span><b>{{ ticket.ticketNo }}</b> · {{ ticket.deviceName }} · تسوية القطع تحتاج مراجعة الدليل</span>
-          <button type="button" class="btn sm" :aria-label="`مراجعة قطع التذكرة ${ticket.ticketNo}`" :data-pending-part-review="ticket.ticketNo" @click="openDetailModal(ticket)">{{ props.session.role === 'manager' ? 'راجع وأقر الاستخدام' : 'عرض تفاصيل التذكرة' }}</button>
+          <button type="button" class="btn sm" :aria-label="`مراجعة قطع التذكرة ${ticket.ticketNo}`" :data-pending-part-review="ticket.ticketNo" @click="openDetailModal(ticket)">{{ props.session.role === 'manager' ? (ticket.cancelledPartsStatus === 'used' ? 'سجّل التكلفة الموثقة' : 'راجع وأقر الاستخدام') : 'عرض تفاصيل التذكرة' }}</button>
         </div>
       </div>
     </section>
@@ -2375,7 +2416,21 @@ onMounted(async () => {
               {{ repairPartSubmitting ? 'جارٍ حفظ الإقرار...' : 'تأكيد إقرار المدير' }}
             </button>
           </div>
-          <p v-else-if="!detailPartIssuesLoading && !detailReadError && !detailPartIssues.length && detailTarget.status !== 'cancelled'" class="sub muted small">لا توجد وحدات مصروفة من المخزون لهذه التذكرة.</p>
+          <div v-if="detailTarget.status === 'cancelled' && detailTarget.cancelledPartsStatus === 'used' && detailTarget.cancelledPartsCostMinor == null && props.session.role === 'manager'" class="card stack" data-legacy-parts-cost-review>
+            <p>التذكرة مسجلة «القطعة استُخدمت» لكن تكلفتها التاريخية غير موجودة. أدخل التكلفة من المستند الأصلي أو مرجع موثوق. لا يُغيّر هذا الإجراء المخزون.</p>
+            <label class="field">
+              <span class="lbl">التكلفة التاريخية ({{ moneyUnitWord() }})</span>
+              <input v-model="historicalPartsCostInput" class="input" inputmode="decimal" data-legacy-parts-cost />
+            </label>
+            <label class="field">
+              <span class="lbl">مرجع مستند التكلفة (مطلوب)</span>
+              <input v-model="historicalPartsCostEvidence" class="input" maxlength="1000" data-legacy-parts-cost-evidence placeholder="رقم فاتورة أو سند أو مرجع المستند" />
+            </label>
+            <button type="button" class="btn primary" data-save-legacy-parts-cost :disabled="repairPartSubmitting || parseMoney(historicalPartsCostInput) == null || !historicalPartsCostEvidence.trim()" @click="saveHistoricalPartsCost">
+              {{ repairPartSubmitting ? 'جارٍ حفظ التكلفة...' : 'حفظ التكلفة بموافقة المالك' }}
+            </button>
+          </div>
+          <p v-if="!detailPartIssuesLoading && !detailReadError && !detailPartIssues.length && detailTarget.status !== 'cancelled'" class="sub muted small">لا توجد وحدات مصروفة من المخزون لهذه التذكرة.</p>
           <label v-if="detailTarget.status === 'cancelled' && detailPartIssues.some((issue) => !issue.disposition)" class="field">
             <span class="lbl">الدليل الذي راجعته لهذه التسوية (مطلوب قبل الاختيار)</span>
             <input v-model="repairPartEvidence" type="text" class="input" maxlength="1000" placeholder="مثال: رقم حركة الصرف أو محضر فحص القطعة" data-repair-part-evidence />

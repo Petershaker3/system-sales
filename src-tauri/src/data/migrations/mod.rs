@@ -255,3 +255,7 @@ pub const REPAIR_PART_ISSUE_IDEMPOTENCY: &str =
 /// Manager attestations for historical repair parts without stock movements (0058).
 pub const REPAIR_LEGACY_PART_ATTESTATIONS: &str =
     include_str!("0058_repair_legacy_part_attestations.sql");
+
+/// Owner-approved historical repair-part cost corrections with evidence (0059).
+pub const REPAIR_HISTORICAL_PART_COST_REVIEW: &str =
+    include_str!("0059_repair_historical_part_cost_review.sql");

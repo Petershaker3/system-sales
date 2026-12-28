@@ -47,6 +47,7 @@ export interface RepairTicket {
   readonly deliveredAt: number | null;
   readonly cancelledAt?: number | null;
   readonly cancelledPartsStatus?: string | null;
+  readonly cancelledPartsCostMinor?: number | null;
 }
 
 export interface RepairKindFinancialBucket {
@@ -293,4 +294,16 @@ export async function recordRepairPartDisposition(
 
 export async function acknowledgeLegacyRepairPartsUsed(repairId: string): Promise<void> {
   return invoke<void>('acknowledge_legacy_repair_parts_used', { repairId });
+}
+
+export async function recordHistoricalCancelledRepairPartsCost(
+  repairId: string,
+  costMinor: number,
+  evidenceReference: string,
+): Promise<void> {
+  return invoke<void>('record_historical_cancelled_repair_parts_cost', {
+    repairId,
+    costMinor,
+    evidenceReference,
+  });
 }

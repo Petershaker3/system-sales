@@ -63,6 +63,7 @@ pub struct RepairTicketDto {
     pub delivered_at: Option<i64>,
     pub cancelled_at: Option<i64>,
     pub cancelled_parts_status: Option<String>,
+    pub cancelled_parts_cost_minor: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -174,6 +175,7 @@ impl From<RepairTicket> for RepairTicketDto {
             delivered_at: t.delivered_at,
             cancelled_at: t.cancelled_at,
             cancelled_parts_status: t.cancelled_parts_status,
+            cancelled_parts_cost_minor: t.cancelled_parts_cost_minor,
         }
     }
 }
@@ -383,6 +385,18 @@ pub async fn acknowledge_legacy_repair_parts_used(
 ) -> Result<(), RepairCommandError> {
     Ok(use_cases::acknowledge_legacy_repair_parts_used(
         &ctx.pool, ctx.tokens.as_ref(), &repair_id,
+    ).await?)
+}
+
+#[tauri::command]
+pub async fn record_historical_cancelled_repair_parts_cost(
+    ctx: Ctx<'_>,
+    repair_id: String,
+    cost_minor: i64,
+    evidence_reference: String,
+) -> Result<(), RepairCommandError> {
+    Ok(use_cases::record_historical_cancelled_repair_parts_cost(
+        &ctx.pool, ctx.tokens.as_ref(), &repair_id, cost_minor, &evidence_reference,
     ).await?)
 }
 

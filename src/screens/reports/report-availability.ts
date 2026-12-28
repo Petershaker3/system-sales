@@ -150,6 +150,29 @@ export function reportDetailsAvailability(input: ReportAvailabilityInput): 'load
   return 'ready';
 }
 
+export interface RepairNetProfitBucketStatus {
+  readonly netProfitMinor: number | null;
+  readonly pendingPartsCount?: number;
+  readonly unresolvedRefundCount: number;
+}
+
+export interface RepairNetProfitBlockers {
+  readonly unavailableBuckets: number;
+  readonly pendingPartsCount: number;
+  readonly unresolvedRefundCount: number;
+}
+
+/** Explain which repair buckets prevent a whole shop net total from being final. */
+export function repairNetProfitBlockers(
+  buckets: readonly RepairNetProfitBucketStatus[],
+): RepairNetProfitBlockers {
+  return {
+    unavailableBuckets: buckets.filter(bucket => bucket.netProfitMinor === null).length,
+    pendingPartsCount: buckets.reduce((total, bucket) => total + (bucket.pendingPartsCount ?? 0), 0),
+    unresolvedRefundCount: buckets.reduce((total, bucket) => total + bucket.unresolvedRefundCount, 0),
+  };
+}
+
 export interface ReportSourceError { readonly source: string; readonly cause: unknown }
 export async function reportSource<T>(source: string, request: Promise<T>): Promise<T> {
   try { return await request; } catch (cause) { throw { source, cause } satisfies ReportSourceError; }

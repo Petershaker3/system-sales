@@ -317,6 +317,24 @@ pub async fn insert_legacy_part_review(
     Ok(())
 }
 
+pub async fn record_historical_part_cost_review(
+    conn: &mut SqliteConnection,
+    id: &str,
+    repair_id: &str,
+    cost_minor: i64,
+    evidence_reference: &str,
+    actor_id: &str,
+    approved_by: &str,
+    occurred_at: i64,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("INSERT INTO repair_historical_part_cost_reviews(id,repair_id,cost_minor,evidence_reference,actor_id,approved_by,occurred_at) VALUES(?1,?2,?3,?4,?5,?6,?7)")
+        .bind(id).bind(repair_id).bind(cost_minor).bind(evidence_reference).bind(actor_id).bind(approved_by).bind(occurred_at)
+        .execute(&mut *conn).await?;
+    let result = sqlx::query("UPDATE repairs SET cancelled_parts_cost_minor=?1 WHERE id=?2 AND status='cancelled' AND cancelled_parts_status='used' AND cancelled_parts_cost_minor IS NULL")
+        .bind(cost_minor).bind(repair_id).execute(&mut *conn).await?;
+    Ok(result.rows_affected() == 1)
+}
+
 pub async fn settle_cancelled_repair_parts_if_complete(
     conn: &mut SqliteConnection,
     repair_id: &str,

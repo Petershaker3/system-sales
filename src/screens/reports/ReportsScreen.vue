@@ -32,7 +32,7 @@ import {
 } from '../../ui/format';
 import { openChatUrl } from '../../ui/external';
 import Icon from '../../ui/Icon.vue';
-import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, recordedDayNet, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportSource, reportWindowHasReversals, salesEventProfit, sourceErrorParts, walletFeesInWindow, type ReportAvailabilityInput, type ReportAvailabilityIssue, type ReportWindow, type SourceState } from './report-availability';
+import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, recordedDayNet, repairNetProfitBlockers, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportSource, reportWindowHasReversals, salesEventProfit, sourceErrorParts, walletFeesInWindow, type ReportAvailabilityInput, type ReportAvailabilityIssue, type ReportWindow, type SourceState } from './report-availability';
 import { salesEventBreakdown } from './sales-event-breakdown';
 import { toast } from '../../ui/toast';
 import { buildWhatsAppUrl, normalizeEgyptianPhone } from '../pos/receipt';
@@ -616,6 +616,29 @@ const dayEventSummaryReady = computed(() => {
     repairs.software.netProfitMinor !== null;
 });
 
+const todayRepairNetBlockers = computed(() => {
+  const repairs = todayRepairs.value;
+  if (!repairs) return null;
+  return repairNetProfitBlockers([repairs.hardware, repairs.software]);
+});
+const todayNetBlockerText = computed(() => {
+  const reasons: string[] = [];
+  const blockers = todayRepairNetBlockers.value;
+  if (dayState.value === 'failed') reasons.push('تعذر تحميل بيانات اليوم');
+  if (baseState.value !== 'ready') reasons.push('مصدر التقرير الأساسي غير متاح');
+  else if (!salesCostsComplete.value) reasons.push('تكلفة صنف مباع غير مكتملة');
+  if (todayRepairs.value === null) reasons.push('بيانات الصيانة غير متاحة');
+  if (dayWalletFeesByEvent.value === null) reasons.push('رسوم المحافظ غير متاحة');
+  if (todayExpenses.value === null) reasons.push('بيانات المصروفات غير متاحة');
+  if (blockers && blockers.unavailableBuckets > 0) {
+    const parts: string[] = [];
+    if (blockers.pendingPartsCount > 0) parts.push(`تسوية قطع معلقة: ${num(blockers.pendingPartsCount)}`);
+    if (blockers.unresolvedRefundCount > 0) parts.push(`استرداد غير محسوم: ${num(blockers.unresolvedRefundCount)}`);
+    reasons.push(parts.length > 0 ? parts.join('، ') : 'بيانات ربح الصيانة غير مكتملة');
+  }
+  return reasons.length > 0 ? reasons.join('، ') : 'تعذر اعتماد صافي اليوم من البيانات الحالية';
+});
+
 const dayRecordedNet = computed<number | null>(() => {
   const repairs = todayRepairs.value;
   const goods = dayEventProfit.value;
@@ -667,6 +690,32 @@ const monthWalletFeesMinor = computed(
 );
 
 const monthExpensesMinor = computed(() => monthExpenses.value?.totalMinor ?? 0);
+const monthRepairNetBlockers = computed(() => {
+  const repairs = monthRepairs.value;
+  if (!repairs) return null;
+  return repairNetProfitBlockers([repairs.hardware, repairs.software]);
+});
+const monthRepairNetBlockerText = computed(() => {
+  const blockers = monthRepairNetBlockers.value;
+  const reasons: string[] = [];
+  if (baseState.value !== 'ready') reasons.push('مصدر التقرير الأساسي غير متاح');
+  else if (!salesCostsComplete.value) reasons.push('تكلفة صنف مباع غير مكتملة');
+  if (monthState.value === 'failed') reasons.push('تعذر تحميل بيانات الشهر');
+  if (monthRepairs.value === null) reasons.push('بيانات الصيانة غير متاحة');
+  if (monthWalletFeesByEvent.value === null) reasons.push('رسوم المحافظ غير متاحة');
+  if (monthExpenses.value === null) reasons.push('بيانات المصروفات غير متاحة');
+  if (blockers && blockers.unavailableBuckets > 0) {
+    const parts: string[] = [];
+    if (blockers.pendingPartsCount > 0) {
+      parts.push(`تسوية قطع معلقة: ${num(blockers.pendingPartsCount)}`);
+    }
+    if (blockers.unresolvedRefundCount > 0) {
+      parts.push(`استرداد غير محسوم: ${num(blockers.unresolvedRefundCount)}`);
+    }
+    reasons.push(parts.length > 0 ? parts.join('، ') : 'بيانات ربح الصيانة غير مكتملة');
+  }
+  return reasons.length > 0 ? reasons.join('، ') : 'تعذر اعتماد قيمة الصافي من البيانات الحالية';
+});
 
 /** What the month made after the money that left it (`ADR-047`). */
 const monthNetMinor = computed(() => {
@@ -1633,6 +1682,27 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
+      <div
+        v-if="!todayLegacyNetReady && dayState !== 'loading' && baseState !== 'loading'"
+        class="note warn reports-net-blocker"
+        role="status"
+        data-reports-day-net-blocker
+      >
+        <p>صافي اليوم غير محسوم بسبب {{ todayNetBlockerText }}.</p>
+        <button
+          v-if="(todayRepairNetBlockers?.pendingPartsCount ?? 0) > 0"
+          type="button"
+          class="btn sm"
+          data-reports-review-day-repair-net
+          @click="emit('goScreen', 'repairs')"
+        >
+          راجع تسويات الصيانة
+        </button>
+        <span v-if="(todayRepairNetBlockers?.unresolvedRefundCount ?? 0) > 0" class="sub muted">
+          راجع إثبات الاسترداد من شاشة الوردية.
+        </span>
+      </div>
+
       <!-- كل اللي حصل النهارده: كل قسم وفلوسه، والمصاريف اللي خرجت، والصافي -->
       <section class="card today-frame" data-reports-day-sections data-reports-day-frame>
         <div class="card-h">
@@ -2177,6 +2247,26 @@ onBeforeUnmount(() => {
             {{ monthNetMinor === null ? 'غير محسوم' : money(monthNetMinor) }}
           </div>
           <div class="sub muted">{{ monthExpenses == null ? 'مصدر المصروفات غير متاح' : `بعد ${money(monthExpensesMinor)} مصاريف الشهر` }}</div>
+        </div>
+
+        <div
+          v-if="monthState !== 'loading' && baseState !== 'loading' && monthNetMinor === null && monthRepairNetBlockerText"
+          class="note warn reports-net-blocker"
+          data-reports-net-profit-blocker
+        >
+          <p>الصافي متوقف بسبب {{ monthRepairNetBlockerText }}.</p>
+          <button
+            v-if="(monthRepairNetBlockers?.pendingPartsCount ?? 0) > 0"
+            type="button"
+            class="btn sm"
+            data-reports-review-repair-net
+            @click="emit('goScreen', 'repairs')"
+          >
+            راجع تسويات الصيانة
+          </button>
+          <span v-if="(monthRepairNetBlockers?.unresolvedRefundCount ?? 0) > 0" class="sub muted">
+            راجع إثبات الاسترداد من شاشة الوردية.
+          </span>
         </div>
 
         <div class="card kpi" data-reports-kpi="invoices">
@@ -2815,4 +2905,13 @@ onBeforeUnmount(() => {
 }
 
 .dr-total strong { font-size: 1.15rem; }
+
+.reports-net-blocker {
+  grid-column: 1 / -1;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-3);
+  flex-wrap: wrap;
+}
 </style>

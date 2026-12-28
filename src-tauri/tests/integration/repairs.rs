@@ -1204,3 +1204,74 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
             .is_err()
     );
 }
+
+#[tokio::test]
+async fn historical_used_part_cost_requires_owner_evidence_audits_atomically_and_unblocks_profit() {
+    let (pool, tokens, _manager_uid, _seller_uid, product_id) = setup_shop_for_repairs().await;
+    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+        service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(),
+        device_name: "legacy cost ticket".into(), imei: None, device_lock: None,
+        issue: "display".into(), accessories: None, due_label: None,
+        estimated_price_minor: 5000, parts_cost_minor: Some(1000), part_name: Some("screen".into()),
+        part_supplier: None, deposit_minor: 0, pay_method: Some("cash".into()), pay_wallet_id: None,
+        technician_name: None, warranty_days: None, note: None, deliver_now: false,
+    }).await.expect("create legacy ticket");
+    owner_approves(&pool, tokens.as_ref()).await;
+    repair_service::cancel_repair(&pool, tokens.as_ref(), &ticket.id, Some("historical cancellation"))
+        .await.expect("cancel legacy ticket");
+
+    // Construct the exact pre-existing legacy state this correction is for.
+    let trigger_sql: String = sqlx::query_scalar("SELECT sql FROM sqlite_master WHERE type='trigger' AND name='repairs_cancelled_parts_settlement_requires_complete_evidence'")
+        .fetch_one(&pool).await.expect("read settlement trigger");
+    sqlx::query("DROP TRIGGER repairs_cancelled_parts_settlement_requires_complete_evidence")
+        .execute(&pool).await.expect("temporarily allow legacy fixture");
+    sqlx::query("UPDATE repairs SET cancelled_parts_status='used', cancelled_parts_cost_minor=NULL WHERE id=?1")
+        .bind(&ticket.id).execute(&pool).await.expect("construct historical missing cost row");
+    sqlx::query(sqlx::AssertSqlSafe(trigger_sql.as_str())).execute(&pool).await.expect("restore settlement trigger");
+
+    let stock_before: i64 = sqlx::query_scalar("SELECT quantity FROM stock_levels WHERE product_id=?1")
+        .bind(&product_id).fetch_one(&pool).await.expect("stock before");
+    let movements_before: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements")
+        .fetch_one(&pool).await.expect("movements before");
+    let no_evidence = repair_service::record_historical_cancelled_repair_parts_cost(
+        &pool, tokens.as_ref(), &ticket.id, 1234, "  ",
+    ).await.expect_err("empty evidence must be refused");
+    assert_eq!(no_evidence.code(), "REPAIR_AMOUNT_INVALID");
+    assert!(repair_service::record_historical_cancelled_repair_parts_cost(
+        &pool, tokens.as_ref(), &ticket.id, 1234, "invoice 2026-04",
+    ).await.is_err(), "sensitive owner approval is required");
+
+    owner_approves(&pool, tokens.as_ref()).await;
+    sqlx::query("CREATE TRIGGER reject_historical_cost_audit BEFORE INSERT ON audit_events WHEN NEW.event_type='repair_historical_part_cost_recorded' BEGIN SELECT RAISE(ABORT,'test'); END")
+        .execute(&pool).await.expect("inject audit failure");
+    assert!(repair_service::record_historical_cancelled_repair_parts_cost(
+        &pool, tokens.as_ref(), &ticket.id, 1234, "invoice 2026-04",
+    ).await.is_err(), "audit failure must reject and roll back the correction");
+    sqlx::query("DROP TRIGGER reject_historical_cost_audit").execute(&pool).await.expect("remove injected failure");
+    let after_rollback: (Option<i64>, i64) = sqlx::query_as("SELECT cancelled_parts_cost_minor,(SELECT COUNT(*) FROM repair_historical_part_cost_reviews WHERE repair_id=?1) FROM repairs WHERE id=?1")
+        .bind(&ticket.id).fetch_one(&pool).await.expect("verify rollback");
+    assert_eq!(after_rollback, (None, 0));
+
+    owner_approves(&pool, tokens.as_ref()).await;
+    repair_service::record_historical_cancelled_repair_parts_cost(
+        &pool, tokens.as_ref(), &ticket.id, 1234, "invoice 2026-04",
+    ).await.expect("record documented historical cost");
+    let stored: (i64, String, String, String) = sqlx::query_as("SELECT cost_minor,evidence_reference,actor_id,approved_by FROM repair_historical_part_cost_reviews WHERE repair_id=?1")
+        .bind(&ticket.id).fetch_one(&pool).await.expect("read immutable review");
+    assert_eq!(stored.0, 1234);
+    assert_eq!(stored.1, "invoice 2026-04");
+    assert_eq!(stored.2, stored.3);
+    let audit_detail: String = sqlx::query_scalar("SELECT detail FROM audit_events WHERE event_type='repair_historical_part_cost_recorded' AND json_extract(detail,'$.repair_id')=?1")
+        .bind(&ticket.id).fetch_one(&pool).await.expect("read audit");
+    let detail: serde_json::Value = serde_json::from_str(&audit_detail).expect("audit JSON");
+    assert_eq!(detail["new_cost_minor"].as_i64(), Some(1234));
+    assert_eq!(detail["evidence_reference"].as_str(), Some("invoice 2026-04"));
+    assert_eq!(detail["inventory_changed"].as_bool(), Some(false));
+    let after: (i64, i64) = (sqlx::query_scalar("SELECT quantity FROM stock_levels WHERE product_id=?1").bind(&product_id).fetch_one(&pool).await.expect("stock after"),
+        sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements").fetch_one(&pool).await.expect("movement count after"));
+    assert_eq!(after, (stock_before, movements_before));
+    let overview = repair_service::repairs_overview(&pool, tokens.as_ref(), None, None).await.expect("overview after correction");
+    assert_eq!(overview.hardware.pending_parts_count, 0);
+    assert_eq!(overview.hardware.parts_cost_minor, Some(1234));
+    assert_eq!(overview.hardware.net_profit_minor, Some(-1234));
+}
