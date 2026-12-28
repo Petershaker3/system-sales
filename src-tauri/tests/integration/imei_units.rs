@@ -24,6 +24,7 @@ use mobile_shop_system_lib::services::organisation::categories;
 use mobile_shop_system_lib::services::sales::{
     self as sales_service, SaleLineInput, SaleLineWithUnitInput,
 };
+use mobile_shop_system_lib::services::shortage::{self as shortage_service, AddShortageInput};
 use mobile_shop_system_lib::services::settings::appearance;
 use sqlx::SqlitePool;
 
@@ -1576,4 +1577,59 @@ async fn stock_count_accepts_the_maximum_reason_length_and_records_it() {
     .await
     .expect("stock count reason in audit");
     assert_eq!(recorded_reason, reason);
+}
+
+#[tokio::test]
+async fn stock_count_surplus_resolves_the_product_shortage_in_the_same_operation() {
+    let shop = shop().await;
+    let product_id = create_accessory_product(&shop, "Shortage Count Cable", 25_000).await;
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &product_id,
+        2,
+        10_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive counted stock");
+    let shortage = shortage_service::add_shortage(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        AddShortageInput {
+            product_id: Some(product_id.clone()),
+            name: None,
+            qty: 1,
+            note: None,
+            customer_name: None,
+            customer_phone: None,
+        },
+    )
+    .await
+    .expect("add product shortage");
+    owner_approves(&shop).await;
+
+    let outcome = inventory::reconcile_stock_count(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "Count resolved shortage",
+        &[inventory::StockCountItemInput {
+            product_id: product_id.clone(),
+            counted_quantity: 3,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        }],
+    )
+    .await
+    .expect("reconcile surplus stock");
+    assert_eq!(outcome.net_quantity_delta, 1);
+
+    let resolved_at: Option<i64> =
+        sqlx::query_scalar("SELECT resolved_at FROM shortages WHERE id = ?1")
+        .bind(shortage.entry.id)
+        .fetch_one(&shop.pool)
+        .await
+        .expect("shortage resolution timestamp after stock count");
+    assert!(resolved_at.is_some(), "stock count resolves the active shortage");
 }
