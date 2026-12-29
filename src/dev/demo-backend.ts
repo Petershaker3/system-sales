@@ -872,6 +872,13 @@ function buildDemoHistoricalSales(): DemoSale[] {
 
 const demoHistoricalSales: DemoSale[] = buildDemoHistoricalSales();
 
+/**
+ * Invoices «تصحيح فاتورة» can open: this session's sales plus the seeded
+ * history, so a past-day invoice corrects in the demo the way it does in
+ * the real ledger (where both are the same table).
+ */
+const correctionSales = (): DemoSale[] => [...sales, ...demoHistoricalSales];
+
 interface DemoSaleReturn {
   id: string;
   originalSaleId: string;
@@ -3194,7 +3201,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const reason = str(args, 'reason').trim();
     if (!reason) fail('SALE_REVERSAL_REASON_REQUIRED');
     const orig =
-      sales.find((s) => s.id === saleId && s.kind === 'sale') ?? fail('SALE_NOT_FOUND');
+      correctionSales().find((s) => s.id === saleId && s.kind === 'sale') ??
+      fail('SALE_NOT_FOUND');
     if (orig.isCancelled) fail('SALE_ALREADY_CANCELLED');
 
     orig.isCancelled = true;
@@ -3465,7 +3473,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const canViewCost = user.role === 'manager';
     const query = str(args, 'saleIdOrReference').trim();
     const orig =
-      sales.find(
+      correctionSales().find(
         (s) =>
           s.kind === 'sale' &&
           (s.id === query || s.reference.toLowerCase() === query.toLowerCase())
@@ -3565,7 +3573,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const q = str(args, 'query').trim().toLowerCase();
     const limit = Math.min(100, Math.max(1, numArg(args, 'limit') || 20));
     const offset = Math.min(1_000_000, Math.max(0, numArg(args, 'offset') || 0));
-    const origSales = sales
+    const origSales = correctionSales()
       .filter((s) => s.kind === 'sale')
       .sort((a, b) => b.occurredAt - a.occurredAt);
     const out = [];
@@ -3613,7 +3621,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
 
     const saleId = (str(args, 'originalSaleId') || str(args, 'saleId')).trim();
     const orig =
-      sales.find((s) => s.id === saleId && s.kind === 'sale') ?? fail('SALE_NOT_FOUND');
+      correctionSales().find((s) => s.id === saleId && s.kind === 'sale') ??
+      fail('SALE_NOT_FOUND');
     if (orig.isCancelled) fail('SALE_ALREADY_CANCELLED');
 
     const reason = str(args, 'reason').trim();

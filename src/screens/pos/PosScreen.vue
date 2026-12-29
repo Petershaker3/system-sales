@@ -32,7 +32,6 @@ import { countWord, kindsWord, money, monthsTxt, num, pcsWord } from '../../ui/f
 import Icon from '../../ui/Icon.vue';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import type { ScanReading } from '../../ui/scan';
-import Modal from '../../ui/Modal.vue';
 import { beep, toast } from '../../ui/toast';
 import ImeiCheckModal from '../store/ImeiCheckModal.vue';
 import { defaultMinQty, suggestedQty } from '../store/shortages';
@@ -82,7 +81,7 @@ const query = ref('');
 const highlighted = ref(0);
 const chip = ref<string>('top');
 const modal = ref<
-  null | 'pay' | 'qty' | 'clear' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns'
+  null | 'pay' | 'qty' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns'
 >(null);
 /** «إضافة صيانة / سوفت وير» من غير ما يسيب الفاتورة (2026-11-02). */
 const quickRepair = ref(false);
@@ -690,13 +689,6 @@ function newTab(): void {
   focusSearch();
 }
 
-function clearInvoice(): void {
-  cart.clear(state);
-  modal.value = null;
-  toast('اتمسحت الفاتورة', 'info');
-  focusSearch();
-}
-
 function openPay(): void {
   if (empty.value) return;
   if (appearance.imeiMode === 'required') {
@@ -908,7 +900,7 @@ async function onPaid(outcome: SaleOutcome): Promise<void> {
   await load();
 }
 
-async function onReturned(_outcome: SaleReturnOutcome): Promise<void> {
+async function onReturned(_outcome: SaleReturnOutcome | SaleOutcome): Promise<void> {
   emit('shift-changed');
   await load();
 }
@@ -1128,7 +1120,7 @@ const KEYS: readonly [string, string][] = [
   ['F8', 'انتظار'],
   ['F6', 'صيانة / سوفت وير'],
   ['F9', 'خدمات'],
-  ['F10', 'مرتجع / استبدال'],
+  ['F10', 'تصحيح فاتورة'],
   ['F12', 'دفع'],
   ['Del', 'حذف سطر'],
   ['+ / −', 'الكمية'],
@@ -1230,8 +1222,7 @@ const KEYS: readonly [string, string][] = [
       </div>
       <!--
         One row of equal buttons beside the search box (owner, 2026-11-05): the
-        camera, «إضافة صيانة / سوفت وير», «فحص IMEI», «خدمات» and «مرتجع /
-        استبدال». They answer the same kind of question — something to read, start
+        camera, «إضافة صيانة / سوفت وير», «فحص IMEI», «خدمات» and «تصحيح فاتورة». They answer the same kind of question — something to read, start
         or undo while the invoice is open — so they share one height, one weight
         and one icon language, and the camera and the IMEI check share one icon.
 
@@ -1240,7 +1231,7 @@ const KEYS: readonly [string, string][] = [
         box that reverses what is typed is worse than no camera at all.
 
         The first three can be hidden in Settings → الأصناف والبيع
-        (`ui.pos_hidden_buttons`); «خدمات» and «مرتجع / استبدال» are doors of the
+        (`ui.pos_hidden_buttons`); «خدمات» and «تصحيح فاتورة» are doors of the
         invoice itself and stay.
       -->
       <div class="quick-row" data-pos-quick-row>
@@ -1283,15 +1274,15 @@ const KEYS: readonly [string, string][] = [
         >
           <Icon name="smartphone" /><span>خدمات</span><kbd>F9</kbd>
         </button>
-        <!-- المرتجع الرسمي مكانه «المبيعات» (على الفاتورة نفسها)، لكن الاستبدال
-             بيتم مع السلة اللي في إيد الكاشير، فالباب ده بيفضل مفتوح هنا كمان. -->
+        <!-- «تصحيح فاتورة» بابه الأساسي «المبيعات» (على الفاتورة نفسها)، لكن
+             الاستبدال بيتم مع السلة اللي في إيد الكاشير، فالباب نفسه مفتوح هنا كمان. -->
         <button
           type="button"
           class="btn sm soft quick-btn"
-          data-open-returns
+          data-open-correction
           @click="modal = 'returns'"
         >
-          <Icon name="undo-2" /><span>مرتجع / استبدال</span><kbd>F10</kbd>
+          <Icon name="undo-2" /><span>تصحيح فاتورة</span><kbd>F10</kbd>
         </button>
       </div>
     </div>
@@ -1664,16 +1655,6 @@ const KEYS: readonly [string, string][] = [
           >
             انتظار <kbd>F8</kbd>
           </button>
-          <button
-            id="pos-clear-btn"
-            type="button"
-            class="btn ghost danger"
-            :disabled="empty"
-            title="مسح الفاتورة"
-            @click="modal = 'clear'"
-          >
-            <Icon name="trash-2" />
-          </button>
         </div>
       </aside>
     </div>
@@ -1764,14 +1745,8 @@ const KEYS: readonly [string, string][] = [
       @close="closeModal"
       @returned="onReturned"
       @exchanged="onExchanged"
+      @cancelled="onReturned"
     />
-    <Modal v-if="modal === 'clear'" title="مسح الفاتورة؟" size="sm" @close="closeModal">
-      <p>هتتشال كل السطور من الفاتورة الحالية. فواتير الانتظار مش هتتأثر.</p>
-      <template #foot>
-        <button type="button" class="btn danger-solid" data-autofocus @click="clearInvoice">امسح الفاتورة</button>
-        <button type="button" class="btn ghost" @click="closeModal">رجوع</button>
-      </template>
-    </Modal>
     <VariantPickerModal
       v-if="openFamily !== null"
       :parent-name="openFamily.parentName"

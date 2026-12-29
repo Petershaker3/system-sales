@@ -266,3 +266,83 @@ export function computeExchangeDifference(
     absDifferenceMinor: 0,
   };
 }
+
+/**
+ * «تصحيح فاتورة» — one door in the UI, three separate accounting paths behind
+ * it (owner, 2026-12-29). The cashier picks the day, the invoice, what comes
+ * back and its condition; this pure decision says which existing backend
+ * operation records it, so the summary can name it before the owner PIN:
+ *
+ * - a replacement in the cart → exchange (return + linked new sale);
+ * - today's invoice coming back whole and all intact → cancel (reversal
+ *   document, stock back sellable, money back the same way it came);
+ * - anything else — part of the invoice, a past day, or a damaged /
+ *   needs-inspection unit → return (damaged stock never re-enters sellable).
+ */
+export type InvoiceCorrectionKind = 'cancel' | 'return' | 'exchange';
+
+/** Condition as the cashier sees it; «محتاج فحص» is not sellable, like damaged. */
+export type CorrectionCondition = ReturnCondition | 'inspection';
+
+export interface InvoiceCorrectionInput {
+  /** The invoice was sold today (local calendar day). */
+  readonly sameDay: boolean;
+  /**
+   * Every remaining unit of every line is coming back AND nothing was
+   * refunded on this invoice before.
+   */
+  readonly wholeInvoice: boolean;
+  /** The current cart is the replacement the customer takes instead. */
+  readonly hasReplacement: boolean;
+  /** Any returning unit is damaged or needs inspection. */
+  readonly anyNonIntact: boolean;
+}
+
+export interface InvoiceCorrectionDecision {
+  readonly kind: InvoiceCorrectionKind;
+  /** «إلغاء فاتورة» / «مرتجع» / «استبدال». */
+  readonly label: string;
+  /** Why this path, in the cashier's words, for the summary step. */
+  readonly explanation: string;
+  /** The one primary confirm button's label. */
+  readonly confirmLabel: string;
+}
+
+export function decideInvoiceCorrection(
+  input: InvoiceCorrectionInput
+): InvoiceCorrectionDecision {
+  if (input.hasReplacement) {
+    return {
+      kind: 'exchange',
+      label: 'استبدال',
+      explanation:
+        'في بديل في السلة، فهتتسجل مرتجع + بيع بديل مربوطين ببعض والفرق يتحسب للعميل أو عليه.',
+      confirmLabel: 'تأكيد الاستبدال (بـPIN المالك)',
+    };
+  }
+  if (input.sameDay && input.wholeInvoice && !input.anyNonIntact) {
+    return {
+      kind: 'cancel',
+      label: 'إلغاء فاتورة',
+      explanation:
+        'فاتورة النهارده وراجعة كلها سليمة، فهتتلغي بمستند عكسي: البضاعة ترجع للمخزن والفلوس ترجع بنفس طريقة الدفع.',
+      confirmLabel: 'تأكيد إلغاء الفاتورة (بـPIN المالك)',
+    };
+  }
+  const explanation = !input.sameDay
+    ? 'الفاتورة مش من النهارده، فهتتسجل مرتجع بتاريخ النهارده وحسابات يوم البيع ما تتغيرش.'
+    : input.anyNonIntact
+      ? 'في صنف تالف أو محتاج فحص، فهتتسجل مرتجع عشان ما يرجعش للمخزن سليم قابل للبيع.'
+      : 'راجع جزء من الفاتورة بس، فهتتسجل مرتجع بالجزء ده والباقي يفضل زي ما هو.';
+  return {
+    kind: 'return',
+    label: 'مرتجع',
+    explanation,
+    confirmLabel: 'تأكيد المرتجع (بـPIN المالك)',
+  };
+}
+
+/** Backend condition for a correction condition: inspection is not sellable. */
+export function toBackendCondition(condition: CorrectionCondition): ReturnCondition {
+  return condition === 'intact' ? 'intact' : 'damaged';
+}

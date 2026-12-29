@@ -121,3 +121,58 @@ test('allocateDefaultRefundPayments and computeExchangeDifference handle split p
   assert.equal(even.direction, 'even');
   assert.equal(even.absDifferenceMinor, 0);
 });
+
+import { decideInvoiceCorrection, toBackendCondition } from './returns.ts';
+
+test('decideInvoiceCorrection: replacement in cart is always an exchange', () => {
+  for (const sameDay of [true, false]) {
+    const d = decideInvoiceCorrection({
+      sameDay,
+      wholeInvoice: true,
+      hasReplacement: true,
+      anyNonIntact: false,
+    });
+    assert.equal(d.kind, 'exchange');
+    assert.equal(d.label, 'استبدال');
+  }
+});
+
+test('decideInvoiceCorrection: same-day whole intact invoice cancels', () => {
+  const d = decideInvoiceCorrection({
+    sameDay: true,
+    wholeInvoice: true,
+    hasReplacement: false,
+    anyNonIntact: false,
+  });
+  assert.equal(d.kind, 'cancel');
+  assert.equal(d.label, 'إلغاء فاتورة');
+  assert.ok(d.explanation.includes('النهارده'));
+});
+
+test('decideInvoiceCorrection: part, past day, or non-intact is a return', () => {
+  const cases = [
+    { sameDay: true, wholeInvoice: false, hasReplacement: false, anyNonIntact: false },
+    { sameDay: false, wholeInvoice: true, hasReplacement: false, anyNonIntact: false },
+    { sameDay: true, wholeInvoice: true, hasReplacement: false, anyNonIntact: true },
+    { sameDay: false, wholeInvoice: false, hasReplacement: false, anyNonIntact: true },
+  ] as const;
+  for (const input of cases) {
+    const d = decideInvoiceCorrection(input);
+    assert.equal(d.kind, 'return', JSON.stringify(input));
+    assert.equal(d.label, 'مرتجع');
+    assert.ok(d.explanation.length > 0);
+  }
+  // The past-day and damaged explanations name their own reason.
+  assert.ok(
+    decideInvoiceCorrection(cases[1]).explanation.includes('مش من النهارده')
+  );
+  assert.ok(
+    decideInvoiceCorrection(cases[2]).explanation.includes('تالف أو محتاج فحص')
+  );
+});
+
+test('toBackendCondition: inspection maps to damaged (not sellable)', () => {
+  assert.equal(toBackendCondition('intact'), 'intact');
+  assert.equal(toBackendCondition('damaged'), 'damaged');
+  assert.equal(toBackendCondition('inspection'), 'damaged');
+});

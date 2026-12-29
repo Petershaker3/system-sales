@@ -13,12 +13,10 @@ import { describeError } from '../../api/errors';
 import { listUsers, whoami, type Session, type UserSummary } from '../../api/identity';
 import { getShopLogo } from '../../api/images';
 import {
-  cancelSale,
   listSalesHistory,
   type SaleHistoryEntry,
   type SaleHistoryLine,
 } from '../../api/sales';
-import { withOwnerApproval } from '../../shell/approval';
 import { appearance } from '../../ui/appearance';
 import {
   dg,
@@ -157,9 +155,6 @@ function onSaleEdited(): void {
   emit('changed');
 }
 const resendPhoneDraft = ref('');
-const showCancelBox = ref(false);
-const cancelReason = ref('');
-const cancelling = ref(false);
 
 const selectedSale = computed<SaleHistoryEntry | null>(() => {
   if (!selectedSaleId.value) return null;
@@ -427,45 +422,40 @@ function filterByCategory(catId: string): void {
 }
 
 /**
- * المرتجع مكانه هنا، مش في «المخزن» (قرار ٢٠٢٦-١١-٠٥).
- *
- * المرتجع بيلغي بيعة، والبيعة معروفة برقم فاتورتها — والفاتورة نفسها في الشاشة
- * دي. «المخزن» مالوش فواتير أصلًا: هو بيسأل «كام في الرف وكام تمنه»، ولو فتحنا
- * المرتجع من هناك يبقى الفلوس بترجع من غير ما حد يشوف البيعة اللي بترجع.
- * والمخزن بيستلم القطعة تاني بحركتها العادية لما المرتجع يتم.
+ * «تصحيح فاتورة» مكانه هنا، مش في «المخزن» (قرار ٢٠٢٦-١١-٠٥، والباب الواحد
+ * ٢٠٢٦-١٢-٢٩): الإلغاء والمرتجع والاستبدال فعل واحد على الفاتورة نفسها،
+ * والنافذة تقرر أي مسار محاسبي يتسجل. «المخزن» مالوش فواتير أصلًا، والبضاعة
+ * الراجعة بتوصله بحركتها العادية لما التصحيح يتم.
  */
-const returnOpen = ref(false);
-/** الفاتورة اللي المرتجع بدأ منها؛ `null` = بحث حر بالرقم أو التليفون. */
-const returnReference = ref<string | null>(null);
+const correctionOpen = ref(false);
+/** الفاتورة اللي التصحيح بدأ منها؛ `null` = اختيار اليوم والبحث الحر. */
+const correctionReference = ref<string | null>(null);
 
-function openReturn(reference: string | null = null): void {
-  returnReference.value = reference;
-  returnOpen.value = true;
+function openCorrection(reference: string | null = null): void {
+  correctionReference.value = reference;
+  correctionOpen.value = true;
 }
 
-function closeReturn(): void {
-  returnOpen.value = false;
-  returnReference.value = null;
+function closeCorrection(): void {
+  correctionOpen.value = false;
+  correctionReference.value = null;
 }
 
-/** بعد أي مرتجع أو استبدال: الفواتير اتغيرت، فالشاشة تعيد القراءة. */
-async function onReturnRecorded(): Promise<void> {
-  closeReturn();
+/** بعد أي تصحيح (إلغاء/مرتجع/استبدال): الفواتير اتغيرت، فالشاشة تعيد القراءة. */
+async function onCorrectionRecorded(): Promise<void> {
+  closeCorrection();
   selectedSaleId.value = null;
   await loadAll();
+  emit('changed');
 }
 
 function openInvoiceModal(sale: SaleHistoryEntry): void {
   selectedSaleId.value = sale.saleId;
   resendPhoneDraft.value = sale.customerPhone ?? '';
-  showCancelBox.value = false;
-  cancelReason.value = '';
 }
 
 function closeInvoiceModal(): void {
   selectedSaleId.value = null;
-  showCancelBox.value = false;
-  cancelReason.value = '';
 }
 
 async function resendReceiptWhatsApp(sale: SaleHistoryEntry): Promise<void> {
@@ -531,31 +521,6 @@ async function resendReceiptWhatsApp(sale: SaleHistoryEntry): Promise<void> {
   }
 }
 
-async function confirmCancelInvoice(): Promise<void> {
-  const sale = selectedSale.value;
-  if (!sale || sale.isCancelled) return;
-  const reason = cancelReason.value.trim();
-  if (!reason) {
-    toast('اكتب سبب إلغاء الفاتورة الأول', 'err');
-    return;
-  }
-  cancelling.value = true;
-  try {
-    await withOwnerApproval(
-      () => cancelSale(sale.saleId, reason),
-      `إلغاء فاتورة ${sale.reference}`
-    );
-    toast(`تم إلغاء الفاتورة ${sale.reference} وإرجاع البضاعة للمخزن`, 'ok');
-    showCancelBox.value = false;
-    cancelReason.value = '';
-    await loadAll();
-    emit('changed');
-  } catch (err) {
-    toast(describeError(err), 'err');
-  } finally {
-    cancelling.value = false;
-  }
-}
 
 function exportCsv(): void {
   if (!rows.value.length) {
@@ -706,10 +671,10 @@ onBeforeUnmount(() => {
       <button
         type="button"
         class="btn"
-        data-sales-return
-        @click="openReturn()"
+        data-sales-correction
+        @click="openCorrection()"
       >
-        <Icon name="undo-2" /> مرتجع / استبدال
+        <Icon name="undo-2" /> تصحيح فاتورة
       </button>
       <button
         type="button"
@@ -1385,68 +1350,28 @@ onBeforeUnmount(() => {
           />
         </div>
 
-        <div
-          v-if="showCancelBox && isOwner && !selectedSale.isCancelled"
-          class="card"
-          style="background: var(--surface-2); padding: 12px"
-          data-sales-detail-cancel-box
-        >
-          <div class="stack" style="gap: 8px">
-            <label for="sv-cancel-reason" style="font-weight: 700; font-size: .88rem">
-              سبب إلغاء الفاتورة (بيطلب PIN المالك وبيرجّع البضاعة للمخزن)
-            </label>
-            <div class="row" style="gap: 8px; flex-wrap: wrap">
-              <input
-                id="sv-cancel-reason"
-                v-model="cancelReason"
-                class="in"
-                data-sales-detail-cancel-reason
-                placeholder="مثلًا: العميل رجّع الفاتورة بالكامل"
-                style="flex: 1; min-width: 200px"
-                @keydown.enter.prevent="confirmCancelInvoice"
-              />
-              <button
-                type="button"
-                class="btn danger"
-                data-sales-detail-cancel-confirm
-                :disabled="cancelling"
-                @click="confirmCancelInvoice"
-              >
-                <Icon name="trash-2" /> تأكيد الإلغاء
-              </button>
-            </div>
-          </div>
-        </div>
       </div>
 
       <template #foot>
         <button
           v-if="!selectedSale.isCancelled"
           type="button"
-          class="btn"
-          data-sales-detail-return
-          @click="openReturn(selectedSale.reference)"
+          class="btn primary"
+          data-sales-detail-correction
+          title="إلغاء أو مرتجع أو استبدال من باب واحد — النظام يقرر حسب اليوم والكمية والحالة"
+          @click="openCorrection(selectedSale.reference)"
         >
-          <Icon name="undo-2" /> مرتجع من الفاتورة دي
+          <Icon name="undo-2" /> تصحيح فاتورة
         </button>
         <button
           v-if="isOwner && !selectedSale.isCancelled"
           type="button"
-          class="btn"
+          class="btn sm ghost"
           data-sales-detail-edit
-          title="عدّل الأصناف أو الكميات أو الأسعار — بتتسجل فاتورة مصححة"
+          title="شغلانة تانية: عدّل الأصناف أو الكميات أو الأسعار — بتتسجل فاتورة مصححة"
           @click="openEditSale(selectedSale)"
         >
           <Icon name="pencil" /> تعديل الفاتورة
-        </button>
-        <button
-          v-if="isOwner && !selectedSale.isCancelled && !showCancelBox"
-          type="button"
-          class="btn ghost danger"
-          data-sales-detail-cancel-open
-          @click="showCancelBox = true"
-        >
-          <Icon name="rotate-ccw" /> إلغاء الفاتورة
         </button>
         <span class="sp" />
         <button
@@ -1469,7 +1394,7 @@ onBeforeUnmount(() => {
       </template>
     </Modal>
 
-    <!-- المرتجع والاستبدال: نفس النافذة اللي الكاشير بيفتحها، بفاتورة محددة -->
+    <!-- تصحيح فاتورة: نفس النافذة اللي الكاشير بيفتحها بـF10، بفاتورة محددة -->
     <EditSaleModal
       v-if="editTarget"
       :sale="editTarget"
@@ -1478,12 +1403,13 @@ onBeforeUnmount(() => {
       @saved="onSaleEdited"
     />
     <ReturnModal
-      v-if="returnOpen"
-      :initial-sale-reference="returnReference"
+      v-if="correctionOpen"
+      :initial-sale-reference="correctionReference"
       :is-owner="isOwner"
-      @close="closeReturn"
-      @returned="onReturnRecorded"
-      @exchanged="onReturnRecorded"
+      @close="closeCorrection"
+      @returned="onCorrectionRecorded"
+      @exchanged="onCorrectionRecorded"
+      @cancelled="onCorrectionRecorded"
     />
   </div>
 </template>
