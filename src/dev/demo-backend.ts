@@ -5734,6 +5734,36 @@ const handlers: Record<string, (args: Args) => unknown> = {
       )
       .map((op) => ({ feeMinor: op.feeMinor, createdAt: op.createdAt, voidedAt: op.voidedAt }));
   },
+  wallet_fee_stats: (args) => {
+    const viewer = requireUser();
+    // Fees are the manager's numbers: a seller gets an empty stat, not an error.
+    if (viewer.role !== 'manager') return [];
+    const periodFromMs = numArg(args, 'periodFromMs');
+    const periodToMs = numArg(args, 'periodToMs');
+    const walletId = str(args, 'walletId').trim() || null;
+    const limit = Math.min(50, Math.max(1, numArg(args, 'limit') || 3));
+    const byFee = new Map<number, { count: number; totalAmountMinor: number }>();
+    for (const op of demoWalletOps) {
+      if (op.voidedAt !== null || op.feeMinor <= 0) continue;
+      if (op.createdAt < periodFromMs || op.createdAt > periodToMs) continue;
+      if (walletId && op.walletId !== walletId) continue;
+      const cur = byFee.get(op.feeMinor) ?? { count: 0, totalAmountMinor: 0 };
+      cur.count += 1;
+      cur.totalAmountMinor += Math.abs(op.amountMinor);
+      byFee.set(op.feeMinor, cur);
+    }
+    return [...byFee.entries()]
+      .map(([feeMinor, v]) => ({
+        feeMinor,
+        count: v.count,
+        totalFeeMinor: feeMinor * v.count,
+        totalAmountMinor: v.totalAmountMinor,
+        effectivePct:
+          v.totalAmountMinor > 0 ? (feeMinor * v.count * 100) / v.totalAmountMinor : 0,
+      }))
+      .sort((a, b) => b.count - a.count || b.totalFeeMinor - a.totalFeeMinor)
+      .slice(0, limit);
+  },
   record_wallet_op: (args) => {
     const user = requireUser();
     const requestId = str(args, 'requestId').trim() || null;
