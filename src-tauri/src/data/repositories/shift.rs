@@ -429,15 +429,22 @@ pub async fn compute_shift_totals(
     let services_cash_out_minor: i64 = svc_row.try_get("services_cash_out_minor")?;
     let wallet_drawer_net_minor: i64 = svc_row.try_get("wallet_drawer_net_minor")?;
 
+    // Repair money is dated, never rewritten: a deposit counts at its
+    // original intake allocation (current cash allocation minus later cash
+    // corrections) in the creation shift, each correction counts signed in
+    // the shift it was made in (below), and a delivery counts in its
+    // delivery shift even after a later cancellation whose refund
+    // destination is recorded (`0063`). Legacy cancellations keep the old
+    // reading and drop out, exactly as before.
     let rep_row = sqlx::query(
         "SELECT
-            COALESCE(SUM(CASE WHEN status != 'cancelled' AND created_at >= ?1 AND created_at <= ?2 AND deposit_minor > 0 AND (deposit_pay_method IS NULL OR deposit_pay_method = 'cash') AND NOT EXISTS (SELECT 1 FROM cash_source_postings p WHERE p.source_kind='repair_deposit' AND p.source_id=repairs.id) THEN deposit_minor ELSE 0 END), 0) AS deposit_cash_minor,
-            COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'cash' AND NOT EXISTS (SELECT 1 FROM cash_source_postings p WHERE p.source_kind='repair_delivery' AND p.source_id=repairs.id) THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_cash_minor,
-            COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'vf' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_vf_minor,
-            COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'instapay' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_instapay_minor,
-            COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'card' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_card_minor,
-            COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 THEN 1 ELSE 0 END), 0) AS deliv_count,
-            COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 THEN (final_price_minor - parts_cost_minor) ELSE 0 END), 0) AS deliv_profit_minor
+            COALESCE(SUM(CASE WHEN (status != 'cancelled' OR cancellation_refund_minor IS NOT NULL) AND created_at >= ?1 AND created_at <= ?2 AND NOT EXISTS (SELECT 1 FROM cash_source_postings p WHERE p.source_kind='repair_deposit' AND p.source_id=repairs.id) THEN (CASE WHEN deposit_minor > 0 AND (deposit_pay_method IS NULL OR deposit_pay_method = 'cash') THEN deposit_minor ELSE 0 END) - COALESCE((SELECT SUM(a.signed_minor) FROM repair_money_adjustments a WHERE a.repair_id = repairs.id AND a.pay_method = 'cash'), 0) ELSE 0 END), 0) AS deposit_cash_minor,
+            COALESCE(SUM(CASE WHEN (status = 'delivered' OR (status = 'cancelled' AND cancellation_refund_minor IS NOT NULL)) AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'cash' AND NOT EXISTS (SELECT 1 FROM cash_source_postings p WHERE p.source_kind='repair_delivery' AND p.source_id=repairs.id) THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_cash_minor,
+            COALESCE(SUM(CASE WHEN (status = 'delivered' OR (status = 'cancelled' AND cancellation_refund_minor IS NOT NULL)) AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'vf' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_vf_minor,
+            COALESCE(SUM(CASE WHEN (status = 'delivered' OR (status = 'cancelled' AND cancellation_refund_minor IS NOT NULL)) AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'instapay' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_instapay_minor,
+            COALESCE(SUM(CASE WHEN (status = 'delivered' OR (status = 'cancelled' AND cancellation_refund_minor IS NOT NULL)) AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'card' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_card_minor,
+            COALESCE(SUM(CASE WHEN (status = 'delivered' OR (status = 'cancelled' AND cancellation_refund_minor IS NOT NULL)) AND delivered_at >= ?1 AND delivered_at <= ?2 THEN 1 ELSE 0 END), 0) AS deliv_count,
+            COALESCE(SUM(CASE WHEN (status = 'delivered' OR (status = 'cancelled' AND cancellation_refund_minor IS NOT NULL)) AND delivered_at >= ?1 AND delivered_at <= ?2 THEN (final_price_minor - parts_cost_minor) ELSE 0 END), 0) AS deliv_profit_minor
          FROM repairs",
     )
     .bind(from_ms)
@@ -456,8 +463,13 @@ pub async fn compute_shift_totals(
     // Captured repair receipts and proven cash refunds are immutable events.
     // Their shift identity remains valid even after the ticket is cancelled.
     // Old tickets without these postings still use the incomplete legacy estimate.
-    let repair_cash_events: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(signed_minor),0) FROM (SELECT signed_minor FROM cash_source_postings WHERE shift_id=?1 AND source_kind IN ('repair_deposit','repair_delivery','repair_cash_refund') UNION ALL SELECT signed_minor FROM repair_money_adjustments WHERE shift_id=?1 AND pay_method='cash')")
-        .bind(shift.id.as_str()).fetch_one(&mut *conn).await?;
+    // A recorded cash cancellation refund (`0063`) posts here too; the one
+    // case with no posting of its own is a ticket whose earlier cash
+    // delivery refund already holds the ticket's single `repair_cash_refund`
+    // posting — that outflow is added from the recorded columns, dated in
+    // this shift's window, so the drawer is exact either way.
+    let repair_cash_events: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(signed_minor),0) FROM (SELECT signed_minor FROM cash_source_postings WHERE shift_id=?1 AND source_kind IN ('repair_deposit','repair_delivery','repair_cash_refund') UNION ALL SELECT signed_minor FROM repair_money_adjustments WHERE shift_id=?1 AND pay_method='cash' UNION ALL SELECT -cancellation_refund_minor FROM repairs WHERE cancellation_refund_pay_method='cash' AND refund_pay_method='cash' AND cancellation_refunded_at >= ?2 AND cancellation_refunded_at <= ?3)")
+        .bind(shift.id.as_str()).bind(from_ms).bind(to_ms).fetch_one(&mut *conn).await?;
 
     // Transfers are physical outflows from the assigned drawer, not owner
     // withdrawals and not income to the shop. The paired destination posting

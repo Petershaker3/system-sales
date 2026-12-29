@@ -157,6 +157,13 @@ pub struct UpdateRepairInput {
     /// removed (kept as `removed` rows).
     pub part_lines: Option<Vec<PartLinePatch>>,
     pub customer_approval: Option<CustomerApprovalInput>,
+    /// Simple field: `None` leaves it, `Some(None)` clears it,
+    /// `Some(Some(imei))` sets it (validated like intake).
+    pub imei: Option<Option<String>>,
+    /// Separately protected: changing the lock code (set or clear)
+    /// requires the owner's PIN, like a money/part edit. The value is
+    /// never returned or audited — only that it changed.
+    pub device_lock: Option<Option<String>>,
 }
 
 #[derive(Debug, Clone)]
@@ -189,8 +196,29 @@ pub struct DeliverRepairInput {
     /// deposit's own method/wallet when known.
     pub refund_pay_method: Option<String>,
     pub refund_wallet_id: Option<String>,
-    /// Confirm expected lines inside the delivery flow.
+    /// Confirm expected lines inside the delivery flow. Money/part
+    /// sensitive: a non-empty confirmation requires the owner's PIN,
+    /// exactly like the standalone `confirm_repair_part_lines`.
     pub confirm_part_lines: Option<Vec<PartLineConfirmation>>,
+    /// The customer's approval for a final price above the originally
+    /// quoted estimate (and above any previously approved price).
+    /// Required then, and recorded atomically with the delivery.
+    pub customer_approval: Option<CustomerApprovalInput>,
+}
+
+/// Cancel/undo input. `refund_pay_method` / `refund_wallet_id` state where
+/// the cancellation refund actually went; when stated, that destination is
+/// recorded (`0063`) and wallet/drawer/period figures follow it. When
+/// omitted, the legacy behaviour stands: only a confirmed, proven wholly
+/// cash payout posts to the drawer and anything else stays an explicit
+/// unresolved gap.
+#[derive(Debug, Clone, Default)]
+pub struct CancelRepairInput {
+    pub id: String,
+    pub note: Option<String>,
+    pub cash_payout_confirmed: bool,
+    pub refund_pay_method: Option<String>,
+    pub refund_wallet_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1386,9 +1414,8 @@ async fn apply_part_line_confirmations(
 }
 
 /// Confirm expected part lines at completion (standalone). Money/part
-/// sensitive: owner PIN required. Confirming inside `deliver_repair` rides
-/// on the delivery authorization instead (least change — delivery already
-/// sets final price and parts cost today).
+/// sensitive: owner PIN required — the same gate `deliver_repair` applies
+/// when confirmations ride inside the delivery flow.
 pub async fn confirm_repair_part_lines(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -1509,9 +1536,50 @@ pub async fn deliver_repair(
         return Err(RepairError::AlreadyDelivered.into());
     }
 
-    // Confirmations inside the delivery flow ride on the delivery
-    // authorization (see `confirm_repair_part_lines` for the standalone,
-    // PIN-gated path).
+    // A final price above the originally quoted estimate (and above any
+    // price the customer already approved) needs the customer's recorded
+    // approval in this same command — a seller alone cannot raise the
+    // price at the counter. The approval is written atomically with the
+    // delivery below.
+    let original_estimate = existing
+        .original_estimated_price_minor
+        .unwrap_or(existing.estimated_price_minor);
+    let previously_approved = existing.approved_price_minor.unwrap_or(original_estimate);
+    let approval_required = final_price_minor > original_estimate.max(previously_approved);
+    let customer_approval = match &input.customer_approval {
+        Some(approval) => {
+            let approved_price = validate_money_minor(approval.approved_price_minor)?;
+            let method = validate_approval_method(&approval.approval_method)?;
+            if approval_required && approved_price < final_price_minor {
+                return Err(RepairError::CustomerApprovalRequired.into());
+            }
+            // Only an approval that actually covers this final price is
+            // recorded; a stale lower approval never overwrites history.
+            (approved_price >= final_price_minor).then_some((approved_price, method))
+        }
+        None if approval_required => {
+            return Err(RepairError::CustomerApprovalRequired.into());
+        }
+        None => None,
+    };
+
+    // Confirming expected part lines is money/part work wherever it
+    // happens: inside delivery it needs the same fresh owner-PIN approval
+    // as the standalone command, consumed in this transaction so a refused
+    // delivery does not burn it.
+    let mut part_confirmation_approved_by = None;
+    if input
+        .confirm_part_lines
+        .as_ref()
+        .is_some_and(|confirmations| !confirmations.is_empty())
+    {
+        let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+        part_confirmation_approved_by = Some(
+            approval_service::consume_in_tx(&mut tx, &session, approval)
+                .await?
+                .ok_or(DomainError::OwnerApprovalRequired)?,
+        );
+    }
     let confirmed_cost = match &input.confirm_part_lines {
         Some(confirmations) if !confirmations.is_empty() => Some(
             apply_part_line_confirmations(
@@ -1571,6 +1639,7 @@ pub async fn deliver_repair(
         }
     })?;
     let effective_warranty = warranty_days.unwrap_or(existing.warranty_days);
+    let actor_id = actor.as_str();
 
     let delivered = repair_repo::mark_delivered(
         &mut tx,
@@ -1583,6 +1652,12 @@ pub async fn deliver_repair(
             warranty_days: effective_warranty,
             note: note.as_deref(),
             delivered_at: now.as_millis(),
+            approved_price_minor: customer_approval.as_ref().map(|(price, _)| *price),
+            approved_at: customer_approval.as_ref().map(|_| now.as_millis()),
+            approved_by: customer_approval.as_ref().map(|_| actor_id.as_str()),
+            approval_method: customer_approval
+                .as_ref()
+                .map(|(_, method)| method.as_str()),
         },
     )
     .await
@@ -1681,6 +1756,14 @@ pub async fn deliver_repair(
         "refund_pay_method": refund_method,
         "lock_cleared": !existing.device_lock.is_empty(),
         "confirmed_part_lines": input.confirm_part_lines.as_ref().map(|c| c.len()),
+        "part_confirmation_approved_by":
+            part_confirmation_approved_by.as_ref().map(|u| u.as_str()),
+        "customer_approval": customer_approval.as_ref().map(|(price, method)| {
+            serde_json::json!({
+                "approved_price_minor": price,
+                "approval_method": method,
+            })
+        }),
     })
     .to_string();
     audit::append(&mut tx, actor, audit::event::REPAIR_DELIVERED, now, Some(detail))
@@ -1792,6 +1875,21 @@ pub async fn update_repair(
         Some(value) => validate_waiting_reason(value.as_deref())?,
         None => existing.waiting_reason.clone(),
     };
+    // IMEI is a simple field, validated exactly like intake.
+    let imei = match &input.imei {
+        Some(value) => validate_optional_text(value.as_deref(), MAX_REPAIR_IMEI_CHARS)?,
+        None => existing.imei.clone(),
+    };
+    // The lock code is separately protected: any change (set or clear)
+    // needs the owner's PIN below, and the value itself is never returned
+    // or audited.
+    let device_lock = match &input.device_lock {
+        Some(value) => {
+            validate_default_text(value.as_deref(), "", MAX_REPAIR_LOCK_CHARS)?
+        }
+        None => existing.device_lock.clone(),
+    };
+    let lock_changed = device_lock != existing.device_lock;
 
     // ---- merged money values --------------------------------------------
     let estimated_price_minor = match input.estimated_price_minor {
@@ -1959,9 +2057,11 @@ pub async fn update_repair(
                 || deposit_wallet_id != old_deposit_wallet))
         || lines_changed;
     let closed = matches!(existing.status.as_str(), "delivered" | "cancelled");
-    if closed && money_changed {
+    if closed && (money_changed || lock_changed) {
         return Err(RepairError::TicketClosedForMoneyEdit.into());
     }
+    // Money/part edits and lock-code changes share the owner-PIN gate.
+    let sensitive_changed = money_changed || lock_changed;
 
     // Customer approval for a price above the original quote.
     let original_estimate = existing
@@ -1990,10 +2090,11 @@ pub async fn update_repair(
         return Err(RepairError::CustomerApprovalRequired.into());
     }
 
-    // Owner PIN for money/part edits, consumed in this transaction. A
-    // refusal is audited and saves nothing (mixed patches stay atomic).
+    // Owner PIN for money/part edits and lock-code changes, consumed in
+    // this transaction. A refusal is audited and saves nothing (mixed
+    // patches stay atomic).
     let mut approved_by = None;
-    if money_changed {
+    if sensitive_changed {
         match session.require_sensitivity(Sensitivity::Sensitive, now) {
             Ok(approval) => {
                 approved_by = Some(
@@ -2061,6 +2162,8 @@ pub async fn update_repair(
             waiting_reason: waiting_reason.as_deref(),
             part_name: &legacy_part_name,
             part_supplier: &legacy_part_supplier,
+            imei: imei.as_deref(),
+            device_lock: &device_lock,
         },
     )
     .await
@@ -2211,6 +2314,11 @@ pub async fn update_repair(
     record("parts_cost_minor", existing.parts_cost_minor.into(), parts_cost_minor.into());
     record("deposit_minor", existing.deposit_minor.into(), deposit_minor.into());
     record("deposit_pay_method", existing.deposit_pay_method.clone().into(), deposit_pay_method.clone().into());
+    record("imei", existing.imei.clone().into(), imei.clone().into());
+    if lock_changed {
+        // Only that it changed — never the old or new value.
+        changes.insert("device_lock_changed".to_owned(), serde_json::json!(true));
+    }
     if lines_changed {
         changes.insert(
             "part_lines".to_owned(),
@@ -2236,7 +2344,8 @@ pub async fn update_repair(
                 "repair_id": rid.as_str(),
                 "ticket_no": existing.ticket_no,
                 "changes": changes,
-                "sensitive": money_changed,
+                "sensitive": sensitive_changed,
+                "device_lock_changed": lock_changed,
                 "approved_by": approved_by.as_ref().map(|u| u.as_str()),
                 "customer_approval": input.customer_approval.as_ref().map(|a| serde_json::json!({
                     "approved_price_minor": a.approved_price_minor,
@@ -2278,12 +2387,52 @@ pub async fn cancel_repair_with_cash_confirmation(
     note: Option<&str>,
     cash_payout_confirmed: bool,
 ) -> Result<RepairTicket, RepairServiceError> {
+    cancel_repair_with_refund_destination(
+        pool,
+        tokens,
+        CancelRepairInput {
+            id: id.to_owned(),
+            note: note.map(str::to_owned),
+            cash_payout_confirmed,
+            refund_pay_method: None,
+            refund_wallet_id: None,
+        },
+    )
+    .await
+}
+
+/// Cancel with the refund's actual destination stated (`0063`): the
+/// destination is recorded atomically with the cancellation and the
+/// wallet, drawer and period figures follow it — a Vodafone deposit
+/// refunded in cash stays in the wallet and leaves the drawer, a refund
+/// back to a wallet leaves that wallet. Without a stated destination the
+/// legacy behaviour stands (proven wholly-cash payout, else an explicit
+/// unresolved gap); the destination is never invented.
+pub async fn cancel_repair_with_refund_destination(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    input: CancelRepairInput,
+) -> Result<RepairTicket, RepairServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
 
-    let rid = RepairId::new(id).ok_or(RepairError::NotFound)?;
-    let clean_note = match note {
+    let rid = RepairId::new(&input.id).ok_or(RepairError::NotFound)?;
+    let clean_note = match input.note.as_deref() {
         Some(raw) => Some(validate_default_text(Some(raw), "", MAX_REPAIR_NOTE_CHARS)?),
+        None => None,
+    };
+    let cash_payout_confirmed = input.cash_payout_confirmed;
+    // A stated destination must name its method; a wallet alone does not
+    // say how the money moved.
+    let refund_destination = match input.refund_pay_method.as_deref() {
+        Some(raw) => Some(RepairPayMethod::parse(raw)?),
+        None if input
+            .refund_wallet_id
+            .as_deref()
+            .is_some_and(|wallet| !wallet.trim().is_empty()) =>
+        {
+            return Err(RepairError::PayMethodInvalid.into());
+        }
         None => None,
     };
 
@@ -2319,12 +2468,38 @@ pub async fn cancel_repair_with_cash_confirmation(
     //     deposit, to the same method and wallet it came in through;
     //   - a ticket still in the shop returns the deposit it took;
     //   - a ticket with nothing collected returns nothing.
+    // With an explicit delivery refund already recorded (`0062`) the shop
+    // kept exactly the final price, so that is what a cancellation returns;
+    // without one the legacy reading (deposit overpayment kept) stands.
     let was_delivered = existing.status.as_str() == "delivered";
-    let refunded_minor = refund_amount_minor(
-        was_delivered,
-        existing.deposit_minor,
-        existing.final_price_minor,
-    );
+    let refunded_minor = if was_delivered && existing.refund_minor.is_some() {
+        existing.final_price_minor.max(0)
+    } else {
+        refund_amount_minor(
+            was_delivered,
+            existing.deposit_minor,
+            existing.final_price_minor,
+        )
+    };
+
+    // Resolve a stated destination before anything is written: a wallet
+    // that cannot take the method refuses the cancellation rather than
+    // recording money in the wrong place.
+    let refund_wallet_id = match refund_destination {
+        Some(method) if refunded_minor > 0 => wallet_service::resolve_payment_wallet_id(
+            &mut tx,
+            method.as_str(),
+            input.refund_wallet_id.as_deref(),
+        )
+        .await
+        .map_err(|err| match err {
+            wallet_service::PaymentWalletFailure::Storage(_) => storage_err(),
+            wallet_service::PaymentWalletFailure::NotEligible(_) => {
+                RepairError::PayWalletInvalid.into()
+            }
+        })?,
+        _ => None,
+    };
 
     let issued_parts_cost = repair_repo::linked_repair_parts_cost(&mut tx, rid.as_str())
         .await.map_err(|_| DomainError::StorageUnavailable)?;
@@ -2357,16 +2532,50 @@ pub async fn cancel_repair_with_cash_confirmation(
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
 
-    // Only known, wholly cash collections may be reflected as a cash refund.
-    // Mixed or legacy sources remain explicit gaps in the partial projection.
-    let captured_cash = if cash_payout_confirmed {
-        repair_repo::capture_proven_cash_refund(&mut tx, rid.as_str(), refunded_minor, &actor.as_str(), now.as_millis())
-            .await.map_err(|_| DomainError::StorageUnavailable)?
-    } else { false };
-    if refunded_minor > 0 && !captured_cash {
-        repair_repo::record_uncertain_repair_refund(&mut tx, rid.as_str(), refunded_minor, &actor.as_str(), now.as_millis())
-            .await.map_err(|_| DomainError::StorageUnavailable)?;
+    // A stated destination is recorded as the refund's provenance and is
+    // never an unresolved gap: cash posts out of the drawer, a wallet
+    // destination is subtracted from that wallet by the derived balance.
+    // Only when the destination is unknown does the legacy rule apply —
+    // known, wholly cash collections with an affirmative cash statement
+    // may be reflected as a cash refund, and mixed or legacy sources
+    // remain explicit gaps in the partial projection.
+    let destination_recorded = refund_destination.is_some() && refunded_minor > 0;
+    let mut captured_cash = false;
+    if destination_recorded {
+        let method = refund_destination.expect("destination checked above");
+        repair_repo::record_cancellation_refund(
+            &mut tx,
+            rid.as_str(),
+            refunded_minor,
+            method.as_str(),
+            refund_wallet_id.as_deref(),
+            &actor.as_str(),
+            now.as_millis(),
+        )
+        .await
+        .map_err(|_| storage_err())?;
+        if method == RepairPayMethod::Cash {
+            captured_cash = repair_repo::capture_cash_cancellation_refund(
+                &mut tx,
+                rid.as_str(),
+                refunded_minor,
+                &actor.as_str(),
+                now.as_millis(),
+            )
+            .await
+            .map_err(|_| storage_err())?;
+        }
+    } else {
+        captured_cash = if cash_payout_confirmed {
+            repair_repo::capture_proven_cash_refund(&mut tx, rid.as_str(), refunded_minor, &actor.as_str(), now.as_millis())
+                .await.map_err(|_| DomainError::StorageUnavailable)?
+        } else { false };
+        if refunded_minor > 0 && !captured_cash {
+            repair_repo::record_uncertain_repair_refund(&mut tx, rid.as_str(), refunded_minor, &actor.as_str(), now.as_millis())
+                .await.map_err(|_| DomainError::StorageUnavailable)?;
+        }
     }
+    let payout_unresolved = refunded_minor > 0 && !destination_recorded && !captured_cash;
 
     let detail = serde_json::json!({
         "repair_id": rid.as_str(),
@@ -2376,7 +2585,11 @@ pub async fn cancel_repair_with_cash_confirmation(
         "refunded_minor": refunded_minor,
         "cash_payout_confirmed": cash_payout_confirmed,
         "cash_payout_attributed": captured_cash,
-        "payout_source_unresolved": refunded_minor > 0 && !captured_cash,
+        "payout_source_unresolved": payout_unresolved,
+        "cancellation_refund_minor": destination_recorded.then_some(refunded_minor),
+        "cancellation_refund_pay_method":
+            refund_destination.filter(|_| destination_recorded).map(|m| m.as_str()),
+        "cancellation_refund_wallet_id": refund_wallet_id,
         "lock_cleared": !existing.device_lock.is_empty(),
         "parts_settlement": "pending_owner_review",
         "pay_method": existing.pay_method.as_str(),
@@ -2394,7 +2607,12 @@ pub async fn cancel_repair_with_cash_confirmation(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    let ticket = with_part_lines(&mut tx, cancelled.into_ticket(include_cost), include_cost).await?;
+    // Re-read so the returned ticket carries the recorded destination.
+    let raw = repair_repo::find_raw_by_id(&mut tx, rid.as_str())
+        .await
+        .map_err(|_| storage_err())?
+        .ok_or(RepairError::NotFound)?;
+    let ticket = with_part_lines(&mut tx, raw.into_ticket(include_cost), include_cost).await?;
     tx.commit()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;

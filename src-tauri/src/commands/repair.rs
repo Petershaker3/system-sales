@@ -11,7 +11,8 @@ use crate::domain::repair::{
 };
 use crate::services::identity::IdentityContext;
 use crate::services::repair::{
-    self as use_cases, CreateRepairInput, CustomerApprovalInput, DeliverRepairInput,
+    self as use_cases, CancelRepairInput, CreateRepairInput, CustomerApprovalInput,
+    DeliverRepairInput,
     ExpectedPartInput, PartLineConfirmation, PartLinePatch, RepairPartDisposition,
     RepairServiceError, UpdateRepairInput, UpdateRepairStatusInput,
 };
@@ -83,6 +84,11 @@ pub struct RepairTicketDto {
     pub refund_pay_method: Option<String>,
     pub refund_wallet_id: Option<String>,
     pub refunded_at: Option<i64>,
+    pub cancellation_refund_minor: Option<i64>,
+    pub cancellation_refund_pay_method: Option<String>,
+    pub cancellation_refund_wallet_id: Option<String>,
+    pub cancellation_refunded_at: Option<i64>,
+    pub cancellation_refunded_by: Option<String>,
     pub part_lines: Vec<RepairPartLineDto>,
 }
 
@@ -330,6 +336,11 @@ impl From<RepairTicket> for RepairTicketDto {
             refund_pay_method: t.refund_pay_method,
             refund_wallet_id: t.refund_wallet_id,
             refunded_at: t.refunded_at,
+            cancellation_refund_minor: t.cancellation_refund_minor,
+            cancellation_refund_pay_method: t.cancellation_refund_pay_method,
+            cancellation_refund_wallet_id: t.cancellation_refund_wallet_id,
+            cancellation_refunded_at: t.cancellation_refunded_at,
+            cancellation_refunded_by: t.cancellation_refunded_by,
             part_lines: t.part_lines.into_iter().map(RepairPartLineDto::from).collect(),
         }
     }
@@ -684,6 +695,7 @@ pub async fn deliver_repair(
     refund_pay_method: Option<String>,
     refund_wallet_id: Option<String>,
     confirm_part_lines: Option<Vec<PartLineConfirmationDto>>,
+    customer_approval: Option<CustomerApprovalDto>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
     let ticket = use_cases::deliver_repair(
         &ctx.pool,
@@ -708,6 +720,10 @@ pub async fn deliver_repair(
                     })
                     .collect()
             }),
+            customer_approval: customer_approval.map(|approval| CustomerApprovalInput {
+                approved_price_minor: approval.approved_price_minor,
+                approval_method: approval.approval_method,
+            }),
         },
     )
     .await?;
@@ -715,20 +731,30 @@ pub async fn deliver_repair(
 }
 
 /// Cancel with owner approval; a physical cash payout is never inferred.
+/// `refund_pay_method` / `refund_wallet_id` state where the cancellation
+/// refund actually went and are recorded as its provenance (`0063`);
+/// omitted, the destination stays unknown exactly as before.
 #[tauri::command]
 pub async fn cancel_repair(
     ctx: Ctx<'_>,
     id: String,
     note: Option<String>,
     cash_payout_confirmed: Option<bool>,
+    refund_pay_method: Option<String>,
+    refund_wallet_id: Option<String>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
-    let ticket = use_cases::cancel_repair_with_cash_confirmation(
+    let ticket = use_cases::cancel_repair_with_refund_destination(
         &ctx.pool,
         ctx.tokens.as_ref(),
-        &id,
-        note.as_deref(),
-        cash_payout_confirmed.unwrap_or(false),
-    ).await?;
+        CancelRepairInput {
+            id,
+            note,
+            cash_payout_confirmed: cash_payout_confirmed.unwrap_or(false),
+            refund_pay_method,
+            refund_wallet_id,
+        },
+    )
+    .await?;
     Ok(RepairTicketDto::from(ticket))
 }
 
@@ -767,6 +793,10 @@ pub async fn update_repair(
     clear_deposit_wallet: Option<bool>,
     part_lines: Option<Vec<PartLinePatchDto>>,
     customer_approval: Option<CustomerApprovalDto>,
+    imei: Option<String>,
+    clear_imei: Option<bool>,
+    device_lock: Option<String>,
+    clear_device_lock: Option<bool>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
     fn nullable<T>(value: Option<T>, clear: Option<bool>) -> Option<Option<T>> {
         if clear.unwrap_or(false) {
@@ -815,6 +845,8 @@ pub async fn update_repair(
                 approved_price_minor: approval.approved_price_minor,
                 approval_method: approval.approval_method,
             }),
+            imei: nullable(imei, clear_imei),
+            device_lock: nullable(device_lock, clear_device_lock),
         },
     )
     .await?;

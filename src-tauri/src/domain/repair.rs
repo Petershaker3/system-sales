@@ -199,6 +199,14 @@ pub struct RepairTicket {
     pub refund_pay_method: Option<String>,
     pub refund_wallet_id: Option<String>,
     pub refunded_at: Option<i64>,
+    /// Cancellation refund provenance (`0063`): where a cancelled ticket's
+    /// refund actually went, when the operator stated it. `None` on
+    /// historical cancellations — no destination is invented for them.
+    pub cancellation_refund_minor: Option<i64>,
+    pub cancellation_refund_pay_method: Option<String>,
+    pub cancellation_refund_wallet_id: Option<String>,
+    pub cancellation_refunded_at: Option<i64>,
+    pub cancellation_refunded_by: Option<String>,
     /// Expected/used/removed part lines (`0062`); empty on legacy tickets.
     /// `price_minor` inside is `None` when the caller may not view cost.
     pub part_lines: Vec<RepairPartLine>,

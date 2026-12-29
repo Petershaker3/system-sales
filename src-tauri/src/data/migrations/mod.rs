@@ -282,3 +282,11 @@ pub const SUPPLIER_PAYMENTS_RECEIVING_REQUESTS: &str =
 /// lines (`repair_part_lines`). Additive only; historical tickets and money
 /// are untouched and legacy part fields keep their meaning.
 pub const REPAIRS_REDESIGN: &str = include_str!("0062_repairs_redesign.sql");
+
+/// `0063`: cancellation refund provenance — where a cancelled ticket's
+/// refund actually went (`cancellation_refund_*` on `repairs`), so wallet,
+/// drawer and period figures follow the recorded destination instead of
+/// assuming the money returned to its source. Additive only; historical
+/// cancellations keep NULL and read exactly as before.
+pub const REPAIR_CANCELLATION_REFUND_PROVENANCE: &str =
+    include_str!("0063_repair_cancellation_refund_provenance.sql");

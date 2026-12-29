@@ -15,7 +15,8 @@ use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore
 use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session, users};
 use mobile_shop_system_lib::services::inventory::stock as inventory;
 use mobile_shop_system_lib::services::repair::{
-    self as repair_service, CreateRepairInput, DeliverRepairInput, UpdateRepairStatusInput,
+    self as repair_service, CreateRepairInput, CustomerApprovalInput, DeliverRepairInput,
+    UpdateRepairStatusInput,
 };
 use mobile_shop_system_lib::services::sales::{self as sales, SaleLineWithUnitInput};
 use mobile_shop_system_lib::services::shift as shift_service;
@@ -152,7 +153,7 @@ async fn hardware_and_software_repairs_track_kanban_stages_and_separate_money_bu
     let hw1_deliv = repair_service::deliver_repair(
         &pool,
         tokens.as_ref(),
-        DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, 
+        DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None, 
             id: hw1.id.clone(),
             final_price_minor: 3200_00,
             parts_cost_minor: Some(2100_00),
@@ -410,7 +411,7 @@ async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shif
     repair_service::deliver_repair(
         &pool,
         tokens.as_ref(),
-        DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, 
+        DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None, 
             id: rep.id,
             final_price_minor: 800_00,
             parts_cost_minor: Some(450_00),
@@ -638,7 +639,7 @@ async fn cash_repair_receipts_and_wholly_cash_cancellation_keep_event_shifts() {
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "phone".into(), imei: None, device_lock: None, issue: "screen".into(), accessories: None, due_label: None,
         estimated_price_minor: 200, parts_cost_minor: None, part_name: None, part_supplier: None, deposit_minor: 50, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("deposit");
-    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None,  id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "cash".into(), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
+    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None,  id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "cash".into(), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
     let receipts: Vec<(String,i64)> = sqlx::query_as("SELECT source_kind,signed_minor FROM cash_source_postings WHERE source_id=?1 ORDER BY source_kind").bind(&ticket.id).fetch_all(&pool).await.expect("receipts");
     assert_eq!(receipts, vec![("repair_delivery".into(),150),("repair_deposit".into(),50)]);
     shift_service::close_shift(&pool, tokens.as_ref(), first.shift.id.as_str(), 200, None).await.expect("close");
@@ -668,7 +669,7 @@ async fn mixed_repair_cancellation_does_not_invent_a_cash_payout() {
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "phone".into(), imei: None, device_lock: None, issue: "screen".into(), accessories: None, due_label: None,
         estimated_price_minor: 200, parts_cost_minor: None, part_name: None, part_supplier: None, deposit_minor: 50, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("deposit");
-    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None,  id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "vf".into(), pay_wallet_id: Some("vf".into()), technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
+    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None,  id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "vf".into(), pay_wallet_id: Some("vf".into()), technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
     owner_approves(&pool, tokens.as_ref()).await;
     sqlx::query("CREATE TRIGGER reject_uncertain_refund BEFORE INSERT ON uncertain_repair_refunds BEGIN SELECT RAISE(ABORT,'test'); END").execute(&pool).await.expect("inject failure");
     assert!(repair_service::cancel_repair_with_cash_confirmation(&pool, tokens.as_ref(), &ticket.id, None, true).await.is_err());
@@ -794,7 +795,8 @@ async fn repair_part_issue_retry_is_idempotent_and_imei_or_legacy_items_are_bloc
         estimated_price_minor: None, parts_cost_minor: None, part_name: None,
         part_supplier: None, note: None,
     }).await.expect("ready for delivery");
-    let delivered = repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, 
+    // Final above the (zero) quote: the customer's approval rides along.
+    let delivered = repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: Some(CustomerApprovalInput { approved_price_minor: 120_000, approval_method: "in_shop".into() }),
         id: ticket.id.clone(), final_price_minor: 120_000, parts_cost_minor: None,
         pay_method: "cash".into(), pay_wallet_id: None, technician_name: None,
         warranty_days: None, note: None,
@@ -890,7 +892,7 @@ async fn undated_cancellation_is_excluded_until_owner_records_its_date() {
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "fixture phone".into(), imei: None, device_lock: None, issue: "fixture issue".into(), accessories: None, due_label: None,
         estimated_price_minor: 200, parts_cost_minor: Some(50), part_name: None, part_supplier: None, deposit_minor: 0, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("synthetic delivered ticket intake");
-    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, 
+    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None, 
         id: delivered.id.clone(), final_price_minor: 200, parts_cost_minor: Some(50), pay_method: "cash".into(), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None,
     }).await.expect("synthetic delivered ticket");
 

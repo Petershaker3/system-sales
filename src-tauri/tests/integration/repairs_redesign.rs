@@ -10,10 +10,11 @@ use mobile_shop_system_lib::domain::identity::{Role, UserId};
 use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
 use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session, users};
 use mobile_shop_system_lib::services::repair::{
-    self as repair_service, CreateRepairInput, CustomerApprovalInput, DeliverRepairInput,
-    ExpectedPartInput, PartLineConfirmation, PartLinePatch, UpdateRepairInput,
-    UpdateRepairStatusInput,
+    self as repair_service, CancelRepairInput, CreateRepairInput, CustomerApprovalInput,
+    DeliverRepairInput, ExpectedPartInput, PartLineConfirmation, PartLinePatch,
+    UpdateRepairInput, UpdateRepairStatusInput,
 };
+use mobile_shop_system_lib::services::shift as shift_service;
 use mobile_shop_system_lib::services::wallet as wallet_service;
 use sqlx::SqlitePool;
 
@@ -123,6 +124,7 @@ fn deliver(id: &str, final_price_minor: i64) -> DeliverRepairInput {
         refund_pay_method: None,
         refund_wallet_id: None,
         confirm_part_lines: None,
+        customer_approval: None,
     }
 }
 
@@ -187,7 +189,7 @@ async fn historical_tickets_upgrade_with_identical_money() {
     .expect("before snapshot");
     pool.close().await;
 
-    let upgraded = db::open(&path).await.expect("upgrade through 0062");
+    let upgraded = db::open(&path).await.expect("upgrade through 0063");
     let after: Vec<(String, i64, i64, i64, i64, String, String, String)> = sqlx::query_as(
         "SELECT id, estimated_price_minor, final_price_minor, parts_cost_minor,
                 deposit_minor, status, part_name, due_label
@@ -223,7 +225,7 @@ async fn historical_tickets_upgrade_with_identical_money() {
         .fetch_all(&upgraded)
         .await
         .expect("ledger");
-    assert_eq!(ledger, (1..=62).collect::<Vec<i64>>());
+    assert_eq!(ledger, (1..=63).collect::<Vec<i64>>());
 }
 
 #[tokio::test]
@@ -305,6 +307,8 @@ async fn expected_part_costs_nothing_until_confirmed_used() {
         line_id: ticket2.part_lines[0].id.clone(),
         state: "removed".into(),
     }]);
+    // Confirming inside delivery needs the owner's PIN, like standalone.
+    shop.owner_approves().await;
     let delivered2 = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), delivery)
         .await
         .expect("deliver with removed line");
@@ -837,4 +841,627 @@ async fn deposit_edit_records_adjustment_and_closed_ticket_refuses_money() {
     .await
     .expect("simple edit on delivered ticket");
     assert_eq!(noted.note, "العميل استلم");
+}
+
+#[tokio::test]
+async fn delivery_above_quote_needs_customer_approval_recorded_atomically() {
+    let shop = shop().await;
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), base_create())
+        .await
+        .expect("create quoted 1000");
+
+    shop.login_seller().await;
+    let refused = repair_service::deliver_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        deliver(&ticket.id, 1200_00),
+    )
+    .await
+    .expect_err("seller delivering above the quote without approval refused");
+    assert_eq!(refused.code(), "REPAIR_CUSTOMER_APPROVAL_REQUIRED");
+
+    // An approval below the final price does not cover it.
+    let mut insufficient = deliver(&ticket.id, 1200_00);
+    insufficient.customer_approval = Some(CustomerApprovalInput {
+        approved_price_minor: 1100_00,
+        approval_method: "call".into(),
+    });
+    let refused = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), insufficient)
+        .await
+        .expect_err("approval below final refused");
+    assert_eq!(refused.code(), "REPAIR_CUSTOMER_APPROVAL_REQUIRED");
+
+    let overview = repair_service::repairs_overview(&shop.pool, shop.tokens.as_ref(), None, None)
+        .await
+        .expect("overview");
+    let stored = overview.tickets.iter().find(|t| t.id == ticket.id).expect("ticket");
+    assert_ne!(stored.status, "delivered", "refusals delivered nothing");
+    assert_eq!(stored.approved_price_minor, None, "refusals recorded no approval");
+
+    let mut approved = deliver(&ticket.id, 1200_00);
+    approved.customer_approval = Some(CustomerApprovalInput {
+        approved_price_minor: 1200_00,
+        approval_method: "whatsapp".into(),
+    });
+    let delivered = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), approved)
+        .await
+        .expect("deliver with customer approval");
+    assert_eq!(delivered.status, "delivered");
+    assert_eq!(delivered.final_price_minor, 1200_00);
+    assert_eq!(delivered.approved_price_minor, Some(1200_00));
+    assert_eq!(delivered.approval_method.as_deref(), Some("whatsapp"));
+    assert!(delivered.approved_at.is_some());
+    assert_eq!(
+        delivered.approved_by.as_deref(),
+        Some(shop.seller.as_str().as_str()),
+        "the operator who recorded the approval is named"
+    );
+    assert_eq!(delivered.original_estimated_price_minor, Some(1000_00));
+}
+
+#[tokio::test]
+async fn part_confirmation_via_delivery_needs_owner_pin() {
+    let shop = shop().await;
+    let mut input = base_create();
+    input.expected_part = Some(ExpectedPartInput {
+        part_name: "شاشة A16".into(),
+        price_minor: 500_00,
+        supplier_id: None,
+        supplier_name: None,
+    });
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), input)
+        .await
+        .expect("create with expected part");
+    let line_id = ticket.part_lines[0].id.clone();
+
+    shop.login_seller().await;
+    let mut delivery = deliver(&ticket.id, 1000_00);
+    delivery.confirm_part_lines = Some(vec![PartLineConfirmation {
+        line_id: line_id.clone(),
+        state: "used".into(),
+    }]);
+    let refused = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), delivery.clone())
+        .await
+        .expect_err("seller confirming parts via delivery without PIN refused");
+    assert_eq!(refused.code(), "OWNER_APPROVAL_REQUIRED");
+
+    let overview = repair_service::repairs_overview(&shop.pool, shop.tokens.as_ref(), None, None)
+        .await
+        .expect("overview");
+    let stored = overview.tickets.iter().find(|t| t.id == ticket.id).expect("ticket");
+    assert_ne!(stored.status, "delivered", "refusal delivered nothing");
+    assert_eq!(stored.part_lines[0].state, "expected", "refusal confirmed nothing");
+
+    shop.owner_approves().await;
+    let delivered = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), delivery)
+        .await
+        .expect("owner-approved confirmation via delivery");
+    assert_eq!(delivered.status, "delivered");
+    assert_eq!(delivered.part_lines[0].state, "used");
+    assert_eq!(delivered.parts_cost_minor, None, "cost masked for the seller");
+    shop.login_manager().await;
+    let overview = repair_service::repairs_overview(&shop.pool, shop.tokens.as_ref(), None, None)
+        .await
+        .expect("manager overview");
+    let stored = overview.tickets.iter().find(|t| t.id == ticket.id).expect("ticket");
+    assert_eq!(stored.parts_cost_minor, Some(500_00), "confirmed cost counts once");
+}
+
+#[tokio::test]
+async fn deposit_correction_is_dated_in_its_own_period() {
+    let shop = shop().await;
+    let mut input = base_create();
+    input.deposit_minor = 500_00;
+    input.technician_name = Some("حسن".into());
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), input)
+        .await
+        .expect("create with cash deposit");
+    // Intake was two days ago; the correction happens today.
+    let created_at = ticket.created_at - 2 * 86_400_000;
+    sqlx::query("UPDATE repairs SET created_at = ?1 WHERE id = ?2")
+        .bind(created_at)
+        .bind(&ticket.id)
+        .execute(&shop.pool)
+        .await
+        .expect("backdate intake");
+
+    shop.owner_approves().await;
+    repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            deposit_minor: Some(650_00),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("deposit correction with PIN");
+    let adjusted_at: i64 = sqlx::query_scalar(
+        "SELECT occurred_at FROM repair_money_adjustments WHERE repair_id = ?1",
+    )
+    .bind(&ticket.id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("adjustment time");
+
+    // The historical intake day keeps the original 500 exactly.
+    let intake_day = repair_service::repairs_overview(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        Some(created_at),
+        Some(created_at),
+    )
+    .await
+    .expect("intake period");
+    assert_eq!(intake_day.hardware.deposit_collected_minor, 500_00);
+    assert_eq!(intake_day.hardware.total_revenue_minor, 500_00);
+    assert_eq!(intake_day.hardware.cash_collected_minor, 500_00);
+    assert_eq!(intake_day.hardware.net_profit_minor, Some(500_00));
+    let tech = intake_day
+        .technicians
+        .iter()
+        .find(|t| t.technician_name == "حسن")
+        .expect("technician on intake day");
+    assert_eq!(tech.total_revenue_minor, 500_00);
+
+    // The correction day carries the signed +150 only.
+    let correction_day = repair_service::repairs_overview(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        Some(adjusted_at),
+        Some(adjusted_at),
+    )
+    .await
+    .expect("correction period");
+    assert_eq!(correction_day.hardware.deposit_collected_minor, 150_00);
+    assert_eq!(correction_day.hardware.total_revenue_minor, 150_00);
+    assert_eq!(correction_day.hardware.cash_collected_minor, 150_00);
+    assert_eq!(correction_day.hardware.net_profit_minor, Some(150_00));
+    assert_eq!(correction_day.hardware.recorded_profit_minor, Some(150_00));
+    let tech = correction_day
+        .technicians
+        .iter()
+        .find(|t| t.technician_name == "حسن")
+        .expect("technician on correction day");
+    assert_eq!(tech.total_revenue_minor, 150_00);
+    assert_eq!(tech.net_profit_minor, Some(150_00));
+
+    // All periods together still sum to the current deposit.
+    let all = repair_service::repairs_overview(&shop.pool, shop.tokens.as_ref(), None, None)
+        .await
+        .expect("all time");
+    assert_eq!(all.hardware.deposit_collected_minor, 650_00);
+    assert_eq!(all.hardware.total_revenue_minor, 650_00);
+}
+
+#[tokio::test]
+async fn deposit_method_change_is_dated_and_shift_totals_stay_exact() {
+    let shop = shop().await;
+    let vf_before = wallet_balance(&shop, "vf").await;
+    let mut input = base_create();
+    input.deposit_minor = 500_00;
+    input.pay_method = Some("vf".into());
+    input.pay_wallet_id = Some("vf".into());
+    input.technician_name = Some("حسن".into());
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), input)
+        .await
+        .expect("create with Vodafone deposit");
+    let created_at = ticket.created_at - 2 * 86_400_000;
+    sqlx::query("UPDATE repairs SET created_at = ?1 WHERE id = ?2")
+        .bind(created_at)
+        .bind(&ticket.id)
+        .execute(&shop.pool)
+        .await
+        .expect("backdate intake");
+    assert_eq!(wallet_balance(&shop, "vf").await - vf_before, 500_00);
+
+    // The correction happens inside today's shift: it was cash all along.
+    shift_service::open_shift(&shop.pool, shop.tokens.as_ref(), 0)
+        .await
+        .expect("open shift");
+    shop.owner_approves().await;
+    repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            deposit_pay_method: Some("cash".into()),
+            deposit_wallet_id: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("method correction with PIN");
+    assert_eq!(
+        wallet_balance(&shop, "vf").await - vf_before,
+        0,
+        "the deposit no longer sits in the wallet"
+    );
+    let adjusted_at: i64 = sqlx::query_scalar(
+        "SELECT MAX(occurred_at) FROM repair_money_adjustments WHERE repair_id = ?1",
+    )
+    .bind(&ticket.id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("adjustment time");
+
+    // Intake day: Vodafone, as it was. Correction day: -500 vf, +500 cash.
+    let intake_day = repair_service::repairs_overview(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        Some(created_at),
+        Some(created_at),
+    )
+    .await
+    .expect("intake period");
+    assert_eq!(intake_day.hardware.deposit_collected_minor, 500_00);
+    assert_eq!(intake_day.hardware.vf_collected_minor, 500_00);
+    assert_eq!(intake_day.hardware.cash_collected_minor, 0);
+    let correction_day = repair_service::repairs_overview(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        Some(adjusted_at),
+        Some(adjusted_at),
+    )
+    .await
+    .expect("correction period");
+    assert_eq!(correction_day.hardware.deposit_collected_minor, 0);
+    assert_eq!(correction_day.hardware.total_revenue_minor, 0);
+    assert_eq!(correction_day.hardware.vf_collected_minor, -500_00);
+    assert_eq!(correction_day.hardware.cash_collected_minor, 500_00);
+    assert_eq!(correction_day.hardware.net_profit_minor, Some(0));
+    let tech = correction_day
+        .technicians
+        .iter()
+        .find(|t| t.technician_name == "حسن")
+        .expect("technician on correction day");
+    assert_eq!(tech.total_revenue_minor, 0, "method move is revenue-neutral");
+
+    // Today's drawer holds the corrected cash exactly once.
+    let totals = shift_service::current_shift_summary(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("shift summary")
+        .open_shift
+        .expect("open shift")
+        .totals;
+    assert_eq!(totals.services_cash_in_minor, 500_00);
+    assert_eq!(totals.expected_cash_minor, 500_00);
+}
+
+#[tokio::test]
+async fn deposit_correction_lands_in_its_own_shift_not_the_intake_shift() {
+    let shop = shop().await;
+    let first = shift_service::open_shift(&shop.pool, shop.tokens.as_ref(), 0)
+        .await
+        .expect("first shift");
+    let mut input = base_create();
+    input.deposit_minor = 500_00;
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), input)
+        .await
+        .expect("cash deposit in first shift");
+    shift_service::close_shift(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        first.shift.id.as_str(),
+        500_00,
+        None,
+    )
+    .await
+    .expect("close first shift");
+    shift_service::open_shift(&shop.pool, shop.tokens.as_ref(), 500_00)
+        .await
+        .expect("second shift");
+
+    shop.owner_approves().await;
+    repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            deposit_minor: Some(650_00),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("deposit correction in second shift");
+
+    let current = shift_service::current_shift_summary(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("shift summary")
+        .open_shift
+        .expect("open shift")
+        .totals;
+    assert_eq!(current.services_cash_in_minor, 150_00, "only the correction");
+    assert_eq!(current.expected_cash_minor, 650_00);
+
+    let mut conn = shop.pool.acquire().await.expect("connection");
+    let closed = mobile_shop_system_lib::data::repositories::shift::find_by_id(
+        &mut conn,
+        first.shift.id.as_str(),
+    )
+    .await
+    .expect("read first shift")
+    .expect("first shift exists");
+    let past = mobile_shop_system_lib::data::repositories::shift::compute_shift_totals(
+        &mut conn, &closed,
+    )
+    .await
+    .expect("first shift totals");
+    assert_eq!(past.services_cash_in_minor, 500_00, "intake shift never rewrites");
+    assert_eq!(past.expected_cash_minor, 500_00);
+}
+
+#[tokio::test]
+async fn imei_edit_is_simple_lock_edit_needs_owner_pin_and_stays_secret() {
+    let shop = shop().await;
+    let mut input = base_create();
+    input.imei = Some("356789012345670".into());
+    input.device_lock = Some("old-lock-1111".into());
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), input)
+        .await
+        .expect("create with imei and lock");
+
+    shop.login_seller().await;
+    let edited = repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            imei: Some(Some("356789012345671".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("seller IMEI edit is simple");
+    assert_eq!(edited.imei.as_deref(), Some("356789012345671"));
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE event_type = 'repair_edited'
+          ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .fetch_one(&shop.pool)
+    .await
+    .expect("imei audit");
+    let detail: serde_json::Value = serde_json::from_str(&detail).expect("audit JSON");
+    assert_eq!(detail["changes"]["imei"]["old"], "356789012345670");
+    assert_eq!(detail["changes"]["imei"]["new"], "356789012345671");
+
+    // Lock change without the owner's PIN: refused, old code intact.
+    let refused = repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            device_lock: Some(Some("new-lock-2222".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("seller lock edit without PIN refused");
+    assert_eq!(refused.code(), "OWNER_APPROVAL_REQUIRED");
+
+    shop.owner_approves().await;
+    let edited = repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            device_lock: Some(Some("new-lock-2222".into())),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("owner-approved lock edit");
+    assert_eq!(edited.device_lock, "", "the value is never returned");
+    assert!(edited.has_device_lock);
+    let detail: String = sqlx::query_scalar(
+        "SELECT detail FROM audit_events WHERE event_type = 'repair_edited'
+          AND json_extract(detail, '$.device_lock_changed') = 1
+          ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .fetch_one(&shop.pool)
+    .await
+    .expect("lock audit");
+    assert!(!detail.contains("new-lock-2222"), "audit never holds the new value");
+    assert!(!detail.contains("old-lock-1111"), "audit never holds the old value");
+    let detail: serde_json::Value = serde_json::from_str(&detail).expect("audit JSON");
+    assert_eq!(detail["changes"]["device_lock_changed"], true);
+    assert_eq!(
+        detail["approved_by"].as_str(),
+        Some(shop.manager.as_str().as_str())
+    );
+
+    shop.login_manager().await;
+    let revealed = repair_service::reveal_repair_lock(&shop.pool, shop.tokens.as_ref(), &ticket.id)
+        .await
+        .expect("manager reveal");
+    assert_eq!(revealed, "new-lock-2222");
+
+    // Clearing both: IMEI simple, lock still PIN-gated.
+    let cleared = repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            imei: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("clear imei");
+    assert_eq!(cleared.imei, None);
+    shop.owner_approves().await;
+    let cleared = repair_service::update_repair(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        UpdateRepairInput {
+            id: ticket.id.clone(),
+            device_lock: Some(None),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("clear lock with PIN");
+    assert!(!cleared.has_device_lock);
+}
+
+#[tokio::test]
+async fn cancellation_vodafone_deposit_refunded_cash_keeps_wallet_and_leaves_drawer() {
+    let shop = shop().await;
+    let vf_before = wallet_balance(&shop, "vf").await;
+    let mut input = base_create();
+    input.deposit_minor = 800_00;
+    input.pay_method = Some("vf".into());
+    input.pay_wallet_id = Some("vf".into());
+    input.technician_name = Some("حسن".into());
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), input)
+        .await
+        .expect("create with Vodafone deposit");
+    assert_eq!(wallet_balance(&shop, "vf").await - vf_before, 800_00);
+
+    shift_service::open_shift(&shop.pool, shop.tokens.as_ref(), 1000_00)
+        .await
+        .expect("open shift");
+    shop.owner_approves().await;
+    let cancelled = repair_service::cancel_repair_with_refund_destination(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        CancelRepairInput {
+            id: ticket.id.clone(),
+            note: None,
+            cash_payout_confirmed: false,
+            refund_pay_method: Some("cash".into()),
+            refund_wallet_id: None,
+        },
+    )
+    .await
+    .expect("cancel refunded in cash");
+    assert_eq!(cancelled.status, "cancelled");
+    assert_eq!(cancelled.cancellation_refund_minor, Some(800_00));
+    assert_eq!(cancelled.cancellation_refund_pay_method.as_deref(), Some("cash"));
+    assert_eq!(cancelled.cancellation_refund_wallet_id, None);
+    assert!(cancelled.cancellation_refunded_at.is_some());
+
+    assert_eq!(
+        wallet_balance(&shop, "vf").await - vf_before,
+        800_00,
+        "the money stayed in the wallet"
+    );
+    let posting: i64 = sqlx::query_scalar(
+        "SELECT signed_minor FROM cash_source_postings
+          WHERE source_kind = 'repair_cash_refund' AND source_id = ?1",
+    )
+    .bind(&ticket.id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("cash refund posting");
+    assert_eq!(posting, -800_00, "the drawer paid it out");
+    let uncertain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM uncertain_repair_refunds WHERE repair_id = ?1",
+    )
+    .bind(&ticket.id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("uncertain count");
+    assert_eq!(uncertain, 0, "a recorded destination is never uncertain");
+
+    let totals = shift_service::current_shift_summary(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("shift summary")
+        .open_shift
+        .expect("open shift")
+        .totals;
+    assert_eq!(totals.expected_cash_minor, 200_00, "1000 opening - 800 refund");
+
+    let overview = repair_service::repairs_overview(&shop.pool, shop.tokens.as_ref(), None, None)
+        .await
+        .expect("overview");
+    assert_eq!(overview.hardware.total_revenue_minor, 0);
+    assert_eq!(overview.hardware.vf_collected_minor, 800_00);
+    assert_eq!(overview.hardware.cash_collected_minor, -800_00);
+    assert_eq!(overview.hardware.verified_refund_minor, 800_00);
+    assert_eq!(overview.hardware.unresolved_refund_count, 0);
+}
+
+#[tokio::test]
+async fn cancellation_vodafone_deposit_refunded_to_wallet_leaves_wallet() {
+    let shop = shop().await;
+    let vf_before = wallet_balance(&shop, "vf").await;
+    let mut input = base_create();
+    input.deposit_minor = 600_00;
+    input.pay_method = Some("vf".into());
+    input.pay_wallet_id = Some("vf".into());
+    let ticket = repair_service::create_repair(&shop.pool, shop.tokens.as_ref(), input)
+        .await
+        .expect("create with Vodafone deposit");
+    assert_eq!(wallet_balance(&shop, "vf").await - vf_before, 600_00);
+
+    shop.owner_approves().await;
+    let cancelled = repair_service::cancel_repair_with_refund_destination(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        CancelRepairInput {
+            id: ticket.id.clone(),
+            note: None,
+            cash_payout_confirmed: false,
+            refund_pay_method: Some("vf".into()),
+            refund_wallet_id: Some("vf".into()),
+        },
+    )
+    .await
+    .expect("cancel refunded to wallet");
+    assert_eq!(cancelled.cancellation_refund_minor, Some(600_00));
+    assert_eq!(cancelled.cancellation_refund_pay_method.as_deref(), Some("vf"));
+    assert_eq!(cancelled.cancellation_refund_wallet_id.as_deref(), Some("vf"));
+
+    assert_eq!(
+        wallet_balance(&shop, "vf").await - vf_before,
+        0,
+        "the refund left the wallet"
+    );
+    let postings: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM cash_source_postings WHERE source_id = ?1",
+    )
+    .bind(&ticket.id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("cash postings");
+    assert_eq!(postings, 0, "no drawer cash moved");
+    let uncertain: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM uncertain_repair_refunds WHERE repair_id = ?1",
+    )
+    .bind(&ticket.id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("uncertain count");
+    assert_eq!(uncertain, 0);
+
+    // Wallet period stats follow the same dated destination.
+    let overview = wallet_service::wallets_overview(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        0,
+        0,
+        i64::MAX,
+        None,
+        50,
+    )
+    .await
+    .expect("wallets overview");
+    let vf = overview
+        .wallets
+        .iter()
+        .find(|s| s.wallet.id.as_str() == "vf")
+        .expect("vf wallet");
+    assert_eq!(vf.period.sales_in_minor, 0, "+600 deposit -600 refund");
+    assert_eq!(vf.balance_minor, vf_before);
+
+    let overview = repair_service::repairs_overview(&shop.pool, shop.tokens.as_ref(), None, None)
+        .await
+        .expect("overview");
+    assert_eq!(overview.hardware.total_revenue_minor, 0);
+    assert_eq!(overview.hardware.vf_collected_minor, 0);
+    assert_eq!(overview.hardware.cash_collected_minor, 0);
+    assert_eq!(overview.hardware.verified_refund_minor, 600_00);
+    assert_eq!(overview.hardware.unresolved_refund_count, 0);
 }
