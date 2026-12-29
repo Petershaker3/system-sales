@@ -1894,6 +1894,7 @@ async fn stock_count_session_refuses_a_sale_during_counting_and_links_movements_
     owner_approves(&shop).await;
     let stale = vec![inventory::StockCountSessionItem {
         expected_quantity: Some(5),
+        expected_movement_count: None,
         item: inventory::StockCountItemInput {
             product_id: product_id.clone(),
             counted_quantity: 4,
@@ -1932,6 +1933,7 @@ async fn stock_count_session_refuses_a_sale_during_counting_and_links_movements_
     // the same approval now approves, and the movement carries the session.
     let recounted = vec![inventory::StockCountSessionItem {
         expected_quantity: Some(4),
+        expected_movement_count: None,
         item: inventory::StockCountItemInput {
             product_id: product_id.clone(),
             counted_quantity: 3,
@@ -1980,4 +1982,130 @@ async fn stock_count_session_refuses_a_sale_during_counting_and_links_movements_
     .await
     .expect("audit session");
     assert_eq!(audit_session.as_deref(), Some("SC-20261229-AB12"));
+}
+
+#[tokio::test]
+async fn stock_count_conflict_refuses_instead_of_clamping_and_aba_movements_refuse() {
+    let shop = shop().await;
+    let phone_id = create_phone_product(&shop, "Galaxy A54", 1_200_000).await;
+    // 10 on hand, 5 registered by IMEI, 5 by count.
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        10,
+        100_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[
+            IMEI_1.to_string(),
+            IMEI_2.to_string(),
+            IMEI_3.to_string(),
+            "351000000000018".to_string(),
+            "353000000000019".to_string(),
+        ],
+    )
+    .await
+    .expect("receive ten, five registered");
+    let missing_ids: Vec<String> = inventory::list_all_units_in_stock(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("units")
+        .into_iter()
+        .filter(|u| u.product_id == phone_id)
+        .map(|u| u.id)
+        .collect();
+    assert_eq!(missing_ids.len(), 5);
+
+    owner_approves(&shop).await;
+    // Counted 9 by hand, none of the 5 registered scanned: conflict.
+    // The old settlement clamped to 5 and recorded shortage 5 while the
+    // summary showed shortage 1.
+    for counted in [9_i64, 12] {
+        let refused = inventory::reconcile_stock_count_session(
+            &shop.pool,
+            shop.tokens.as_ref(),
+            "جرد دوري للمخزن",
+            Some("SC-20261229-CD34"),
+            None,
+            &[inventory::StockCountSessionItem {
+                expected_quantity: Some(10),
+                expected_movement_count: None,
+                item: inventory::StockCountItemInput {
+                    product_id: phone_id.clone(),
+                    counted_quantity: counted,
+                    missing_unit_ids: missing_ids.clone(),
+                    unit_cost_minor: None,
+                },
+            }],
+        )
+        .await
+        .expect_err("manual/IMEI conflict must refuse");
+        assert_eq!(refused.code(), "STOCK_COUNT_MANUAL_IMEI_CONFLICT");
+    }
+    let quantity: i64 = sqlx::query_scalar(
+        "SELECT quantity FROM stock_levels WHERE product_id = ?1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("quantity after conflict refusals");
+    assert_eq!(quantity, 10, "nothing was clamped or written");
+
+    // ABA: sale + receipt during counting returns the balance to the frozen
+    // figure, but the movement count moved — approval must still refuse.
+    let accessory_id = create_accessory_product(&shop, "كابل جرد", 20_000).await;
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &accessory_id,
+        5,
+        10_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive five cables");
+    let snapshot = pos::read(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("catalog snapshot")
+        .products
+        .into_iter()
+        .find(|p| p.id == accessory_id)
+        .expect("cable row")
+        .movement_count;
+    inventory::remove(&shop.pool, shop.tokens.as_ref(), &accessory_id, 1)
+        .await
+        .expect("sale during counting");
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &accessory_id,
+        1,
+        10_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("return during counting");
+    let refused = inventory::reconcile_stock_count_session(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "جرد دوري للمخزن",
+        Some("SC-20261229-CD34"),
+        None,
+        &[inventory::StockCountSessionItem {
+            expected_quantity: Some(5),
+            expected_movement_count: Some(snapshot),
+            item: inventory::StockCountItemInput {
+                product_id: accessory_id.clone(),
+                counted_quantity: 4,
+                missing_unit_ids: vec![],
+                unit_cost_minor: None,
+            },
+        }],
+    )
+    .await
+    .expect_err("ABA movements must refuse");
+    assert_eq!(refused.code(), "STOCK_COUNT_CHANGED_DURING_COUNT");
 }

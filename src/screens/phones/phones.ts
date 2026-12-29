@@ -11,6 +11,7 @@
 // screen.
 
 import { normalize } from '../../ui/arabic.ts';
+import { toLatinDigits } from '../../ui/format.ts';
 
 /** The part of a registered device this section needs (`api/inventory.ts`). */
 export interface PhoneUnitLike {
@@ -40,6 +41,8 @@ export interface PhoneProductLike {
    * — so the model's shelf is `registered + unregistered`, never just the units.
    */
   readonly onHand?: number;
+  /** Authoritative shelf cost (`stock_levels.total_cost_minor`), manager only. */
+  readonly totalCostMinor?: number | null;
   /** `serial_optional` / `serial_required` for anything sold by IMEI (`ADR-019`). */
   readonly tracking?: string;
   /** `keypad` («زراير») or `touch` («سمارت») from the phone's own record. */
@@ -62,8 +65,10 @@ export interface PhoneModelRow {
   readonly unregistered: number;
   readonly usedCount: number;
   readonly newCount: number;
-  /** What the shelf cost, summed from each handset's own cost. */
+  /** What the shelf cost: the authoritative stock total when loaded. */
   readonly costMinor: number;
+  /** Sum of registered handsets' own costs (per-IMEI detail). */
+  readonly registeredCostMinor: number;
   /** What the shelf is expected to bring at the catalogue price (`null` with no price). */
   readonly saleMinor: number | null;
   /** Average cost per handset, rounded down to the piastre; zero when none is held. */
@@ -132,6 +137,7 @@ export function buildPhoneModels(
       usedCount: 0,
       newCount: 0,
       costMinor: 0,
+      registeredCostMinor: 0,
       saleMinor: 0,
       avgCostMinor: 0,
       newestAt: 0,
@@ -155,6 +161,7 @@ export function buildPhoneModels(
       usedCount: 0,
       newCount: 0,
       costMinor: 0,
+      registeredCostMinor: 0,
       saleMinor: 0,
       avgCostMinor: 0,
       newestAt: 0,
@@ -172,6 +179,7 @@ export function buildPhoneModels(
       usedCount: row.usedCount + (used ? 1 : 0),
       newCount: row.newCount + (used ? 0 : 1),
       costMinor: row.costMinor + cost,
+      registeredCostMinor: row.registeredCostMinor + cost,
       newestAt: Math.max(row.newestAt, unit.createdAt),
       oldestAt:
         unit.createdAt > 0 && (row.oldestAt === 0 || unit.createdAt < row.oldestAt)
@@ -182,10 +190,18 @@ export function buildPhoneModels(
 
   return [...rows.values()]
     .map(({ registered, ...row }) => {
-      const onHand = byId.get(row.productId)?.onHand ?? registered;
+      const product = byId.get(row.productId);
+      const onHand = product?.onHand ?? registered;
       const available = Math.max(registered, onHand);
+      // Authoritative total includes unregistered handsets received by
+      // quantity; the registered sum alone under-reported purchase value.
+      const costMinor =
+        product?.totalCostMinor !== null && product?.totalCostMinor !== undefined
+          ? product.totalCostMinor
+          : row.registeredCostMinor;
       return {
         ...row,
+        costMinor,
         available,
         unregistered: available - registered,
         // What the shelf would bring: every handset on it, at the catalogue price.
@@ -195,7 +211,16 @@ export function buildPhoneModels(
         // The average is over the handsets whose cost is known — an unregistered
         // one has no cost figure anywhere, and inventing one would put a made-up
         // number in the owner's shelf value.
-        avgCostMinor: registered === 0 ? 0 : Math.floor(row.costMinor / registered),
+        // With the authoritative total the average covers every handset;
+        // without it, only the registered ones whose cost is known.
+        avgCostMinor:
+          product?.totalCostMinor !== null && product?.totalCostMinor !== undefined
+            ? available === 0
+              ? 0
+              : Math.floor(costMinor / available)
+            : registered === 0
+              ? 0
+              : Math.floor(row.registeredCostMinor / registered),
       };
     })
     .sort((a, b) => {
@@ -210,17 +235,17 @@ export function buildPhoneModels(
  * middle of some other IMEI is not a match: it names no device.
  */
 export function imeiMatches(query: string, imei: string, imei2?: string | null): boolean {
-  const digits = query.replace(/\D/g, '');
+  const digits = toLatinDigits(query).replace(/\D/g, '');
   if (digits.length < 4) return false;
   return [imei, imei2 ?? ''].some((value) => {
-    const clean = value.replace(/\D/g, '');
+    const clean = toLatinDigits(value).replace(/\D/g, '');
     return clean !== '' && (clean === digits || clean.endsWith(digits));
   });
 }
 
 /** Is what was typed an IMEI search (digits only, at least the last four)? */
 export function isImeiQuery(query: string): boolean {
-  const trimmed = query.trim();
+  const trimmed = toLatinDigits(query.trim());
   return trimmed !== '' && /^[\d\s-]+$/.test(trimmed) && trimmed.replace(/\D/g, '').length >= 4;
 }
 
@@ -346,7 +371,13 @@ export function buildShelfCards(
     if (mine.length === 0 && unregistered === 0) continue;
 
     const count = mine.length + unregistered;
-    const costMinor = mine.reduce((sum, h) => sum + h.costMinor, 0);
+    const registeredKindCost = mine.reduce((sum, h) => sum + h.costMinor, 0);
+    // The unregistered remainder of the authoritative total sits on the
+    // shelf that holds the unregistered stock, so new+used still sum to
+    // the model's purchase value exactly once.
+    const remainder =
+      modelKind(model) === kind ? model.costMinor - model.registeredCostMinor : 0;
+    const costMinor = registeredKindCost + remainder;
     const brand =
       mine[0]?.brand ?? handsets.find((h) => h.productId === model.productId)?.brand ?? '';
 
@@ -361,7 +392,14 @@ export function buildShelfCards(
       count,
       costMinor,
       saleMinor: model.salePriceMinor === null ? null : model.salePriceMinor * count,
-      avgCostMinor: mine.length === 0 ? 0 : Math.floor(costMinor / mine.length),
+      avgCostMinor:
+        remainder !== 0
+          ? count === 0
+            ? 0
+            : Math.floor(costMinor / count)
+          : mine.length === 0
+            ? 0
+            : Math.floor(registeredKindCost / mine.length),
       registered: mine.length,
       oldestAt: mine.reduce(
         (oldest, h) => (h.createdAt > 0 && (oldest === 0 || h.createdAt < oldest) ? h.createdAt : oldest),

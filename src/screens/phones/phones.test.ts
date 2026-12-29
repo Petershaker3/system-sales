@@ -482,3 +482,27 @@ test('cost is the owner’s only; merchant and warranty say nothing when absent'
   assert.equal(warrantyText(''), null);
   assert.equal(warrantyText(undefined), null);
 });
+
+test('purchase value uses the authoritative stock total, including unregistered handsets', () => {
+  const models = buildPhoneModels(
+    [{ ...product('a', 'Galaxy A16', 925_000), onHand: 4, totalCostMinor: 2_600_000 }],
+    [unit('1', 'a', 640_000), unit('2', 'a', 660_000)],
+  );
+  assert.equal(models[0]?.costMinor, 2_600_000, 'not just the 2 registered handsets');
+  assert.equal(models[0]?.registeredCostMinor, 1_300_000);
+  assert.equal(models[0]?.avgCostMinor, 650_000);
+  const cards = buildShelfCards(models, [
+    handset({ id: '1', productId: 'a', costMinor: 640_000 }),
+    handset({ id: '2', productId: 'a', costMinor: 660_000 }),
+  ], 'new');
+  assert.equal(cards[0]?.costMinor, 2_600_000);
+  assert.equal(cards[0]?.avgCostMinor, 650_000);
+});
+
+test('Arabic digits search IMEIs by tail', () => {
+  const handsetFields = { name: 'Galaxy A16', imei: '350123456789012', color: '' };
+  assert.equal(imeiMatches('٩٠١٢', handsetFields.imei), true);
+  assert.equal(isImeiQuery('٩٠١٢'), true);
+  assert.equal(matchesPhone('٩٠١٢', handsetFields), true);
+  assert.equal(matchesPhone('٩٩٨٨', handsetFields), false);
+});

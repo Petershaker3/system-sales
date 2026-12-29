@@ -64,6 +64,8 @@ export interface StockCountRowState {
   readonly isShortage: boolean;
   readonly barcode: string | null;
   readonly isSerialized: boolean;
+  /** Stock movements for this product when the shelf was read (ABA guard). */
+  readonly movementCount?: number;
   readonly expectedQty: number;
   readonly countedQty: number;
   readonly touched: boolean;
@@ -118,6 +120,7 @@ export function createStockCountRows(
     readonly barcode: string | null;
     readonly isSerialized: boolean;
     readonly onHand: number;
+    readonly movementCount?: number | undefined;
   }[],
   units: readonly {
     readonly id: string;
@@ -164,6 +167,7 @@ export function createStockCountRows(
       isShortage: p.isShortage ?? false,
       barcode: p.barcode,
       isSerialized: p.isSerialized || hasUnits,
+      ...(p.movementCount !== undefined ? { movementCount: p.movementCount } : {}),
       expectedQty: p.onHand,
       countedQty: hasUnits ? unregQty : p.onHand,
       touched: false,
@@ -304,6 +308,27 @@ export function setRowCountedQty(
       ...row,
       countedQty: safeQty,
       touched: true,
+    };
+  });
+}
+
+/**
+ * Blank the counted quantity: back to «لسه ما اتعدّش» (untouched), never
+ * zero. Zero is a real count the operator typed; blank is no count at all,
+ * and approval must not book it as a total shortage.
+ */
+export function clearRowCountedQty(
+  rows: readonly StockCountRowState[],
+  productId: string
+): StockCountRowState[] {
+  return rows.map((row) => {
+    if (row.productId !== productId) return row;
+    const unregQty = Math.max(0, row.expectedQty - row.units.length);
+    return {
+      ...row,
+      countedQty: row.units.length > 0 ? unregQty : row.expectedQty,
+      touched: false,
+      units: row.units.map((u) => ({ ...u, scanned: false })),
     };
   });
 }
@@ -525,6 +550,15 @@ export interface StockCountDifferenceLine {
   readonly valueMinor: number | null;
 }
 
+export interface StockCountConflictLine {
+  readonly productId: string;
+  readonly name: string;
+  readonly countedQty: number;
+  readonly missingUnits: number;
+  /** Most that can physically be there while those devices are missing. */
+  readonly maxConsistentQty: number;
+}
+
 export interface StockCountSummary {
   readonly totalProducts: number;
   readonly matchedProducts: number;
@@ -545,6 +579,8 @@ export interface StockCountSummary {
   readonly surplusItems: readonly StockCountDifferenceLine[];
   /** Rows never touched and units never scanned — what «اعتبر الباقي مطابق» assumes. */
   readonly untouchedRows: number;
+  /** Manual count contradicts unscanned IMEIs: approval is blocked. */
+  readonly conflictItems: readonly StockCountConflictLine[];
 }
 
 /**
@@ -575,6 +611,7 @@ export function computeStockCountSummary(
   let valueIncomplete = false;
   const shortageItems: StockCountDifferenceLine[] = [];
   const surplusItems: StockCountDifferenceLine[] = [];
+  const conflictItems: StockCountConflictLine[] = [];
   let untouchedRows = 0;
 
   for (const row of rows) {
@@ -594,6 +631,24 @@ export function computeStockCountSummary(
       }
     }
 
+    // Manual/IMEI conflict: counted more than can be there while those
+    // registered devices are missing (e.g. counted 9 of 10, 5 registered
+    // unscanned). The old summary said shortage 1 while Rust clamped the
+    // settlement to shortage 5. Neither number is recordable until the
+    // operator scans/marks the devices or corrects the manual count, so
+    // the row is a conflict — excluded from shortage/surplus entirely.
+    const maxConsistentQty = row.expectedQty - rowMissingUnits;
+    if (rowMissingUnits > 0 && row.countedQty > maxConsistentQty) {
+      discrepancyProducts += 1;
+      conflictItems.push({
+        productId: row.productId,
+        name: row.name,
+        countedQty: row.countedQty,
+        missingUnits: rowMissingUnits,
+        maxConsistentQty,
+      });
+      continue;
+    }
     const diff = row.countedQty - row.expectedQty;
     if (diff === 0 && rowMissingUnits === 0) {
       matchedProducts += 1;
@@ -674,6 +729,7 @@ export function computeStockCountSummary(
     shortageItems,
     surplusItems,
     untouchedRows,
+    conflictItems,
   };
 }
 
@@ -698,6 +754,7 @@ export function buildReconcilePayload(
         // since (a sale/receipt during counting), instead of booking the
         // movement as a false shortage or surplus.
         expectedQuantity: row.expectedQty,
+        expectedMovementCount: row.movementCount ?? null,
         missingUnitIds,
       };
       const unitCostMinor = zeroStockSurplusCosts[row.productId];

@@ -326,6 +326,30 @@ pub async fn list_all_product_units(
         .collect())
 }
 
+/// Authoritative shelf cost per product, manager only.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StockTotalDto {
+    pub product_id: String,
+    pub quantity: i64,
+    pub total_cost_minor: Option<i64>,
+}
+
+#[tauri::command]
+pub async fn list_stock_totals(
+    ctx: Ctx<'_>,
+) -> Result<Vec<StockTotalDto>, InventoryCommandError> {
+    let totals = use_cases::list_stock_totals(&ctx.pool, ctx.tokens.as_ref()).await?;
+    Ok(totals
+        .into_iter()
+        .map(|t| StockTotalDto {
+            product_id: t.product_id,
+            quantity: t.quantity,
+            total_cost_minor: t.total_cost_minor,
+        })
+        .collect())
+}
+
 /// One product's physical count input during a Stock Count reconciliation (`ADR-034`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -334,6 +358,7 @@ pub struct StockCountItemInputDto {
     pub counted_quantity: i64,
     /// Balance frozen when counting started; approval refuses if it moved.
     pub expected_quantity: Option<i64>,
+    pub expected_movement_count: Option<i64>,
     pub missing_unit_ids: Option<Vec<String>>,
     pub unit_cost_minor: Option<i64>,
 }
@@ -364,6 +389,7 @@ pub async fn reconcile_stock_count(
         .into_iter()
         .map(|item| use_cases::StockCountSessionItem {
             expected_quantity: item.expected_quantity,
+            expected_movement_count: item.expected_movement_count,
             item: use_cases::StockCountItemInput {
                 product_id: item.product_id,
                 counted_quantity: item.counted_quantity,

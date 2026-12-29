@@ -58,6 +58,7 @@ pub struct PosProductDto {
     pub variant_order: Option<i64>,
     pub on_hand: i64,
     pub sold_recently: i64,
+    pub movement_count: i64,
 }
 
 
@@ -138,6 +139,7 @@ pub async fn pos_catalog(ctx: Ctx<'_>) -> Result<PosCatalogDto, PosCommandError>
                 variant_order: row.variant_order,
                 on_hand: row.on_hand,
                 sold_recently: row.sold_recently,
+                movement_count: row.movement_count,
             })
             .collect(),
 

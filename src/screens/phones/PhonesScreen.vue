@@ -20,7 +20,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 
 import { describeError } from '../../api/errors';
-import { listAllProductUnits, listReceipts, type ProductUnit } from '../../api/inventory';
+import { listAllProductUnits, listReceipts, listStockTotals, type ProductUnit } from '../../api/inventory';
 import { readAppearance } from '../../api/appearance';
 import { whoami, type Session } from '../../api/identity';
 import { posCatalog, type PosCatalog, type PosProduct } from '../../api/pos';
@@ -108,6 +108,8 @@ const categories = ref<PosCatalog['categories']>([]);
 const units = ref<readonly ProductUnit[]>([]);
 /** Last merchant per model, from the receiving log; absent means unnamed. */
 const merchants = ref<ReadonlyMap<string, string>>(new Map());
+/** Authoritative shelf cost per model (`stock_levels.total_cost_minor`). */
+const totalCostByProduct = ref<ReadonlyMap<string, number | null>>(new Map());
 const warrantyMonths = ref<{ new?: string | undefined; used?: string | undefined }>({});
 const now = Date.now();
 
@@ -132,6 +134,15 @@ async function load(): Promise<void> {
       warrantyMonths.value = { new: appearance.value.warrantyNew, used: appearance.value.warrantyUsed };
     }
     if (me.status === 'fulfilled') fallbackRole.value = me.value?.role ?? null;
+    if (canSeeCost.value) {
+      try {
+        const totals = await listStockTotals();
+        totalCostByProduct.value = new Map(totals.map((t) => [t.productId, t.totalCostMinor]));
+      } catch {
+        // Fall back to the registered-handset sum rather than blanking cost.
+        totalCostByProduct.value = new Map();
+      }
+    }
   } catch (err) {
     loadError.value = describeError(err);
     loadState.value = 'error';
@@ -184,6 +195,7 @@ const models = computed(() =>
       categoryId: p.categoryId,
       status: 'active',
       onHand: p.onHand,
+      totalCostMinor: totalCostByProduct.value.get(p.id) ?? null,
       tracking: p.tracking ?? 'none',
       deviceType: p.deviceType ?? null,
     })),
@@ -234,7 +246,15 @@ const brandFilter = ref<string>('all');
 const typeFilter = ref<'all' | 'touch' | 'keypad'>('all');
 const categoryFilter = ref<string>('all');
 const sortMode = ref<PhoneSort>('default');
-const sortOptions = Object.entries(PHONE_SORT_LABELS) as [PhoneSort, string][];
+const sortOptions = computed(
+  () =>
+    (Object.entries(PHONE_SORT_LABELS) as [PhoneSort, string][]).filter(
+      ([value]) => value !== 'value' || canSeeCost.value,
+    ),
+);
+watch(canSeeCost, (allowed) => {
+  if (!allowed && sortMode.value === 'value') sortMode.value = 'default';
+});
 
 /** IMEI lines are collapsed under «باقي التفاصيل» until asked (or searched). */
 const expansion = ref<PhoneExpansion>({ opened: new Set(), searchClosed: new Set() });

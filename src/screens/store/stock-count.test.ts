@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildReconcilePayload,
+  clearRowCountedQty,
   computeStockCountSummary,
   createStockCountRows,
   makeStockCountSessionId,
@@ -100,6 +101,7 @@ test('buildReconcilePayload includes a positive cost for a zero-stock surplus', 
       productId: 'p-zero',
       countedQuantity: 2,
       expectedQuantity: 0,
+      expectedMovementCount: null,
       missingUnitIds: [],
       unitCostMinor: 1_250,
     },
@@ -138,6 +140,7 @@ test('resolveScanInput matches 15-digit IMEI, prevents duplicate scan, and leave
     countedQuantity: 1,
     // Frozen at count start, so a sale during counting is caught at approval.
     expectedQuantity: 2,
+    expectedMovementCount: null,
     missingUnitIds: ['u-2'],
   });
 });
@@ -210,7 +213,7 @@ test('search-as-scope: settlement only ever comes from the scoped rows', () => {
   // from the scoped rows cannot contain it.
   const payload = buildReconcilePayload(scoped);
   assert.deepEqual(payload, [
-    { productId: 'p-c', countedQuantity: 7, expectedQuantity: 10, missingUnitIds: [] },
+    { productId: 'p-c', countedQuantity: 7, expectedQuantity: 10, expectedMovementCount: null, missingUnitIds: [] },
   ]);
   // Searching by barcode/brand works for picking the scope too.
   assert.deepEqual(searchScopeCandidates(rows, '222').map((r) => r.productId), ['p-b']);
@@ -295,4 +298,48 @@ test('session id is readable and shortages-first sorting is stable', () => {
     sortShortagesFirst(rows).map((r) => r.productId),
     ['p-b', 'p-c', 'p-a', 'p-d']
   );
+});
+
+test('manual count conflicting with unscanned IMEIs is blocked, not clamped (9 and 12 of 10, 5 registered)', () => {
+  const units = Array.from({ length: 5 }, (_, i) => ({
+    id: `u-c${i}`, productId: 'p-m', imei: `35209900176148${i}`, imei2: null,
+    color: null, unitCostMinor: 100_000,
+  }));
+  const base = createStockCountRows(
+    [{ id: 'p-m', name: 'موديل', categoryId: null, categoryLabel: 'موبايلات', barcode: null, isSerialized: true, onHand: 10, movementCount: 7 }],
+    units,
+  );
+  // Counted 9 by hand, none of the 5 registered scanned: the old summary
+  // said shortage 1 while Rust recorded shortage 5 (clamped to 10-5).
+  const nine = setRowCountedQty(base, 'p-m', 9);
+  const s9 = computeStockCountSummary(nine);
+  assert.equal(s9.conflictItems.length, 1);
+  assert.equal(s9.conflictItems[0]?.maxConsistentQty, 5);
+  assert.equal(s9.shortageQtyTotal, 0, 'a conflict is not a recordable shortage');
+  // Counted 12 marks every unit scanned in the UI, so no conflict remains
+  // and the surplus is exactly 2 — summary and settlement agree.
+  const twelve = setRowCountedQty(base, 'p-m', 12);
+  const s12 = computeStockCountSummary(twelve);
+  assert.equal(s12.conflictItems.length, 0);
+  assert.equal(s12.surplusQtyTotal, 2);
+  // Consistent manual count at the ceiling: shortage is the 5 missing.
+  const five = setRowCountedQty(base, 'p-m', 5);
+  assert.equal(computeStockCountSummary(five).shortageQtyTotal, 5);
+  // Payload carries the movement snapshot for ABA detection.
+  assert.equal(buildReconcilePayload(five)[0]?.expectedMovementCount, 7);
+});
+
+test('branded accessory is by-count, not IMEI scope; blank count is uncounted, not zero', () => {
+  const rows = createStockCountRows(
+    [{ id: 'p-acc', name: 'جراب سامسونج', categoryId: null, categoryLabel: 'جرابات', brandId: 'b-samsung', brandLabel: 'Samsung', barcode: '999', isSerialized: false, onHand: 4 }],
+    [],
+  );
+  assert.deepEqual(rowsInScope(rows, { kind: 'imei' }), []);
+  assert.equal(rowsInScope(rows, { kind: 'items' }).length, 1);
+  const zeroed = setRowCountedQty(rows, 'p-acc', 0);
+  assert.equal(zeroed[0]?.touched, true);
+  const cleared = clearRowCountedQty(zeroed, 'p-acc');
+  assert.equal(cleared[0]?.touched, false, 'blank means لسه ما اتعدّش');
+  assert.equal(computeStockCountSummary(cleared).untouchedRows, 1);
+  assert.equal(computeStockCountSummary(cleared).shortageQtyTotal, 0);
 });

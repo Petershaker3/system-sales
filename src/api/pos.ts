@@ -40,6 +40,8 @@ export interface PosProduct {
   readonly variantOrder?: number | null;
   readonly onHand: number;
   readonly soldRecently: number;
+  /** Stock movements ever recorded for this product (count ABA guard). */
+  readonly movementCount?: number;
 }
 
 

@@ -151,6 +151,12 @@ export interface StockCountItemInput {
    * Absent keeps the old absolute behaviour (single-item corrections).
    */
   readonly expectedQuantity?: number | null;
+  /**
+   * Stock movements for this product when counting started. Approval refuses
+   * when the count changed even if the balance returned to the same figure
+   * (sale + return during counting — ABA).
+   */
+  readonly expectedMovementCount?: number | null;
   readonly missingUnitIds?: readonly string[];
   readonly unitCostMinor?: number | null;
 }
@@ -190,6 +196,7 @@ export async function reconcileStockCount(
       productId: item.productId,
       countedQuantity: item.countedQuantity,
       expectedQuantity: item.expectedQuantity ?? null,
+      expectedMovementCount: item.expectedMovementCount ?? null,
       missingUnitIds: item.missingUnitIds ? [...item.missingUnitIds] : [],
       unitCostMinor: item.unitCostMinor ?? null,
     })),
@@ -233,6 +240,17 @@ export async function registerStockUnit(
  * Read a position. Costs money, so it is gated behind a freshly proven password
  * exactly like the wholesale figures are; expect `REAUTHENTICATION_REQUIRED`.
  */
+/** Authoritative shelf cost per product (`stock_levels.total_cost_minor`). Manager only. */
+export interface StockTotal {
+  readonly productId: string;
+  readonly quantity: number;
+  readonly totalCostMinor: number | null;
+}
+
+export async function listStockTotals(): Promise<StockTotal[]> {
+  return invoke<StockTotal[]>('list_stock_totals');
+}
+
 export async function getPosition(productId: string): Promise<StockPosition> {
   return invoke<StockPosition>('get_position', { productId });
 }

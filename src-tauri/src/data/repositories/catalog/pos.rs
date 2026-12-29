@@ -44,6 +44,8 @@ pub struct PosProductRow {
     /// Units sold since `sold_since`, for ordering the tiles. Cancellations
     /// are not subtracted: the figure ranks, it does not account.
     pub sold_recently: i64,
+    /// Stock movements ever recorded (stock-count ABA guard). No cost.
+    pub movement_count: i64,
 }
 
 /// Every active product, alphabetically, with its stock and recent sales.
@@ -63,7 +65,8 @@ pub async fn list_sellable(
                 p.variant_2,
                 p.variant_order,
                 COALESCE(s.quantity, 0) AS on_hand,
-                COALESCE(r.sold, 0) AS sold_recently
+                COALESCE(r.sold, 0) AS sold_recently,
+                COALESCE(m.moves, 0) AS movement_count
          FROM products p
          LEFT JOIN product_parents vp ON vp.id = p.parent_id
          LEFT JOIN stock_levels s ON s.product_id = p.id
@@ -74,6 +77,11 @@ pub async fn list_sellable(
              WHERE v.kind = 'sale' AND v.occurred_at >= ?1
              GROUP BY l.product_id
          ) r ON r.product_id = p.id
+         LEFT JOIN (
+             SELECT product_id, COUNT(*) AS moves
+             FROM stock_movements
+             GROUP BY product_id
+         ) m ON m.product_id = p.id
          WHERE p.status = 'active'
          ORDER BY p.name COLLATE NOCASE ASC",
     )
@@ -102,6 +110,7 @@ pub async fn list_sellable(
             variant_order: row.get("variant_order"),
             on_hand: row.get("on_hand"),
             sold_recently: row.get("sold_recently"),
+            movement_count: row.get("movement_count"),
         })
         .collect())
 }

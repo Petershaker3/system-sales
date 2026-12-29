@@ -15,9 +15,10 @@ import {
   reconcileStockCount,
 } from '../../api/inventory';
 import { posCatalog, type PosBrand, type PosCategory } from '../../api/pos';
+import { whoami } from '../../api/identity';
 import { shortagesOverview } from '../../api/shortages';
 import { withOwnerApproval } from '../../shell/approval';
-import { fmtDate, fmtTime, money, moneyUnitWord, num, parseMoney } from '../../ui/format';
+import { fmtDate, fmtTime, money, moneyUnitWord, num, parseMoney, toLatinDigits } from '../../ui/format';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
@@ -25,6 +26,7 @@ import type { ScanReading } from '../../ui/scan';
 import { toast } from '../../ui/toast';
 import {
   buildReconcilePayload,
+  clearRowCountedQty,
   computeStockCountSummary,
   createStockCountRows,
   makeStockCountSessionId,
@@ -89,6 +91,10 @@ const unitCosts = ref<Record<string, number | null>>({});
 const unitCostsTried = new Set<string>();
 
 const draft = ref<StockCountDraft | null>(null);
+/** Visible when the draft could not be saved — never silent. */
+const draftSaveError = ref('');
+/** Cost values are the manager's only; hidden until whoami proves it. */
+const canSeeCost = ref(false);
 const confirmDiscardDraft = ref(false);
 const confirmMarkAll = ref(false);
 /** Products the backend named as changed during counting, awaiting recount. */
@@ -251,6 +257,11 @@ function readStoredDraft(): void {
 
 function saveDraft(): void {
   if (phase.value !== 'counting' || sessionId.value === '') return;
+  if (loadError.value !== '') {
+    // A failed source load must never autosave over a good draft.
+    draftSaveError.value = 'المسودة مش بتتحفظ دلوقتي عشان قراءة المخزن فشلت — المسودة القديمة محفوظة زي ما هي.';
+    return;
+  }
   const value: StockCountDraft = {
     version: 1,
     sessionId: sessionId.value,
@@ -264,9 +275,10 @@ function saveDraft(): void {
   try {
     window.localStorage.setItem(STOCK_COUNT_DRAFT_KEY, serializeStockCountDraft(value));
     draft.value = value;
+    draftSaveError.value = '';
   } catch {
-    // A full/blocked storage must not break counting; the count still works,
-    // it just will not survive closing. Say so once via the header hint.
+    draftSaveError.value =
+      'معرفناش نحفظ مسودة الجرد على الجهاز — العدّ شغال بس لو قفلت النافذة هيضيع. فضّي مساحة أو كمّل الجرد دلوقتي.';
   }
 }
 
@@ -277,6 +289,7 @@ function clearDraft(): void {
     // Nothing to clear if storage is unavailable.
   }
   draft.value = null;
+  draftSaveError.value = '';
   confirmDiscardDraft.value = false;
 }
 
@@ -339,12 +352,15 @@ async function loadData(): Promise<void> {
         brandLabel: (p.brandId && brandNames.get(p.brandId)) || '',
         isShortage: shortageIds.has(p.id),
         barcode: p.barcode,
+        // Brand alone does not make a product IMEI-tracked: a branded
+        // accessory belongs to the by-count scope, not the IMEI scope.
         isSerialized:
           p.disposition === 'serialized' ||
+          p.disposition === 'one_off' ||
           p.tracking === 'serial_optional' ||
-          p.tracking === 'serial_required' ||
-          p.brandId !== null,
+          p.tracking === 'serial_required',
         onHand: p.onHand,
+        movementCount: p.movementCount,
       })),
       units
     );
@@ -360,6 +376,13 @@ async function loadData(): Promise<void> {
 onMounted(() => {
   readStoredDraft();
   void loadData();
+  void whoami()
+    .then((me) => {
+      canSeeCost.value = me?.role === 'manager';
+    })
+    .catch(() => {
+      canSeeCost.value = false;
+    });
 });
 
 // ---- counting --------------------------------------------------------------
@@ -378,7 +401,7 @@ const summary = computed(() =>
 );
 
 const filteredRows = computed<readonly StockCountRowState[]>(() => {
-  const q = searchQuery.value.trim().toLowerCase();
+  const q = toLatinDigits(searchQuery.value).trim().toLowerCase();
   const visible = rows.value.filter((row) => {
     const missingInRow = row.units.some((u) => !u.scanned);
     const hasDiff = row.countedQty !== row.expectedQty || missingInRow;
@@ -387,7 +410,7 @@ const filteredRows = computed<readonly StockCountRowState[]>(() => {
     if (activeTab.value === 'missing_imeis' && !missingInRow) return false;
     if (!q) return true;
     if (row.name.toLowerCase().includes(q)) return true;
-    if (row.barcode && row.barcode.toLowerCase().includes(q)) return true;
+    if (row.barcode && toLatinDigits(row.barcode).toLowerCase().includes(q)) return true;
     if (row.categoryLabel.toLowerCase().includes(q)) return true;
     if (row.brandLabel.toLowerCase().includes(q)) return true;
     return row.units.some(
@@ -416,6 +439,7 @@ watch(
       .map((row) => row.productId)
       .join(','),
   (key) => {
+    if (!canSeeCost.value) return;
     for (const productId of key.split(',').filter(Boolean)) {
       if (unitCostsTried.has(productId)) continue;
       unitCostsTried.add(productId);
@@ -504,6 +528,19 @@ function handleQtyChange(productId: string, qty: number): void {
   rows.value = setRowCountedQty(rows.value, productId, qty);
 }
 
+/** Blank input = لسه ما اتعدّش (untouched), never zero. Arabic digits count. */
+function handleQtyInput(productId: string, event: Event): void {
+  const target = event.target;
+  if (!(target instanceof HTMLInputElement)) return;
+  const raw = toLatinDigits(target.value).trim();
+  if (raw === '') {
+    rows.value = clearRowCountedQty(rows.value, productId);
+    return;
+  }
+  const qty = Number(raw);
+  if (Number.isFinite(qty)) handleQtyChange(productId, qty);
+}
+
 /** Explicit, with the numbers: how many unscanned/uncounted are assumed matching. */
 function handleMatchAll(): void {
   rows.value = markAllRowsMatched(rows.value);
@@ -540,7 +577,13 @@ async function refreshChangedRows(): Promise<void> {
       const missingGone = row.units.some(
         (u) => !u.scanned && !current.units.some((cu) => cu.id === u.id)
       );
-      if (current.expectedQty !== row.expectedQty || missingGone) {
+      if (
+        current.expectedQty !== row.expectedQty ||
+        missingGone ||
+        (row.movementCount !== undefined &&
+          current.movementCount !== undefined &&
+          current.movementCount !== row.movementCount)
+      ) {
         resetNames.push(row.name);
         next.push(current);
       } else {
@@ -567,6 +610,15 @@ async function refreshChangedRows(): Promise<void> {
 async function submitReconciliation(): Promise<void> {
   error.value = '';
   if (loadError.value !== '' && phase.value === 'setup') return;
+  if (summary.value.conflictItems.length > 0) {
+    error.value =
+      'فيه تعارض بين العدّ اليدوي وأجهزة IMEI ما اتمسحتش: امسح الأجهزة أو علّمها موجودة، أو صحّح العدّ اليدوي، قبل الاعتماد.';
+    return;
+  }
+  if (summary.value.untouchedRows > 0) {
+    error.value = `لسه فيه ${num(summary.value.untouchedRows)} صنف ما اتعدّش — عدّهم أو دوس «اعتبر الباقي مطابق» صراحة.`;
+    return;
+  }
   const payload = reconcileItems.value;
   if (payload.length === 0) {
     error.value = 'مفيش أي فروق أو IMEI ناقص عشان تتسجّل تسوية جرد.';
@@ -629,6 +681,23 @@ async function submitReconciliation(): Promise<void> {
   } finally {
     busy.value = false;
   }
+}
+
+/** Fully matching count: finish the session, clear the draft, no PIN. */
+const canFinishMatching = computed(
+  () =>
+    phase.value === 'counting' &&
+    reconcileItems.value.length === 0 &&
+    summary.value.conflictItems.length === 0 &&
+    summary.value.untouchedRows === 0 &&
+    summary.value.missingUnits.length === 0
+);
+
+function finishMatching(): void {
+  if (!canFinishMatching.value) return;
+  clearDraft();
+  toast(`خلص الجرد ${sessionId.value} — لا توجد فروق، ومفيش تسوية اتسجّلت.`, 'ok');
+  emit('close');
 }
 
 const draftStartedLabel = computed(() =>
@@ -840,6 +909,10 @@ const startedLabel = computed(() =>
           </button>
         </div>
 
+        <div v-if="draftSaveError !== ''" class="sc-confirm sc-changed" role="alert" data-sc-draft-save-error>
+          <span><b>تحذير:</b> {{ draftSaveError }}</span>
+        </div>
+
         <div v-if="confirmMarkAll" class="sc-confirm" data-sc-mark-all-confirm>
           <span>
             هيتعلّم <b>{{ num(summary.missingUnits.length) }} جهاز IMEI ما اتمسحش</b>
@@ -979,7 +1052,7 @@ const startedLabel = computed(() =>
               </div>
               <div class="sc-missing-meta">
                 <span class="mono" dir="ltr">IMEI: {{ u.imei }}</span>
-                <span v-if="u.unitCostMinor > 0" class="muted">
+                <span v-if="canSeeCost && u.unitCostMinor > 0" class="muted">
                   · التكلفة: {{ money(u.unitCostMinor) }}
                 </span>
               </div>
@@ -1015,8 +1088,11 @@ const startedLabel = computed(() =>
                   <b><bdi dir="rtl">{{ row.name }}</bdi></b>
                   <span class="muted">({{ row.categoryLabel }})</span>
                   <span v-if="row.isShortage" class="tag warn">من النواقص</span>
+                  <span v-if="!row.touched" class="tag warn" :data-sc-row-untouched="row.productId">
+                    لسه ما اتعدّش
+                  </span>
                   <span
-                    v-if="row.countedQty === row.expectedQty && !row.units.some((u) => !u.scanned)"
+                    v-else-if="row.countedQty === row.expectedQty && !row.units.some((u) => !u.scanned)"
                     class="tag ok"
                   >
                     مطابق ✓
@@ -1052,17 +1128,14 @@ const startedLabel = computed(() =>
                   −
                 </button>
                 <input
-                  type="number"
-                  min="0"
+                  type="text"
+                  inputmode="numeric"
                   class="input sm mono sc-qty-in"
-                  :value="row.countedQty"
+                  :value="row.touched ? row.countedQty : ''"
+                  :placeholder="String(row.expectedQty)"
+                  :aria-label="`العدد الفعلي لصنف ${row.name} — فاضي يعني لسه ما اتعدّش، وصفر يعني مفيش`"
                   :data-sc-qty-input="row.productId"
-                  @change="
-                    handleQtyChange(
-                      row.productId,
-                      Number(($event.target as HTMLInputElement).value)
-                    )
-                  "
+                  @change="handleQtyInput(row.productId, $event)"
                 />
                 <button
                   type="button"
@@ -1145,7 +1218,7 @@ const startedLabel = computed(() =>
             <span class="muted">إجمالي العجز</span>
             <b>
               {{ num(summary.shortageQtyTotal) }} قطعة
-              <span v-if="summary.shortageQtyTotal > 0" class="sc-kpi-value" data-sc-shortage-value>
+              <span v-if="canSeeCost && summary.shortageQtyTotal > 0" class="sc-kpi-value" data-sc-shortage-value>
                 · {{ money(summary.shortageValueMinor) }}{{ summary.valueIncomplete ? ' +؟' : '' }}
               </span>
             </b>
@@ -1158,7 +1231,7 @@ const startedLabel = computed(() =>
             <span class="muted">إجمالي الزيادة</span>
             <b>
               {{ num(summary.surplusQtyTotal) }} قطعة
-              <span v-if="summary.surplusQtyTotal > 0" class="sc-kpi-value" data-sc-surplus-value>
+              <span v-if="canSeeCost && summary.surplusQtyTotal > 0" class="sc-kpi-value" data-sc-surplus-value>
                 · {{ money(summary.surplusValueMinor) }}{{ summary.valueIncomplete ? ' +؟' : '' }}
               </span>
             </b>
@@ -1169,16 +1242,27 @@ const startedLabel = computed(() =>
         <div class="sc-summary-box" data-sc-difference-summary>
           <div class="sc-summary-head">
             <b>ملخص الفروق قبل الاعتماد</b>
-            <span v-if="summary.valueIncomplete" class="tag warn">فيه قيمة لسه مش معروفة</span>
+            <span v-if="canSeeCost && summary.valueIncomplete" class="tag warn">فيه قيمة لسه مش معروفة</span>
           </div>
-          <p v-if="summary.shortageQtyTotal === 0 && summary.surplusQtyTotal === 0" class="muted">
+          <ul v-if="summary.conflictItems.length > 0" class="sc-diff-ul" data-sc-conflict-items>
+            <li v-for="line in summary.conflictItems" :key="`conflict-${line.productId}`">
+              <span class="tag err">تعارض عدّ</span>
+              <bdi dir="rtl">{{ line.name }}</bdi>
+              <span class="muted">
+                · عدّيت يدوي {{ num(line.countedQty) }} وفيه {{ num(line.missingUnits) }} جهاز IMEI
+                ما اتمسحش، فأقصى عدد ممكن {{ num(line.maxConsistentQty) }}.
+                امسح الأجهزة أو علّمها موجودة أو صحّح العدّ — الاعتماد واقف لحد ما يتحل.
+              </span>
+            </li>
+          </ul>
+          <p v-if="summary.shortageQtyTotal === 0 && summary.surplusQtyTotal === 0 && summary.conflictItems.length === 0" class="muted">
             مفيش فروق لحد دلوقتي — اللي اتعدّ مطابق للسيستم.
           </p>
           <ul v-if="summary.shortageItems.length > 0" class="sc-diff-ul" data-sc-shortage-items>
             <li v-for="line in summary.shortageItems" :key="`short-${line.productId}`">
               <span class="tag err">عجز {{ num(line.qty) }}</span>
               <bdi dir="rtl">{{ line.name }}</bdi>
-              <span class="muted">
+              <span v-if="canSeeCost" class="muted">
                 · {{ line.valueMinor === null ? 'القيمة مش معروفة' : money(line.valueMinor) }}
               </span>
             </li>
@@ -1187,15 +1271,16 @@ const startedLabel = computed(() =>
             <li v-for="line in summary.surplusItems" :key="`surplus-${line.productId}`">
               <span class="tag warn">زيادة +{{ num(line.qty) }}</span>
               <bdi dir="rtl">{{ line.name }}</bdi>
-              <span class="muted">
+              <span v-if="canSeeCost" class="muted">
                 · {{ line.valueMinor === null ? 'القيمة مش معروفة' : money(line.valueMinor) }}
               </span>
             </li>
           </ul>
-          <small class="muted">
+          <small v-if="canSeeCost" class="muted">
             العجز بيتحسب بتكلفة الجهاز الفعلية لأجهزة الـ IMEI وبالمتوسط المرجح لباقي الأصناف،
             والزيادة بالمتوسط المرجح (أو التكلفة اللي كتبتها لو الصنف كان صفر).
           </small>
+          <small v-else class="muted">قيم الفروق بالجنيه للمدير بس.</small>
         </div>
 
         <!-- Missing IMEI Alert Box -->
@@ -1212,7 +1297,7 @@ const startedLabel = computed(() =>
                   : 'ممتاز: كل أجهزة الـ IMEI في نطاق الجرد موجودة ومطابقة'
               }}
             </b>
-            <span v-if="summary.missingUnitsCostMinor > 0" class="tag err">
+            <span v-if="canSeeCost && summary.missingUnitsCostMinor > 0" class="tag err">
               تكلفة الناقص: {{ money(summary.missingUnitsCostMinor) }}
             </span>
           </div>
@@ -1221,7 +1306,7 @@ const startedLabel = computed(() =>
               <bdi dir="rtl">{{ u.productName }}</bdi> —
               <span class="mono" dir="ltr">IMEI {{ u.imei }}</span>
               <span v-if="u.conditionGrade"> (فئة {{ u.conditionGrade }})</span>
-              <span v-if="u.unitCostMinor > 0" class="muted">· {{ money(u.unitCostMinor) }}</span>
+              <span v-if="canSeeCost && u.unitCostMinor > 0" class="muted">· {{ money(u.unitCostMinor) }}</span>
             </li>
             <li v-if="summary.missingUnits.length > 6" class="muted">
               و{{ num(summary.missingUnits.length - 6) }} جهاز تاني في تبويب «IMEI ناقص».
@@ -1296,6 +1381,9 @@ const startedLabel = computed(() =>
       <template v-else>
         <span class="muted">
           الأصناف اللي فيها فرق: <b>{{ num(reconcileItems.length) }}</b> صنف
+          <template v-if="summary.untouchedRows > 0">
+            · لسه ما اتعدّش: <b>{{ num(summary.untouchedRows) }}</b>
+          </template>
           · إغلاق النافذة بيحفظ المسودة
         </span>
         <span class="sp"></span>
@@ -1303,10 +1391,27 @@ const startedLabel = computed(() =>
           إغلاق <kbd>Esc</kbd>
         </button>
         <button
+          v-if="canFinishMatching"
+          type="button"
+          class="btn primary"
+          data-sc-finish-matching
+          :disabled="busy"
+          @click="finishMatching"
+        >
+          <Icon name="check" /> إنهاء الجرد — لا توجد فروق
+        </button>
+        <button
+          v-else
           type="button"
           class="btn primary"
           data-sc-submit
-          :disabled="busy || reconcileItems.length === 0 || selectedReason === ''"
+          :disabled="
+            busy ||
+            reconcileItems.length === 0 ||
+            selectedReason === '' ||
+            summary.conflictItems.length > 0 ||
+            summary.untouchedRows > 0
+          "
           @click="submitReconciliation"
         >
           <Icon name="check" /> اعتمد تسوية الجرد ({{ num(reconcileItems.length) }})
@@ -1445,6 +1550,11 @@ const startedLabel = computed(() =>
   gap: 8px;
   color: var(--muted);
   font-size: 12px;
+}
+.sc-qty-in::placeholder {
+  color: var(--muted);
+  font-style: italic;
+  opacity: 0.65;
 }
 .sc-qty-in {
   width: 56px;
