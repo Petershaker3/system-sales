@@ -200,6 +200,17 @@ pub const SHORTAGE_DELETED: &str = "shortage_deleted";
         "repair_legacy_parts_used_acknowledged";
     pub const REPAIR_HISTORICAL_PART_COST_RECORDED: &str =
         "repair_historical_part_cost_recorded";
+    /// Server-classified edit (`0062`): detail carries the field diff
+    /// (old/new) and, for money/part edits, the approving owner. Never a
+    /// lock code.
+    pub const REPAIR_EDITED: &str = "repair_edited";
+    /// A lock code was revealed. Detail names the ticket and actor only —
+    /// never the code itself.
+    pub const REPAIR_LOCK_REVEALED: &str = "repair_lock_revealed";
+    /// Expected part lines were confirmed used/removed at completion.
+    pub const REPAIR_PART_LINES_CONFIRMED: &str = "repair_part_lines_confirmed";
+    pub const REPAIR_FAULT_PRESET_ADDED: &str = "repair_fault_preset_added";
+    pub const REPAIR_FAULT_PRESET_HIDDEN: &str = "repair_fault_preset_hidden";
 
     /// Used phone unit registration (`الموبايل المستعمل`, Plan item 2.2, ADR-032).
     pub const USED_PHONE_REGISTERED: &str = "used_phone_registered";

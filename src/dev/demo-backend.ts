@@ -1396,6 +1396,15 @@ interface DemoRepair {
   deliveredAt: number | null;
   cancelledAt?: number | null;
   cancelledPartsStatus?: string | null;
+  brandId?: string | null;
+  modelName?: string | null;
+  deviceCondition?: string;
+  dueAt?: number | null;
+  readyAt?: number | null;
+  waitingReason?: string | null;
+  partLines?: Array<{ id: string; state: string; partName: string; priceMinor: number; supplierId: string | null; supplierName: string | null }>;
+  originalEstimatedPriceMinor?: number | null; approvedPriceMinor?: number | null;
+  depositPayMethod?: string | null; depositWalletId?: string | null;
 }
 
 interface DemoRepairPartIssue {
@@ -2230,7 +2239,15 @@ function repairTicketDto(rep: DemoRepair, includeCost: boolean) {
     customerPhone: rep.customerPhone,
     deviceName: rep.deviceName,
     imei: rep.imei,
-    deviceLock: rep.deviceLock,
+    deviceLock: '',
+    hasDeviceLock: Boolean(rep.deviceLock),
+    brandId: rep.brandId ?? null,
+    modelName: rep.modelName ?? null,
+    deviceCondition: rep.deviceCondition ?? '',
+    dueAt: rep.dueAt ?? null,
+    readyAt: rep.readyAt ?? null,
+    waitingReason: rep.waitingReason ?? null,
+    partLines: rep.partLines ?? [],
     issue: rep.issue,
     accessories: rep.accessories,
     dueLabel: rep.dueLabel,
@@ -2254,6 +2271,10 @@ function repairTicketDto(rep: DemoRepair, includeCost: boolean) {
     deliveredAt: rep.deliveredAt,
     cancelledAt: rep.cancelledAt ?? null,
     cancelledPartsStatus: rep.cancelledPartsStatus ?? null,
+    originalEstimatedPriceMinor: rep.originalEstimatedPriceMinor ?? rep.estimatedPriceMinor,
+    approvedPriceMinor: rep.approvedPriceMinor ?? null,
+    depositPayMethod: rep.depositPayMethod ?? rep.payMethod,
+    depositWalletId: rep.depositWalletId ?? null,
   };
 }
 
@@ -6163,6 +6184,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       typeof args?.['warrantyDays'] === 'number' ? Math.trunc(args['warrantyDays']) : 0;
     const note = typeof args?.['note'] === 'string' ? args['note'].trim() : '';
     const deliverNow = Boolean(args?.['deliverNow']);
+    const expectedPart = (args?.['expectedPart'] ?? null) as any;
 
     let maxNum = 1094;
     for (const r of demoRepairs) {
@@ -6186,10 +6208,17 @@ const handlers: Record<string, (args: Args) => unknown> = {
       status: deliverNow ? 'delivered' : 'received',
       estimatedPriceMinor,
       finalPriceMinor: deliverNow ? estimatedPriceMinor : 0,
-      partsCostMinor,
-      partName,
-      partSupplier,
+      partsCostMinor: expectedPart ? 0 : partsCostMinor,
+      partName: expectedPart ? '' : partName,
+      partSupplier: expectedPart ? '' : partSupplier,
+      brandId: typeof args?.['brandId'] === 'string' ? args['brandId'] : null,
+      modelName: typeof args?.['modelName'] === 'string' ? args['modelName'] : null,
+      deviceCondition: typeof args?.['deviceCondition'] === 'string' ? args['deviceCondition'] : '',
+      dueAt: typeof args?.['dueAt'] === 'number' ? args['dueAt'] : null,
+      partLines: expectedPart ? [{ id: newId('rpl'), state: 'expected', partName: String(expectedPart.partName ?? expectedPart.name ?? ''), priceMinor: Math.trunc(expectedPart.priceMinor ?? 0), supplierId: expectedPart.supplierId ?? null, supplierName: expectedPart.supplierName ?? null }] : [],
       depositMinor: deliverNow ? 0 : depositMinor,
+      originalEstimatedPriceMinor: estimatedPriceMinor,
+      depositPayMethod: payMethod, depositWalletId: payWalletId,
       payMethod,
       payWalletId,
       technicianName,
@@ -6201,6 +6230,21 @@ const handlers: Record<string, (args: Args) => unknown> = {
     };
     demoRepairs.unshift(created);
     return repairTicketDto(created, u.role === 'manager');
+  },
+  reveal_repair_lock: (args) => {
+    requireUser();
+    const rep = demoRepairs.find((r) => r.id === str(args, 'repairId')) ?? fail('REPAIR_NOT_FOUND');
+    return rep.deviceLock;
+  },
+  confirm_repair_part_lines: (args) => {
+    requireUser();
+    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    const rep = demoRepairs.find((r) => r.id === str(args, 'repairId')) ?? fail('REPAIR_NOT_FOUND');
+    const confs = Array.isArray(args?.['confirmations']) ? args['confirmations'] as any[] : [];
+    for (const line of rep.partLines ?? []) { const c = confs.find((x) => x.lineId === line.id); if (c) line.state = c.state; }
+    rep.partsCostMinor = (rep.partLines ?? []).filter((l) => l.state === 'used').reduce((a, l) => a + l.priceMinor, 0);
+    approvedOnce = false;
+    return repairTicketDto(rep, true);
   },
   update_repair_status: (args) => {
     const u = requireUser();
@@ -6231,6 +6275,39 @@ const handlers: Record<string, (args: Args) => unknown> = {
     }
     return repairTicketDto(rep, u.role === 'manager');
   },
+  update_repair: (args) => {
+    const u = requireUser();
+    const rep = demoRepairs.find((r) => r.id === str(args, 'id')) ?? fail('REPAIR_NOT_FOUND');
+    const moneyChanged = ['estimatedPriceMinor','finalPriceMinor','depositMinor'].some(k=>typeof args?.[k]==='number' && Math.trunc(args[k]) !== (rep as any)[k])
+      || Array.isArray(args?.['partLines']) || typeof args?.['deviceLock']==='string' || Boolean(args?.['clearDeviceLock']);
+    if (moneyChanged && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    const setStr=(k:string,f:string)=>{ if(typeof args?.[k]==='string') (rep as any)[f]=args[k].trim(); };
+    setStr('customerName','customerName'); setStr('customerPhone','customerPhone'); setStr('deviceName','deviceName');
+    setStr('issue','issue'); setStr('accessories','accessories'); setStr('deviceCondition','deviceCondition'); setStr('note','note');
+    if (args?.['clearBrand']) rep.brandId=null; else if (typeof args?.['brandId']==='string') rep.brandId=args['brandId'];
+    if (args?.['clearModel']) rep.modelName=null; else if (typeof args?.['modelName']==='string') rep.modelName=args['modelName'];
+    if (args?.['clearDueAt']) rep.dueAt=null; else if (typeof args?.['dueAt']==='number') rep.dueAt=args['dueAt'];
+    if (args?.['clearTechnician']) rep.technicianName=null; else if (typeof args?.['technicianName']==='string') rep.technicianName=args['technicianName'];
+    if (args?.['clearImei']) rep.imei=null; else if (typeof args?.['imei']==='string') rep.imei=args['imei'].trim()||null;
+    if (args?.['clearDeviceLock']) rep.deviceLock=''; else if (typeof args?.['deviceLock']==='string' && args['deviceLock'].trim()) rep.deviceLock=args['deviceLock'].trim();
+    for (const k of ['estimatedPriceMinor','finalPriceMinor','partsCostMinor','depositMinor']) if(typeof args?.[k]==='number') (rep as any)[k]=Math.trunc(args[k]);
+    if (typeof args?.['depositPayMethod']==='string') rep.depositPayMethod=args['depositPayMethod'];
+    if (args?.['clearDepositWallet']) rep.depositWalletId=null; else if (typeof args?.['depositWalletId']==='string') rep.depositWalletId=args['depositWalletId'];
+    if (Array.isArray(args?.['partLines'])) {
+      const keep=new Set((args['partLines'] as any[]).map(l=>l.id).filter(Boolean));
+      for (const l of rep.partLines ?? []) if(l.state==='expected' && !keep.has(l.id)) l.state='removed';
+      for (const l of args['partLines'] as any[]) {
+        const ex=(rep.partLines??[]).find(x=>x.id===l.id);
+        if(ex){ex.partName=l.partName;ex.priceMinor=Math.trunc(l.priceMinor??0);ex.supplierId=l.supplierId??null;ex.supplierName=l.supplierName??null;}
+        else (rep.partLines??=[]).push({id:newId('rpl'),state:'expected',partName:l.partName,priceMinor:Math.trunc(l.priceMinor??0),supplierId:l.supplierId??null,supplierName:l.supplierName??null});
+      }
+      rep.partsCostMinor=(rep.partLines??[]).filter(l=>l.state==='used').reduce((a,l)=>a+l.priceMinor,0);
+    }
+    const approval=args?.['customerApproval'] as any;
+    if(approval) rep.approvedPriceMinor=Math.trunc(approval.approvedPriceMinor??0);
+    if(moneyChanged) approvedOnce=false;
+    return repairTicketDto(rep, u.role==='manager');
+  },
   deliver_repair: (args) => {
     const u = requireUser();
     const id = str(args, 'id').trim();
@@ -6238,11 +6315,18 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (rep.status === 'delivered' || rep.status === 'cancelled') {
       fail('REPAIR_ALREADY_DELIVERED');
     }
+    const finalMinor = typeof args?.['finalPriceMinor'] === 'number' ? Math.trunc(args['finalPriceMinor']) : rep.estimatedPriceMinor;
+    const threshold = Math.max(rep.originalEstimatedPriceMinor ?? rep.estimatedPriceMinor, rep.approvedPriceMinor ?? 0);
+    const approval = args?.['customerApproval'] as any;
+    if (finalMinor > threshold && !(approval && Math.trunc(approval.approvedPriceMinor ?? 0) >= finalMinor)) fail('REPAIR_CUSTOMER_APPROVAL_REQUIRED');
+    const confs = Array.isArray(args?.['confirmPartLines']) ? args['confirmPartLines'] as any[] : [];
+    if (confs.length && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    for (const line of rep.partLines ?? []) { const c=confs.find((x)=>x.lineId===line.id); if(c) line.state=c.state; }
+    if (confs.length) { rep.partsCostMinor=(rep.partLines??[]).filter(l=>l.state==='used').reduce((a,l)=>a+l.priceMinor,0); approvedOnce=false; }
+    if (approval) rep.approvedPriceMinor=Math.trunc(approval.approvedPriceMinor??0);
     rep.status = 'delivered';
-    rep.finalPriceMinor =
-      typeof args?.['finalPriceMinor'] === 'number'
-        ? Math.trunc(args['finalPriceMinor'])
-        : rep.estimatedPriceMinor;
+    rep.finalPriceMinor = finalMinor;
+    rep.deviceLock='';
     if (typeof args?.['partsCostMinor'] === 'number') {
       rep.partsCostMinor = Math.trunc(args['partsCostMinor']);
     }

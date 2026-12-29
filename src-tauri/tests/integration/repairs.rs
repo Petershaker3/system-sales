@@ -15,7 +15,8 @@ use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore
 use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session, users};
 use mobile_shop_system_lib::services::inventory::stock as inventory;
 use mobile_shop_system_lib::services::repair::{
-    self as repair_service, CreateRepairInput, DeliverRepairInput, UpdateRepairStatusInput,
+    self as repair_service, CreateRepairInput, CustomerApprovalInput, DeliverRepairInput,
+    UpdateRepairStatusInput,
 };
 use mobile_shop_system_lib::services::sales::{self as sales, SaleLineWithUnitInput};
 use mobile_shop_system_lib::services::shift as shift_service;
@@ -95,7 +96,7 @@ async fn hardware_and_software_repairs_track_kanban_stages_and_separate_money_bu
     let hw1 = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "hardware".to_owned(),
             customer_name: "أحمد عبد العزيز".to_owned(),
             customer_phone: "01012345678".to_owned(),
@@ -132,7 +133,7 @@ async fn hardware_and_software_repairs_track_kanban_stages_and_separate_money_bu
         let moved = repair_service::update_repair_status(
             &pool,
             tokens.as_ref(),
-            UpdateRepairStatusInput {
+            UpdateRepairStatusInput { waiting_reason: None, 
                 id: hw1.id.clone(),
                 status: stage.to_owned(),
                 technician_name: None,
@@ -152,7 +153,7 @@ async fn hardware_and_software_repairs_track_kanban_stages_and_separate_money_bu
     let hw1_deliv = repair_service::deliver_repair(
         &pool,
         tokens.as_ref(),
-        DeliverRepairInput {
+        DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None, 
             id: hw1.id.clone(),
             final_price_minor: 3200_00,
             parts_cost_minor: Some(2100_00),
@@ -176,7 +177,7 @@ async fn hardware_and_software_repairs_track_kanban_stages_and_separate_money_bu
     let sw1 = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "software".to_owned(),
             customer_name: "كريم سامي".to_owned(),
             customer_phone: "01122334455".to_owned(),
@@ -211,7 +212,7 @@ async fn hardware_and_software_repairs_track_kanban_stages_and_separate_money_bu
     let sw2 = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "software".to_owned(),
             customer_name: "سارة محمود".to_owned(),
             customer_phone: "01288990011".to_owned(),
@@ -381,7 +382,7 @@ async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shif
     let rep = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "hardware".to_owned(),
             customer_name: "تامر نبيل".to_owned(),
             customer_phone: "01099887766".to_owned(),
@@ -410,7 +411,7 @@ async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shif
     repair_service::deliver_repair(
         &pool,
         tokens.as_ref(),
-        DeliverRepairInput {
+        DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None, 
             id: rep.id,
             final_price_minor: 800_00,
             parts_cost_minor: Some(450_00),
@@ -459,7 +460,7 @@ async fn a_walk_in_ticket_needs_no_customer_name_or_phone() {
     let ticket = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "software".to_owned(),
             customer_name: String::new(),
             customer_phone: "   ".to_owned(),
@@ -492,7 +493,7 @@ async fn a_walk_in_ticket_needs_no_customer_name_or_phone() {
     let refused = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "hardware".to_owned(),
             customer_name: "ا".repeat(121),
             customer_phone: String::new(),
@@ -552,7 +553,7 @@ async fn undoing_a_delivered_ticket_takes_its_money_back_out_of_the_drawer() {
     let ticket = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "hardware".to_owned(),
             customer_name: "عميل مستعجل".to_owned(),
             customer_phone: "01000000001".to_owned(),
@@ -634,11 +635,11 @@ async fn cash_repair_receipts_and_wholly_cash_cancellation_keep_event_shifts() {
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager");
     shift_service::configure_drawer(&pool, tokens.as_ref(), "r1", "First", "r1-setup").await.expect("drawer");
     let first = shift_service::open_shift(&pool, tokens.as_ref(), 0).await.expect("shift");
-    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "phone".into(), imei: None, device_lock: None, issue: "screen".into(), accessories: None, due_label: None,
         estimated_price_minor: 200, parts_cost_minor: None, part_name: None, part_supplier: None, deposit_minor: 50, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("deposit");
-    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "cash".into(), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
+    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None,  id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "cash".into(), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
     let receipts: Vec<(String,i64)> = sqlx::query_as("SELECT source_kind,signed_minor FROM cash_source_postings WHERE source_id=?1 ORDER BY source_kind").bind(&ticket.id).fetch_all(&pool).await.expect("receipts");
     assert_eq!(receipts, vec![("repair_delivery".into(),150),("repair_deposit".into(),50)]);
     shift_service::close_shift(&pool, tokens.as_ref(), first.shift.id.as_str(), 200, None).await.expect("close");
@@ -664,11 +665,11 @@ async fn cash_repair_receipts_and_wholly_cash_cancellation_keep_event_shifts() {
 async fn mixed_repair_cancellation_does_not_invent_a_cash_payout() {
     let (pool, tokens, manager, _, _) = setup_shop_for_repairs().await;
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager");
-    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "phone".into(), imei: None, device_lock: None, issue: "screen".into(), accessories: None, due_label: None,
         estimated_price_minor: 200, parts_cost_minor: None, part_name: None, part_supplier: None, deposit_minor: 50, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("deposit");
-    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "vf".into(), pay_wallet_id: Some("vf".into()), technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
+    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None,  id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "vf".into(), pay_wallet_id: Some("vf".into()), technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
     owner_approves(&pool, tokens.as_ref()).await;
     sqlx::query("CREATE TRIGGER reject_uncertain_refund BEFORE INSERT ON uncertain_repair_refunds BEGIN SELECT RAISE(ABORT,'test'); END").execute(&pool).await.expect("inject failure");
     assert!(repair_service::cancel_repair_with_cash_confirmation(&pool, tokens.as_ref(), &ticket.id, None, true).await.is_err());
@@ -692,7 +693,7 @@ async fn mixed_repair_cancellation_does_not_invent_a_cash_payout() {
 async fn cancelled_repair_parts_need_evidence_and_settle_stock_and_cost_once() {
     let (pool, tokens, manager, _seller, product_id) = setup_shop_for_repairs().await;
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager login");
-    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(),
         device_name: "synthetic phone".into(), imei: None, device_lock: None, issue: "screen".into(),
         accessories: None, due_label: None, estimated_price_minor: 0, parts_cost_minor: None,
@@ -753,7 +754,7 @@ async fn cancelled_repair_parts_need_evidence_and_settle_stock_and_cost_once() {
 async fn repair_part_issue_retry_is_idempotent_and_imei_or_legacy_items_are_blocked() {
     let (pool, tokens, manager, _seller, product_id) = setup_shop_for_repairs().await;
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager login");
-    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(),
         device_name: "synthetic phone".into(), imei: None, device_lock: None, issue: "screen".into(),
         accessories: None, due_label: None, estimated_price_minor: 0, parts_cost_minor: None,
@@ -789,12 +790,13 @@ async fn repair_part_issue_retry_is_idempotent_and_imei_or_legacy_items_are_bloc
         .bind(&product_id).fetch_one(&pool).await.expect("stock after deliberate second issue");
     assert_eq!(on_hand, 8);
 
-    repair_service::update_repair_status(&pool, tokens.as_ref(), UpdateRepairStatusInput {
+    repair_service::update_repair_status(&pool, tokens.as_ref(), UpdateRepairStatusInput { waiting_reason: None, 
         id: ticket.id.clone(), status: "ready".into(), technician_name: None,
         estimated_price_minor: None, parts_cost_minor: None, part_name: None,
         part_supplier: None, note: None,
     }).await.expect("ready for delivery");
-    let delivered = repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput {
+    // Final above the (zero) quote: the customer's approval rides along.
+    let delivered = repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: Some(CustomerApprovalInput { approved_price_minor: 120_000, approval_method: "in_shop".into() }),
         id: ticket.id.clone(), final_price_minor: 120_000, parts_cost_minor: None,
         pay_method: "cash".into(), pay_wallet_id: None, technician_name: None,
         warranty_days: None, note: None,
@@ -802,7 +804,7 @@ async fn repair_part_issue_retry_is_idempotent_and_imei_or_legacy_items_are_bloc
     assert_eq!(delivered.parts_cost_minor, Some(100_000));
     assert_eq!(delivered.net_profit_minor, Some(20_000));
 
-    let legacy = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let legacy = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(),
         device_name: "synthetic phone".into(), imei: None, device_lock: None, issue: "screen".into(),
         accessories: None, due_label: None, estimated_price_minor: 0, parts_cost_minor: Some(100),
@@ -824,7 +826,7 @@ async fn known_cash_collection_does_not_prove_physical_refund_without_confirmati
     let (pool,tokens,manager,seller,_)=setup_shop_for_repairs().await;
     shift_service::configure_drawer(&pool,tokens.as_ref(),"review-till","Till","review-config").await.expect("drawer");
     let shift=shift_service::open_shift(&pool,tokens.as_ref(),0).await.expect("shift");
-    let ticket=repair_service::create_repair(&pool,tokens.as_ref(),CreateRepairInput {
+    let ticket=repair_service::create_repair(&pool,tokens.as_ref(),CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind:"hardware".into(), customer_name:"".into(), customer_phone:"".into(), device_name:"phone".into(), imei:None, device_lock:None, issue:"screen".into(), accessories:None, due_label:None,
         estimated_price_minor:200, parts_cost_minor:None, part_name:None, part_supplier:None, deposit_minor:0, pay_method:Some("cash".into()), pay_wallet_id:None, technician_name:Some("synthetic technician".into()), warranty_days:None, note:None, deliver_now:true,
     }).await.expect("cash collection");
@@ -886,15 +888,15 @@ async fn known_cash_collection_does_not_prove_physical_refund_without_confirmati
 #[tokio::test]
 async fn undated_cancellation_is_excluded_until_owner_records_its_date() {
     let (pool, tokens, manager_uid, _, _) = setup_shop_for_repairs().await;
-    let delivered = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let delivered = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "fixture phone".into(), imei: None, device_lock: None, issue: "fixture issue".into(), accessories: None, due_label: None,
         estimated_price_minor: 200, parts_cost_minor: Some(50), part_name: None, part_supplier: None, deposit_minor: 0, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("synthetic delivered ticket intake");
-    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput {
+    repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None, 
         id: delivered.id.clone(), final_price_minor: 200, parts_cost_minor: Some(50), pay_method: "cash".into(), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None,
     }).await.expect("synthetic delivered ticket");
 
-    let cancelled = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let cancelled = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "fixture phone".into(), imei: None, device_lock: None, issue: "fixture issue".into(), accessories: None, due_label: None,
         estimated_price_minor: 100, parts_cost_minor: Some(50), part_name: Some("legacy part entry".into()), part_supplier: None, deposit_minor: 20, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("synthetic cancellation intake");
@@ -986,7 +988,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
     let legacy_cancelled = repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "hardware".into(),
             customer_name: "".into(),
             customer_phone: "".into(),
@@ -1208,7 +1210,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
 #[tokio::test]
 async fn historical_used_part_cost_requires_owner_evidence_audits_atomically_and_unblocks_profit() {
     let (pool, tokens, _manager_uid, _seller_uid, product_id) = setup_shop_for_repairs().await;
-    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput {
+    let ticket = repair_service::create_repair(&pool, tokens.as_ref(), CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(),
         device_name: "legacy cost ticket".into(), imei: None, device_lock: None,
         issue: "display".into(), accessories: None, due_label: None,

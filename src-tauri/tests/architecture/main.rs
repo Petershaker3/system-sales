@@ -3606,7 +3606,8 @@ fn every_money_flow_names_its_wallet_number() {
     for required in [
         "sale_effective_wallet_attribution",
         "WHERE kind = 'payment' AND wallet_id = ?1",
-        "WHERE status = 'delivered' AND pay_wallet_id = ?1",
+        "WHERE pay_wallet_id = ?1",
+        "cancellation_refund_wallet_id = ?1",
     ] {
         assert!(
             repo.contains(required),

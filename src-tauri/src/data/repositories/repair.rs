@@ -5,9 +5,9 @@ use std::collections::BTreeMap;
 use sqlx::{Row, SqliteConnection};
 
 use crate::domain::repair::{
-    RepairError, RepairId, RepairKindFinancialBucket, RepairPayMethod, RepairServiceKind,
-    RepairStatus, RepairTechnicianSummary, RepairTicket, RepairsOverview,
-    UndatedRepairCancellation,
+    RepairBrandOption, RepairError, RepairFaultPreset, RepairId, RepairKindFinancialBucket,
+    RepairPartLine, RepairPayMethod, RepairServiceKind, RepairStatus, RepairTechnicianSummary,
+    RepairTicket, RepairsOverview, UndatedRepairCancellation,
 };
 
 pub struct NewRepairRow<'a> {
@@ -36,6 +36,12 @@ pub struct NewRepairRow<'a> {
     pub created_by: &'a str,
     pub created_at: i64,
     pub delivered_at: Option<i64>,
+    pub brand_id: Option<&'a str>,
+    pub model_name: Option<&'a str>,
+    pub device_condition: &'a str,
+    pub due_at: Option<i64>,
+    pub deposit_pay_method: Option<&'a str>,
+    pub deposit_wallet_id: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -388,6 +394,28 @@ pub struct RawRepairRow {
     pub cancelled_parts_cost_minor: Option<i64>,
     pub verified_refund_minor: i64,
     pub refund_source_unresolved: bool,
+    pub brand_id: Option<String>,
+    pub model_name: Option<String>,
+    pub device_condition: String,
+    pub due_at: Option<i64>,
+    pub ready_at: Option<i64>,
+    pub waiting_reason: Option<String>,
+    pub approved_price_minor: Option<i64>,
+    pub approved_at: Option<i64>,
+    pub approved_by: Option<String>,
+    pub approval_method: Option<String>,
+    pub original_estimated_price_minor: Option<i64>,
+    pub deposit_pay_method: Option<String>,
+    pub deposit_wallet_id: Option<String>,
+    pub refund_minor: Option<i64>,
+    pub refund_pay_method: Option<String>,
+    pub refund_wallet_id: Option<String>,
+    pub refunded_at: Option<i64>,
+    pub cancellation_refund_minor: Option<i64>,
+    pub cancellation_refund_pay_method: Option<String>,
+    pub cancellation_refund_wallet_id: Option<String>,
+    pub cancellation_refunded_at: Option<i64>,
+    pub cancellation_refunded_by: Option<String>,
 }
 
 impl RawRepairRow {
@@ -395,6 +423,9 @@ impl RawRepairRow {
         let is_cancelled = self.status == "cancelled";
         let collected_minor = match self.status.as_str() {
             "cancelled" => 0,
+            // With an explicit refund record the shop kept exactly the final
+            // price; without one (historical) the old reading stands.
+            "delivered" if self.refund_minor.is_some() => self.final_price_minor,
             "delivered" => self.final_price_minor.max(self.deposit_minor),
             _ => self.deposit_minor,
         };
@@ -427,7 +458,10 @@ impl RawRepairRow {
             customer_phone: self.customer_phone,
             device_name: self.device_name,
             imei: self.imei,
-            device_lock: self.device_lock,
+            // Masked in every payload (`0062`): the code itself is only
+            // readable through the audited reveal command.
+            has_device_lock: !self.device_lock.is_empty(),
+            device_lock: String::new(),
             issue: self.issue,
             accessories: self.accessories,
             due_label: self.due_label,
@@ -462,6 +496,29 @@ impl RawRepairRow {
             } else {
                 None
             },
+            brand_id: self.brand_id,
+            model_name: self.model_name,
+            device_condition: self.device_condition,
+            due_at: self.due_at,
+            ready_at: self.ready_at,
+            waiting_reason: self.waiting_reason,
+            approved_price_minor: self.approved_price_minor,
+            approved_at: self.approved_at,
+            approved_by: self.approved_by,
+            approval_method: self.approval_method,
+            original_estimated_price_minor: self.original_estimated_price_minor,
+            deposit_pay_method: self.deposit_pay_method,
+            deposit_wallet_id: self.deposit_wallet_id,
+            refund_minor: self.refund_minor,
+            refund_pay_method: self.refund_pay_method,
+            refund_wallet_id: self.refund_wallet_id,
+            refunded_at: self.refunded_at,
+            cancellation_refund_minor: self.cancellation_refund_minor,
+            cancellation_refund_pay_method: self.cancellation_refund_pay_method,
+            cancellation_refund_wallet_id: self.cancellation_refund_wallet_id,
+            cancellation_refunded_at: self.cancellation_refunded_at,
+            cancellation_refunded_by: self.cancellation_refunded_by,
+            part_lines: Vec::new(),
         }
     }
 }
@@ -499,6 +556,28 @@ fn map_raw_row(r: sqlx::sqlite::SqliteRow) -> RawRepairRow {
         cancelled_parts_cost_minor: r.get("cancelled_parts_cost_minor"),
         verified_refund_minor: r.get("verified_refund_minor"),
         refund_source_unresolved: r.get::<i64, _>("refund_source_unresolved") != 0,
+        brand_id: r.get("brand_id"),
+        model_name: r.get("model_name"),
+        device_condition: r.get("device_condition"),
+        due_at: r.get("due_at"),
+        ready_at: r.get("ready_at"),
+        waiting_reason: r.get("waiting_reason"),
+        approved_price_minor: r.get("approved_price_minor"),
+        approved_at: r.get("approved_at"),
+        approved_by: r.get("approved_by"),
+        approval_method: r.get("approval_method"),
+        original_estimated_price_minor: r.get("original_estimated_price_minor"),
+        deposit_pay_method: r.get("deposit_pay_method"),
+        deposit_wallet_id: r.get("deposit_wallet_id"),
+        refund_minor: r.get("refund_minor"),
+        refund_pay_method: r.get("refund_pay_method"),
+        refund_wallet_id: r.get("refund_wallet_id"),
+        refunded_at: r.get("refunded_at"),
+        cancellation_refund_minor: r.get("cancellation_refund_minor"),
+        cancellation_refund_pay_method: r.get("cancellation_refund_pay_method"),
+        cancellation_refund_wallet_id: r.get("cancellation_refund_wallet_id"),
+        cancellation_refunded_at: r.get("cancellation_refunded_at"),
+        cancellation_refunded_by: r.get("cancellation_refunded_by"),
     }
 }
 
@@ -526,6 +605,15 @@ pub async fn find_raw_by_id(
                 r.warranty_days, r.note, r.created_by,
                 COALESCE(u.display_name, r.created_by) AS created_by_name,
                 r.created_at, r.delivered_at, r.cancelled_at,
+                r.brand_id, r.model_name, r.device_condition, r.due_at,
+                r.ready_at, r.waiting_reason, r.approved_price_minor,
+                r.approved_at, r.approved_by, r.approval_method,
+                r.original_estimated_price_minor, r.deposit_pay_method,
+                r.deposit_wallet_id, r.refund_minor, r.refund_pay_method,
+                r.refund_wallet_id, r.refunded_at,
+                r.cancellation_refund_minor, r.cancellation_refund_pay_method,
+                r.cancellation_refund_wallet_id, r.cancellation_refunded_at,
+                r.cancellation_refunded_by,
                 COALESCE(r.cancelled_parts_status, CASE WHEN EXISTS (
                     SELECT 1 FROM repair_legacy_part_reviews l
                      WHERE l.repair_id=r.id AND l.review_kind='used_acknowledged'
@@ -558,14 +646,18 @@ pub async fn insert(
             due_label, status, estimated_price_minor, final_price_minor,
             parts_cost_minor, deposit_minor, pay_method, technician_name,
             warranty_days, note, created_by, created_at, delivered_at,
-            part_name, part_supplier
+            part_name, part_supplier, brand_id, model_name,
+            device_condition, due_at, original_estimated_price_minor,
+            deposit_pay_method, deposit_wallet_id
          ) VALUES (
             ?1, ?2, ?3, ?4, ?5,
             ?6, ?7, ?8, ?9, ?10,
             ?11, ?12, ?13, ?14,
             ?15, ?16, ?17, ?18,
             ?19, ?20, ?21, ?22, ?23,
-            ?24, ?25
+            ?24, ?25, ?26, ?27,
+            ?28, ?29, ?13,
+            ?30, ?31
          )",
     )
     .bind(row.id.as_str())
@@ -593,6 +685,12 @@ pub async fn insert(
     .bind(row.delivered_at)
     .bind(row.part_name)
     .bind(row.part_supplier)
+    .bind(row.brand_id)
+    .bind(row.model_name)
+    .bind(row.device_condition)
+    .bind(row.due_at)
+    .bind(row.deposit_pay_method)
+    .bind(row.deposit_wallet_id)
     .execute(&mut *conn)
     .await?;
 
@@ -612,9 +710,6 @@ pub async fn set_pay_wallet(
     id: &str,
     wallet_id: Option<&str>,
 ) -> Result<(), sqlx::Error> {
-    let Some(wallet_id) = wallet_id else {
-        return Ok(());
-    };
     sqlx::query("UPDATE repairs SET pay_wallet_id = ?2 WHERE id = ?1")
         .bind(id)
         .bind(wallet_id)
@@ -633,6 +728,8 @@ pub async fn update_status_and_details(
     part_name: Option<&str>,
     part_supplier: Option<&str>,
     note: Option<&str>,
+    waiting_reason: Option<Option<&str>>,
+    now_ms: i64,
 ) -> Result<RawRepairRow, sqlx::Error> {
     let existing = find_raw_by_id(conn, id)
         .await?
@@ -644,6 +741,16 @@ pub async fn update_status_and_details(
     let next_part_supplier = part_supplier.unwrap_or(&existing.part_supplier);
     let next_note = note.unwrap_or(&existing.note);
 
+    // `ready_at` stamps the first entry into ready and clears when the
+    // ticket moves back; `waiting_reason` only lives while waiting.
+    let next_waiting_reason: Option<&str> = if status == RepairStatus::Waiting {
+        match waiting_reason {
+            Some(reason) => reason,
+            None => existing.waiting_reason.as_deref(),
+        }
+    } else {
+        None
+    };
     sqlx::query(
         "UPDATE repairs
             SET status = ?1,
@@ -652,7 +759,10 @@ pub async fn update_status_and_details(
                 parts_cost_minor = ?4,
                 note = ?5,
                 part_name = ?6,
-                part_supplier = ?7
+                part_supplier = ?7,
+                ready_at = CASE WHEN ?1 = 'ready'
+                                THEN COALESCE(ready_at, ?9) ELSE NULL END,
+                waiting_reason = ?10
           WHERE id = ?8",
     )
     .bind(status.as_str())
@@ -663,6 +773,8 @@ pub async fn update_status_and_details(
     .bind(next_part_name)
     .bind(next_part_supplier)
     .bind(id)
+    .bind(now_ms)
+    .bind(next_waiting_reason)
     .execute(&mut *conn)
     .await?;
 
@@ -680,6 +792,13 @@ pub struct DeliverRepairUpdate<'a> {
     pub warranty_days: i64,
     pub note: Option<&'a str>,
     pub delivered_at: i64,
+    /// Customer approval recorded atomically with this delivery when the
+    /// final price is above the quoted/previously approved price. `None`
+    /// leaves any approval already on the ticket untouched.
+    pub approved_price_minor: Option<i64>,
+    pub approved_at: Option<i64>,
+    pub approved_by: Option<&'a str>,
+    pub approval_method: Option<&'a str>,
 }
 
 pub async fn mark_delivered(
@@ -704,7 +823,13 @@ pub async fn mark_delivered(
                 technician_name = ?4,
                 warranty_days = ?5,
                 note = ?6,
-                delivered_at = ?7
+                delivered_at = ?7,
+                device_lock = '',
+                waiting_reason = NULL,
+                approved_price_minor = COALESCE(?9, approved_price_minor),
+                approved_at = COALESCE(?10, approved_at),
+                approved_by = COALESCE(?11, approved_by),
+                approval_method = COALESCE(?12, approval_method)
           WHERE id = ?8",
     )
     .bind(update.final_price_minor)
@@ -715,6 +840,10 @@ pub async fn mark_delivered(
     .bind(next_note)
     .bind(effective_delivered_at)
     .bind(update.id)
+    .bind(update.approved_price_minor)
+    .bind(update.approved_at)
+    .bind(update.approved_by)
+    .bind(update.approval_method)
     .execute(&mut *conn)
     .await?;
 
@@ -736,7 +865,7 @@ pub async fn mark_cancelled(
         .ok_or(sqlx::Error::RowNotFound)?;
     let next_note = note.unwrap_or(&existing.note);
 
-    sqlx::query("UPDATE repairs SET status = 'cancelled', note = ?1, cancelled_at = ?2, cancelled_parts_status = ?3, cancelled_parts_cost_minor = ?4 WHERE id = ?5")
+    sqlx::query("UPDATE repairs SET status = 'cancelled', note = ?1, cancelled_at = ?2, cancelled_parts_status = ?3, cancelled_parts_cost_minor = ?4, device_lock = '', waiting_reason = NULL WHERE id = ?5")
         .bind(next_note)
         .bind(cancelled_at)
         .bind(parts_status)
@@ -854,6 +983,15 @@ pub async fn list_all_raw(conn: &mut SqliteConnection) -> Result<Vec<RawRepairRo
                 r.warranty_days, r.note, r.created_by,
                 COALESCE(u.display_name, r.created_by) AS created_by_name,
                 r.created_at, r.delivered_at, r.cancelled_at,
+                r.brand_id, r.model_name, r.device_condition, r.due_at,
+                r.ready_at, r.waiting_reason, r.approved_price_minor,
+                r.approved_at, r.approved_by, r.approval_method,
+                r.original_estimated_price_minor, r.deposit_pay_method,
+                r.deposit_wallet_id, r.refund_minor, r.refund_pay_method,
+                r.refund_wallet_id, r.refunded_at,
+                r.cancellation_refund_minor, r.cancellation_refund_pay_method,
+                r.cancellation_refund_wallet_id, r.cancellation_refunded_at,
+                r.cancellation_refunded_by,
                 COALESCE(r.cancelled_parts_status, CASE WHEN EXISTS (
                     SELECT 1 FROM repair_legacy_part_reviews l
                      WHERE l.repair_id=r.id AND l.review_kind='used_acknowledged'
@@ -902,12 +1040,73 @@ fn accumulate_payment(bucket: &mut RepairKindFinancialBucket, method: &str, amou
     if amount_minor <= 0 {
         return;
     }
+    accumulate_payment_signed(bucket, method, amount_minor);
+}
+
+/// Signed payment-method accumulation: a deposit correction or a refund
+/// dated in this period moves its method's collected figure down (or up)
+/// in this period, never by rewriting the intake period.
+fn accumulate_payment_signed(
+    bucket: &mut RepairKindFinancialBucket,
+    method: &str,
+    signed_minor: i64,
+) {
     match method {
-        "vf" => bucket.vf_collected_minor += amount_minor,
-        "instapay" => bucket.instapay_collected_minor += amount_minor,
-        "card" => bucket.card_collected_minor += amount_minor,
-        _ => bucket.cash_collected_minor += amount_minor,
+        "vf" => bucket.vf_collected_minor += signed_minor,
+        "instapay" => bucket.instapay_collected_minor += signed_minor,
+        "card" => bucket.card_collected_minor += signed_minor,
+        _ => bucket.cash_collected_minor += signed_minor,
     }
+}
+
+/// One append-only deposit correction (`repair_money_adjustments`, `0062`).
+#[derive(Debug, Clone)]
+pub struct RepairMoneyAdjustment {
+    pub repair_id: String,
+    pub signed_minor: i64,
+    pub pay_method: String,
+    pub occurred_at: i64,
+}
+
+pub async fn list_money_adjustments(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<RepairMoneyAdjustment>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT repair_id, signed_minor, pay_method, occurred_at \
+           FROM repair_money_adjustments ORDER BY occurred_at ASC, id ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RepairMoneyAdjustment {
+            repair_id: r.get("repair_id"),
+            signed_minor: r.get("signed_minor"),
+            pay_method: r.get("pay_method"),
+            occurred_at: r.get("occurred_at"),
+        })
+        .collect())
+}
+
+/// The deposit allocation as it stood at intake, per method: the current
+/// allocation minus every later correction for that method. The intake
+/// period reports this; each correction reports signed in its own
+/// `occurred_at` period, so a later edit never rewrites a historical day
+/// and the periods still sum to the current deposit exactly.
+fn original_deposit_allocations(
+    row: &RawRepairRow,
+    adjustments: &[RepairMoneyAdjustment],
+) -> Vec<(String, i64)> {
+    let mut by_method: BTreeMap<String, i64> = BTreeMap::new();
+    if row.deposit_minor > 0 {
+        let method = row.deposit_pay_method.as_deref().unwrap_or("cash");
+        *by_method.entry(method.to_owned()).or_default() += row.deposit_minor;
+    }
+    for adjustment in adjustments {
+        *by_method.entry(adjustment.pay_method.clone()).or_default() -=
+            adjustment.signed_minor;
+    }
+    by_method.into_iter().filter(|(_, amount)| *amount != 0).collect()
 }
 
 fn add_to_bucket(
@@ -917,6 +1116,7 @@ fn add_to_bucket(
     delivered_in_period: bool,
     cancelled_in_period: bool,
     is_open: bool,
+    original_deposit: &[(String, i64)],
 ) {
     // An undated cancellation has no report period. Keep the entire ticket out
     // of financial buckets until its owner records a local calendar date; the
@@ -946,11 +1146,15 @@ fn add_to_bucket(
     if created_in_period || delivered_in_period || cancelled_in_period || is_open {
         bucket.tickets_count += 1;
     }
-    // Deposit collected at intake (cash)
-    if created_in_period && row.deposit_minor > 0 {
-        bucket.deposit_collected_minor += row.deposit_minor;
-        bucket.total_revenue_minor += row.deposit_minor;
-        accumulate_payment(bucket, "cash", row.deposit_minor);
+    // Deposit collected at intake, at its original allocation: a later
+    // correction is dated in its own period (see
+    // `apply_period_adjustment`), so this period never rewrites.
+    if created_in_period {
+        for (method, amount) in original_deposit {
+            bucket.deposit_collected_minor += amount;
+            bucket.total_revenue_minor += amount;
+            accumulate_payment_signed(bucket, method, *amount);
+        }
     }
     // Remaining amount collected on delivery (`pay_method`)
     if row.delivered_at.is_some() && delivered_in_period {
@@ -1014,18 +1218,71 @@ fn add_to_bucket(
     bucket.recorded_profit_minor = bucket.recorded_parts_cost_minor.map(|cost| bucket.total_revenue_minor - cost);
 }
 
-fn apply_period_refund(bucket: &mut RepairKindFinancialBucket, amount: i64) {
+fn apply_period_refund(bucket: &mut RepairKindFinancialBucket, amount: i64, method: &str) {
     bucket.verified_refund_minor += amount;
     bucket.total_revenue_minor -= amount;
-    bucket.cash_collected_minor -= amount;
+    match method {
+        "vf" => bucket.vf_collected_minor -= amount,
+        "instapay" => bucket.instapay_collected_minor -= amount,
+        "card" => bucket.card_collected_minor -= amount,
+        _ => bucket.cash_collected_minor -= amount,
+    }
     if let Some(profit) = &mut bucket.net_profit_minor { *profit -= amount; }
     if let Some(profit) = &mut bucket.recorded_profit_minor { *profit -= amount; }
 }
 
-async fn period_repair_refunds(conn: &mut SqliteConnection, from_ts: Option<i64>, to_ts: Option<i64>) -> Result<BTreeMap<String, i64>, sqlx::Error> {
-    let rows = sqlx::query("SELECT source_id, -SUM(signed_minor) AS amount FROM cash_source_postings WHERE source_kind='repair_cash_refund' AND (?1 IS NULL OR occurred_at>=?1) AND (?2 IS NULL OR occurred_at<=?2) GROUP BY source_id")
+/// A deposit correction dated in this period: signed into deposit
+/// collected, total revenue, its payment method and profit. The intake
+/// period keeps the original allocation, so the two periods sum exact.
+fn apply_period_adjustment(
+    bucket: &mut RepairKindFinancialBucket,
+    signed_minor: i64,
+    method: &str,
+) {
+    bucket.deposit_collected_minor += signed_minor;
+    bucket.total_revenue_minor += signed_minor;
+    accumulate_payment_signed(bucket, method, signed_minor);
+    if let Some(profit) = &mut bucket.net_profit_minor {
+        *profit += signed_minor;
+    }
+    if let Some(profit) = &mut bucket.recorded_profit_minor {
+        *profit += signed_minor;
+    }
+}
+
+/// Verified refunds in the window: proven cash cancellation refunds (the
+/// posting) plus explicit delivery refunds (`0062`, the refund columns)
+/// plus cancellation refunds with a recorded destination (`0063`, the
+/// cancellation columns). A cash refund recorded in columns also has a
+/// posting — it is counted once, from the columns, with its real method
+/// and destination date.
+async fn period_repair_refunds(conn: &mut SqliteConnection, from_ts: Option<i64>, to_ts: Option<i64>) -> Result<Vec<(String, i64, String)>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT source_id AS repair_id, -SUM(signed_minor) AS amount, 'cash' AS method
+           FROM cash_source_postings p
+          WHERE p.source_kind='repair_cash_refund'
+            AND (?1 IS NULL OR p.occurred_at>=?1) AND (?2 IS NULL OR p.occurred_at<=?2)
+            AND NOT EXISTS (SELECT 1 FROM repairs r
+                             WHERE r.id=p.source_id
+                               AND (r.refund_minor IS NOT NULL
+                                    OR r.cancellation_refund_minor IS NOT NULL))
+          GROUP BY p.source_id
+         UNION ALL
+         SELECT id, refund_minor, COALESCE(refund_pay_method,'cash')
+           FROM repairs
+          WHERE refund_minor IS NOT NULL AND refunded_at IS NOT NULL
+            AND (?1 IS NULL OR refunded_at>=?1) AND (?2 IS NULL OR refunded_at<=?2)
+         UNION ALL
+         SELECT id, cancellation_refund_minor,
+                COALESCE(cancellation_refund_pay_method,'cash')
+           FROM repairs
+          WHERE cancellation_refund_minor IS NOT NULL
+            AND cancellation_refunded_at IS NOT NULL
+            AND (?1 IS NULL OR cancellation_refunded_at>=?1)
+            AND (?2 IS NULL OR cancellation_refunded_at<=?2)",
+    )
         .bind(from_ts).bind(to_ts).fetch_all(conn).await?;
-    Ok(rows.into_iter().map(|r| (r.get("source_id"), r.get("amount"))).collect())
+    Ok(rows.into_iter().map(|r| (r.get("repair_id"), r.get("amount"), r.get("method"))).collect())
 }
 
 pub async fn build_overview(
@@ -1037,6 +1294,17 @@ pub async fn build_overview(
     let undated_cancellations = list_undated_cancellations(conn).await?;
     let raw_rows = list_all_raw(conn).await?;
     let refunds = period_repair_refunds(conn, from_ts, to_ts).await?;
+    // Every deposit correction, grouped by ticket: the intake period reads
+    // the original allocation (current minus corrections), and each
+    // correction is signed into its own `occurred_at` period.
+    let mut adjustments_by_repair: BTreeMap<String, Vec<RepairMoneyAdjustment>> =
+        BTreeMap::new();
+    for adjustment in list_money_adjustments(conn).await? {
+        adjustments_by_repair
+            .entry(adjustment.repair_id.clone())
+            .or_default()
+            .push(adjustment);
+    }
 
     let mut hardware = RepairKindFinancialBucket::empty("hardware", include_cost);
     let mut software = RepairKindFinancialBucket::empty("software", include_cost);
@@ -1056,7 +1324,8 @@ pub async fn build_overview(
     let mut visible_tickets = Vec::new();
 
     for row in raw_rows {
-        let period_refund = refunds.get(&row.id).copied().unwrap_or(0);
+        let row_refunds: Vec<&(String, i64, String)> =
+            refunds.iter().filter(|(id, _, _)| id == &row.id).collect();
         let is_open = matches!(
             row.status.as_str(),
             "received" | "diagnosing" | "waiting" | "ready"
@@ -1069,6 +1338,21 @@ pub async fn build_overview(
         let cancelled_in_period = row.cancelled_at
             .map(|at| in_window(at, from_ts, to_ts))
             .unwrap_or(false);
+        let undated_cancellation = row.status == "cancelled" && row.cancelled_at.is_none();
+        let row_adjustments: &[RepairMoneyAdjustment] = adjustments_by_repair
+            .get(&row.id)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let original_deposit = original_deposit_allocations(&row, row_adjustments);
+        let period_adjustments: Vec<&RepairMoneyAdjustment> = if undated_cancellation {
+            Vec::new()
+        } else {
+            row_adjustments
+                .iter()
+                .filter(|a| in_window(a.occurred_at, from_ts, to_ts))
+                .collect()
+        };
+        let adjustment_in_period = !period_adjustments.is_empty();
 
         if row.service_kind == "software" {
             add_to_bucket(
@@ -1078,6 +1362,7 @@ pub async fn build_overview(
                 delivered_in_period,
                 cancelled_in_period,
                 is_open,
+                &original_deposit,
             );
         } else {
             add_to_bucket(
@@ -1087,6 +1372,7 @@ pub async fn build_overview(
                 delivered_in_period,
                 cancelled_in_period,
                 is_open,
+                &original_deposit,
             );
         }
         add_to_bucket(
@@ -1096,11 +1382,25 @@ pub async fn build_overview(
             delivered_in_period,
             cancelled_in_period,
             is_open,
+            &original_deposit,
         );
-        if period_refund != 0 {
-            if row.service_kind == "software" { apply_period_refund(&mut software, period_refund); }
-            else { apply_period_refund(&mut hardware, period_refund); }
-            apply_period_refund(&mut combined, period_refund);
+        for adjustment in &period_adjustments {
+            if row.service_kind == "software" {
+                apply_period_adjustment(&mut software, adjustment.signed_minor, &adjustment.pay_method);
+            } else {
+                apply_period_adjustment(&mut hardware, adjustment.signed_minor, &adjustment.pay_method);
+            }
+            apply_period_adjustment(&mut combined, adjustment.signed_minor, &adjustment.pay_method);
+            if let Some(tech) = row.technician_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                let entry = tech_map.entry(tech.to_owned()).or_default();
+                if row.service_kind == "software" { entry.sw_rev += adjustment.signed_minor; }
+                else { entry.hw_rev += adjustment.signed_minor; }
+            }
+        }
+        for (_, period_refund, refund_method) in &row_refunds {
+            if row.service_kind == "software" { apply_period_refund(&mut software, *period_refund, refund_method); }
+            else { apply_period_refund(&mut hardware, *period_refund, refund_method); }
+            apply_period_refund(&mut combined, *period_refund, refund_method);
             if let Some(tech) = row.technician_name.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let entry = tech_map.entry(tech.to_owned()).or_default();
                 if row.service_kind == "software" { entry.sw_rev -= period_refund; }
@@ -1109,7 +1409,6 @@ pub async fn build_overview(
         }
 
         // Technician breakdown in period
-        let undated_cancellation = row.status == "cancelled" && row.cancelled_at.is_none();
         if !undated_cancellation && (created_in_period || delivered_in_period || is_open) {
             if let Some(tech) = row
                 .technician_name
@@ -1124,8 +1423,10 @@ pub async fn build_overview(
                     entry.hw_count += 1;
                 }
                 let mut rev_in_period = 0;
-                if created_in_period && row.deposit_minor > 0 {
-                    rev_in_period += row.deposit_minor;
+                if created_in_period {
+                    // Original intake allocation; corrections land signed
+                    // in their own period above.
+                    rev_in_period += original_deposit.iter().map(|(_, amount)| amount).sum::<i64>();
                 }
                 if row.delivered_at.is_some() && delivered_in_period {
                     entry.delivered_count += 1;
@@ -1170,7 +1471,7 @@ pub async fn build_overview(
 
         let pending_part_settlement =
             row.status == "cancelled" && row.cancelled_parts_status.is_none();
-        if is_open || created_in_period || delivered_in_period || cancelled_in_period || pending_part_settlement {
+        if is_open || created_in_period || delivered_in_period || cancelled_in_period || pending_part_settlement || adjustment_in_period {
             visible_tickets.push(row.into_ticket(include_cost));
         }
     }
@@ -1201,6 +1502,22 @@ pub async fn build_overview(
             .then_with(|| a.technician_name.cmp(&b.technician_name))
     });
 
+    // Part lines ride on their ticket; presets/suggestions/brands are the
+    // intake pickers' data, derived from history so nothing is typed twice.
+    let mut lines_by_repair: BTreeMap<String, Vec<RepairPartLine>> = BTreeMap::new();
+    for line in list_all_part_lines(conn, include_cost).await? {
+        lines_by_repair.entry(line.repair_id.clone()).or_default().push(line);
+    }
+    for ticket in &mut visible_tickets {
+        if let Some(lines) = lines_by_repair.remove(&ticket.id) {
+            ticket.part_lines = lines;
+        }
+    }
+    let fault_presets = list_fault_presets(conn, false).await?;
+    let model_suggestions = model_suggestions(conn).await?;
+    let technician_suggestions = technician_suggestions(conn).await?;
+    let brands = list_brand_options(conn).await?;
+
     Ok(RepairsOverview {
         tickets: visible_tickets,
         hardware,
@@ -1208,6 +1525,10 @@ pub async fn build_overview(
         combined,
         technicians,
         undated_cancellations,
+        fault_presets,
+        model_suggestions,
+        technician_suggestions,
+        brands,
     })
 }
 
@@ -1229,7 +1550,7 @@ pub async fn capture_cash_delivery(conn: &mut SqliteConnection, id: &str, actor:
 /// by known cash receipt postings. Mixed or historical sources remain outside
 /// this partial projection rather than being falsely identified as cash.
 pub async fn capture_proven_cash_refund(conn: &mut SqliteConnection, id: &str, refund_minor: i64, actor: &str, occurred_at: i64) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query("INSERT INTO cash_source_postings(source_kind,source_id,shift_id,drawer_id,signed_minor,actor_id,occurred_at) SELECT 'repair_cash_refund',r.id,sh.id,sd.drawer_id,-?2,?3,?4 FROM repairs r LEFT JOIN shifts sh ON sh.status='open' AND ?4>=sh.opened_at LEFT JOIN shift_drawers sd ON sd.shift_id=sh.id WHERE r.id=?1 AND r.status='cancelled' AND r.pay_method='cash' AND ?2>0 AND ?2=(SELECT COALESCE(SUM(p.signed_minor),0) FROM cash_source_postings p WHERE p.source_id=r.id AND p.source_kind IN ('repair_deposit','repair_delivery'))")
+    let result = sqlx::query("INSERT INTO cash_source_postings(source_kind,source_id,shift_id,drawer_id,signed_minor,actor_id,occurred_at) SELECT 'repair_cash_refund',r.id,sh.id,sd.drawer_id,-?2,?3,?4 FROM repairs r LEFT JOIN shifts sh ON sh.status='open' AND ?4>=sh.opened_at LEFT JOIN shift_drawers sd ON sd.shift_id=sh.id WHERE r.id=?1 AND r.status='cancelled' AND r.pay_method='cash' AND NOT EXISTS (SELECT 1 FROM cash_source_postings x WHERE x.source_kind='repair_cash_refund' AND x.source_id=r.id) AND ?2>0 AND ?2=(SELECT COALESCE(SUM(p.signed_minor),0) FROM cash_source_postings p WHERE p.source_id=r.id AND p.source_kind IN ('repair_deposit','repair_delivery'))")
         .bind(id).bind(refund_minor).bind(actor).bind(occurred_at).execute(&mut *conn).await?;
     Ok(result.rows_affected() == 1)
 }
@@ -1242,6 +1563,644 @@ pub async fn record_uncertain_repair_refund(conn: &mut SqliteConnection, id: &st
     Ok(())
 }
 
+
+// ---------------------------------------------------------------------------
+// Repairs redesign (`0062`): part lines, fault presets, pickers, patch,
+// refund and lock helpers. All SQL for the redesign lives here.
+// ---------------------------------------------------------------------------
+
+fn map_part_line(r: sqlx::sqlite::SqliteRow, include_cost: bool) -> RepairPartLine {
+    RepairPartLine {
+        id: r.get("id"),
+        repair_id: r.get("repair_id"),
+        state: r.get("state"),
+        part_name: r.get("part_name"),
+        // Part price is cost: a seller who may not view cost gets `None`,
+        // never a fabricated zero.
+        price_minor: include_cost.then(|| r.get::<i64, _>("price_minor")),
+        supplier_id: r.get("supplier_id"),
+        supplier_name: r.get("supplier_name"),
+        product_id: r.get("product_id"),
+        created_by: r.get("created_by"),
+        created_at: r.get("created_at"),
+        confirmed_by: r.get("confirmed_by"),
+        confirmed_at: r.get("confirmed_at"),
+        removed_by: r.get("removed_by"),
+        removed_at: r.get("removed_at"),
+    }
+}
+
+pub async fn list_part_lines(
+    conn: &mut SqliteConnection,
+    repair_id: &str,
+    include_cost: bool,
+) -> Result<Vec<RepairPartLine>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, repair_id, state, part_name, price_minor, supplier_id, supplier_name, product_id, created_by, created_at, confirmed_by, confirmed_at, removed_by, removed_at FROM repair_part_lines WHERE repair_id = ?1 ORDER BY created_at ASC, id ASC",
+    )
+    .bind(repair_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| map_part_line(r, include_cost)).collect())
+}
+
+pub async fn list_all_part_lines(
+    conn: &mut SqliteConnection,
+    include_cost: bool,
+) -> Result<Vec<RepairPartLine>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, repair_id, state, part_name, price_minor, supplier_id, supplier_name, product_id, created_by, created_at, confirmed_by, confirmed_at, removed_by, removed_at FROM repair_part_lines ORDER BY repair_id ASC, created_at ASC, id ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().map(|r| map_part_line(r, include_cost)).collect())
+}
+
+pub struct NewPartLine<'a> {
+    pub id: &'a str,
+    pub repair_id: &'a str,
+    pub state: &'a str,
+    pub part_name: &'a str,
+    pub price_minor: i64,
+    pub supplier_id: Option<&'a str>,
+    pub supplier_name: &'a str,
+    pub product_id: Option<&'a str>,
+    pub created_by: &'a str,
+    pub created_at: i64,
+}
+
+pub async fn insert_part_line(
+    conn: &mut SqliteConnection,
+    line: NewPartLine<'_>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO repair_part_lines \
+            (id, repair_id, state, part_name, price_minor, supplier_id, \
+             supplier_name, product_id, created_by, created_at, \
+             confirmed_by, confirmed_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, \
+                 CASE WHEN ?3 = 'used' THEN ?9 END, \
+                 CASE WHEN ?3 = 'used' THEN ?10 END)",
+    )
+    .bind(line.id)
+    .bind(line.repair_id)
+    .bind(line.state)
+    .bind(line.part_name)
+    .bind(line.price_minor)
+    .bind(line.supplier_id)
+    .bind(line.supplier_name)
+    .bind(line.product_id)
+    .bind(line.created_by)
+    .bind(line.created_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Reprice / rename / re-supplier an expected line (money/part edit).
+pub async fn update_part_line(
+    conn: &mut SqliteConnection,
+    line_id: &str,
+    part_name: &str,
+    price_minor: i64,
+    supplier_id: Option<&str>,
+    supplier_name: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE repair_part_lines SET part_name = ?2, price_minor = ?3, \
+                supplier_id = ?4, supplier_name = ?5 \
+          WHERE id = ?1 AND state = 'expected'",
+    )
+    .bind(line_id)
+    .bind(part_name)
+    .bind(price_minor)
+    .bind(supplier_id)
+    .bind(supplier_name)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn set_part_line_state(
+    conn: &mut SqliteConnection,
+    line_id: &str,
+    state: &str,
+    actor: &str,
+    at: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE repair_part_lines SET state = ?2, \
+                confirmed_by = CASE WHEN ?2 = 'used' THEN ?3 ELSE confirmed_by END, \
+                confirmed_at = CASE WHEN ?2 = 'used' THEN ?4 ELSE confirmed_at END, \
+                removed_by = CASE WHEN ?2 = 'removed' THEN ?3 ELSE removed_by END, \
+                removed_at = CASE WHEN ?2 = 'removed' THEN ?4 ELSE removed_at END \
+          WHERE id = ?1 AND state = 'expected'",
+    )
+    .bind(line_id)
+    .bind(state)
+    .bind(actor)
+    .bind(at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Link a stock-issued product to a line so the same part is never counted
+/// twice (stock issue cost and line price are one fact).
+pub async fn link_part_line_product(
+    conn: &mut SqliteConnection,
+    line_id: &str,
+    product_id: &str,
+    price_minor: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE repair_part_lines SET product_id = ?2, price_minor = ?3 \
+          WHERE id = ?1 AND state IN ('expected', 'used')",
+    )
+    .bind(line_id)
+    .bind(product_id)
+    .bind(price_minor)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Sum of confirmed (`used`) line prices; `None` when the ticket has no
+/// lines at all (legacy ticket — legacy fields are its truth).
+pub async fn used_part_lines_cost(
+    conn: &mut SqliteConnection,
+    repair_id: &str,
+) -> Result<Option<i64>, sqlx::Error> {
+    let (count, cost): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN state = 'used' \
+                    THEN price_minor ELSE 0 END), 0) \
+           FROM repair_part_lines WHERE repair_id = ?1",
+    )
+    .bind(repair_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok((count > 0).then_some(cost))
+}
+
+pub async fn has_part_lines(
+    conn: &mut SqliteConnection,
+    repair_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM repair_part_lines WHERE repair_id = ?1)")
+        .bind(repair_id)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+pub async fn supplier_name_by_id(
+    conn: &mut SqliteConnection,
+    supplier_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT name FROM suppliers WHERE id = ?1")
+        .bind(supplier_id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+pub async fn brand_exists(
+    conn: &mut SqliteConnection,
+    brand_id: &str,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM brands WHERE id = ?1)")
+        .bind(brand_id)
+        .fetch_one(&mut *conn)
+        .await
+}
+
+pub async fn list_brand_options(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<RepairBrandOption>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, name, hidden, sort_order FROM brands \
+          ORDER BY sort_order ASC, name ASC, id ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RepairBrandOption {
+            id: r.get("id"),
+            name: r.get("name"),
+            hidden: r.get::<i64, _>("hidden") != 0,
+            sort_order: r.get("sort_order"),
+        })
+        .collect())
+}
+
+/// Every model the shop has written before: repair models ∪ product models.
+pub async fn model_suggestions(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT model FROM ( \
+            SELECT model_name AS model FROM repairs \
+             WHERE model_name IS NOT NULL AND trim(model_name) <> '' \
+            UNION \
+            SELECT model FROM products \
+             WHERE model IS NOT NULL AND trim(model) <> '' \
+         ) ORDER BY model COLLATE NOCASE ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn technician_suggestions(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<String>, sqlx::Error> {
+    let rows: Vec<String> = sqlx::query_scalar(
+        "SELECT DISTINCT technician_name FROM repairs \
+          WHERE technician_name IS NOT NULL AND trim(technician_name) <> '' \
+          ORDER BY technician_name COLLATE NOCASE ASC",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows)
+}
+
+pub async fn list_fault_presets(
+    conn: &mut SqliteConnection,
+    include_hidden: bool,
+) -> Result<Vec<RepairFaultPreset>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, label, service_kind, sort_order, hidden \
+           FROM repair_fault_presets \
+          WHERE (?1 = 1 OR hidden = 0) \
+          ORDER BY service_kind ASC, sort_order ASC, label COLLATE NOCASE ASC",
+    )
+    .bind(i64::from(include_hidden))
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows
+        .into_iter()
+        .map(|r| RepairFaultPreset {
+            id: r.get("id"),
+            label: r.get("label"),
+            service_kind: r.get("service_kind"),
+            sort_order: r.get("sort_order"),
+            hidden: r.get::<i64, _>("hidden") != 0,
+        })
+        .collect())
+}
+
+/// Insert a preset, or un-hide the existing one with the same label/kind
+/// (adding a chip the shop hid before brings it back instead of erroring).
+pub async fn upsert_fault_preset(
+    conn: &mut SqliteConnection,
+    id: &str,
+    label: &str,
+    service_kind: &str,
+    sort_order: i64,
+    created_by: &str,
+    created_at: i64,
+) -> Result<RepairFaultPreset, sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO repair_fault_presets \
+            (id, label, service_kind, sort_order, hidden, created_by, created_at) \
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6) \
+         ON CONFLICT(label, service_kind) DO UPDATE SET hidden = 0",
+    )
+    .bind(id)
+    .bind(label)
+    .bind(service_kind)
+    .bind(sort_order)
+    .bind(created_by)
+    .bind(created_at)
+    .execute(&mut *conn)
+    .await?;
+    let row = sqlx::query(
+        "SELECT id, label, service_kind, sort_order, hidden \
+           FROM repair_fault_presets \
+          WHERE label = ?1 COLLATE NOCASE AND service_kind = ?2",
+    )
+    .bind(label)
+    .bind(service_kind)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(RepairFaultPreset {
+        id: row.get("id"),
+        label: row.get("label"),
+        service_kind: row.get("service_kind"),
+        sort_order: row.get("sort_order"),
+        hidden: row.get::<i64, _>("hidden") != 0,
+    })
+}
+
+pub async fn hide_fault_preset(
+    conn: &mut SqliteConnection,
+    preset_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE repair_fault_presets SET hidden = 1 WHERE id = ?1 AND hidden = 0",
+    )
+    .bind(preset_id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+pub async fn fault_preset_count(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM repair_fault_presets")
+        .fetch_one(&mut *conn)
+        .await
+}
+
+/// The merged ticket row the classified edit command writes in one UPDATE.
+/// The service computes every value; this only persists them.
+pub struct RepairPatchRow<'a> {
+    pub id: &'a str,
+    pub customer_name: &'a str,
+    pub customer_phone: &'a str,
+    pub brand_id: Option<&'a str>,
+    pub model_name: Option<&'a str>,
+    pub device_name: &'a str,
+    pub issue: &'a str,
+    pub accessories: &'a str,
+    pub device_condition: &'a str,
+    pub due_label: &'a str,
+    pub due_at: Option<i64>,
+    pub technician_name: Option<&'a str>,
+    pub note: &'a str,
+    pub estimated_price_minor: i64,
+    pub final_price_minor: i64,
+    pub parts_cost_minor: i64,
+    pub deposit_minor: i64,
+    pub deposit_pay_method: Option<&'a str>,
+    pub deposit_wallet_id: Option<&'a str>,
+    pub approved_price_minor: Option<i64>,
+    pub approved_at: Option<i64>,
+    pub approved_by: Option<&'a str>,
+    pub approval_method: Option<&'a str>,
+    pub waiting_reason: Option<&'a str>,
+    pub part_name: &'a str,
+    pub part_supplier: &'a str,
+    pub imei: Option<&'a str>,
+    pub device_lock: &'a str,
+}
+
+pub async fn apply_repair_patch(
+    conn: &mut SqliteConnection,
+    row: RepairPatchRow<'_>,
+) -> Result<RawRepairRow, sqlx::Error> {
+    sqlx::query(
+        "UPDATE repairs SET \
+            customer_name = ?2, customer_phone = ?3, brand_id = ?4, \
+            model_name = ?5, device_name = ?6, issue = ?7, accessories = ?8, \
+            device_condition = ?9, due_label = ?10, due_at = ?11, \
+            technician_name = ?12, note = ?13, estimated_price_minor = ?14, \
+            final_price_minor = ?15, parts_cost_minor = ?16, \
+            deposit_minor = ?17, deposit_pay_method = ?18, \
+            deposit_wallet_id = ?19, approved_price_minor = ?20, \
+            approved_at = ?21, approved_by = ?22, approval_method = ?23, \
+            waiting_reason = CASE WHEN status = 'waiting' THEN ?24 \
+                                  ELSE waiting_reason END, \
+            part_name = ?25, part_supplier = ?26, \
+            imei = ?27, device_lock = ?28 \
+          WHERE id = ?1",
+    )
+    .bind(row.id)
+    .bind(row.customer_name)
+    .bind(row.customer_phone)
+    .bind(row.brand_id)
+    .bind(row.model_name)
+    .bind(row.device_name)
+    .bind(row.issue)
+    .bind(row.accessories)
+    .bind(row.device_condition)
+    .bind(row.due_label)
+    .bind(row.due_at)
+    .bind(row.technician_name)
+    .bind(row.note)
+    .bind(row.estimated_price_minor)
+    .bind(row.final_price_minor)
+    .bind(row.parts_cost_minor)
+    .bind(row.deposit_minor)
+    .bind(row.deposit_pay_method)
+    .bind(row.deposit_wallet_id)
+    .bind(row.approved_price_minor)
+    .bind(row.approved_at)
+    .bind(row.approved_by)
+    .bind(row.approval_method)
+    .bind(row.waiting_reason)
+    .bind(row.part_name)
+    .bind(row.part_supplier)
+    .bind(row.imei)
+    .bind(row.device_lock)
+    .execute(&mut *conn)
+    .await?;
+    find_raw_by_id(conn, row.id)
+        .await?
+        .ok_or(sqlx::Error::RowNotFound)
+}
+
+/// Record the explicit delivery refund (final below deposit) on the ticket.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_delivery_refund(
+    conn: &mut SqliteConnection,
+    id: &str,
+    refund_minor: i64,
+    refund_pay_method: &str,
+    refund_wallet_id: Option<&str>,
+    refunded_by: &str,
+    refunded_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE repairs SET refund_minor = ?2, refund_pay_method = ?3, \
+                refund_wallet_id = ?4, refunded_by = ?5, refunded_at = ?6 \
+          WHERE id = ?1 AND refund_minor IS NULL",
+    )
+    .bind(id)
+    .bind(refund_minor)
+    .bind(refund_pay_method)
+    .bind(refund_wallet_id)
+    .bind(refunded_by)
+    .bind(refunded_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Record a cancellation refund's actual destination (`0063`) on the
+/// ticket, in the same transaction as the cancellation itself.
+#[allow(clippy::too_many_arguments)]
+pub async fn record_cancellation_refund(
+    conn: &mut SqliteConnection,
+    id: &str,
+    refund_minor: i64,
+    refund_pay_method: &str,
+    refund_wallet_id: Option<&str>,
+    refunded_by: &str,
+    refunded_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE repairs SET cancellation_refund_minor = ?2, \
+                cancellation_refund_pay_method = ?3, \
+                cancellation_refund_wallet_id = ?4, \
+                cancellation_refunded_by = ?5, \
+                cancellation_refunded_at = ?6 \
+          WHERE id = ?1 AND cancellation_refund_minor IS NULL",
+    )
+    .bind(id)
+    .bind(refund_minor)
+    .bind(refund_pay_method)
+    .bind(refund_wallet_id)
+    .bind(refunded_by)
+    .bind(refunded_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Cash posting for a cancellation refund the operator stated went out in
+/// cash, attributed to the open shift when there is one (shifts stay
+/// optional). The posting table holds one `repair_cash_refund` per ticket;
+/// when an earlier cash delivery refund already holds it, the columns are
+/// the record and shift totals add this outflow from them (see
+/// `compute_shift_totals`).
+pub async fn capture_cash_cancellation_refund(
+    conn: &mut SqliteConnection,
+    id: &str,
+    refund_minor: i64,
+    actor: &str,
+    occurred_at: i64,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "INSERT INTO cash_source_postings \
+            (source_kind, source_id, shift_id, drawer_id, signed_minor, actor_id, occurred_at) \
+         SELECT 'repair_cash_refund', ?1, sh.id, sd.drawer_id, -?2, ?3, ?4 \
+           FROM (SELECT 1) x \
+           LEFT JOIN shifts sh ON sh.status = 'open' AND ?4 >= sh.opened_at \
+           LEFT JOIN shift_drawers sd ON sd.shift_id = sh.id \
+          WHERE NOT EXISTS (SELECT 1 FROM cash_source_postings p \
+                             WHERE p.source_kind = 'repair_cash_refund' \
+                               AND p.source_id = ?1)",
+    )
+    .bind(id)
+    .bind(refund_minor)
+    .bind(actor)
+    .bind(occurred_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}
+
+/// Cash posting for a cash delivery refund, attributed to the open shift
+/// when there is one (shifts stay optional).
+pub async fn capture_cash_delivery_refund(
+    conn: &mut SqliteConnection,
+    id: &str,
+    refund_minor: i64,
+    actor: &str,
+    occurred_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO cash_source_postings \
+            (source_kind, source_id, shift_id, drawer_id, signed_minor, actor_id, occurred_at) \
+         SELECT 'repair_cash_refund', ?1, sh.id, sd.drawer_id, -?2, ?3, ?4 \
+           FROM (SELECT 1) x \
+           LEFT JOIN shifts sh ON sh.status = 'open' AND ?4 >= sh.opened_at \
+           LEFT JOIN shift_drawers sd ON sd.shift_id = sh.id \
+          WHERE NOT EXISTS (SELECT 1 FROM cash_source_postings p \
+                             WHERE p.source_kind = 'repair_cash_refund' \
+                               AND p.source_id = ?1)",
+    )
+    .bind(id)
+    .bind(refund_minor)
+    .bind(actor)
+    .bind(occurred_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// Append-only deposit-delta record for a classified money edit.
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_money_adjustment(
+    conn: &mut SqliteConnection,
+    id: &str,
+    repair_id: &str,
+    signed_minor: i64,
+    pay_method: &str,
+    wallet_id: Option<&str>,
+    actor: &str,
+    occurred_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO repair_money_adjustments \
+            (id, repair_id, kind, signed_minor, pay_method, wallet_id, \
+             shift_id, drawer_id, actor_id, occurred_at) \
+         SELECT ?1, ?2, 'deposit_delta', ?3, ?4, ?5, sh.id, sd.drawer_id, ?6, ?7 \
+           FROM (SELECT 1) x \
+           LEFT JOIN shifts sh ON sh.status = 'open' AND ?7 >= sh.opened_at \
+           LEFT JOIN shift_drawers sd ON sd.shift_id = sh.id",
+    )
+    .bind(id)
+    .bind(repair_id)
+    .bind(signed_minor)
+    .bind(pay_method)
+    .bind(wallet_id)
+    .bind(actor)
+    .bind(occurred_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+/// The stored lock code, for the audited reveal command only.
+pub async fn device_lock_by_id(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT device_lock FROM repairs WHERE id = ?1")
+        .bind(id)
+        .fetch_optional(&mut *conn)
+        .await
+}
+
+pub async fn first_expected_part_line_id(
+    conn: &mut SqliteConnection,
+    repair_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM repair_part_lines           WHERE repair_id = ?1 AND state = 'expected'           ORDER BY created_at ASC, id ASC LIMIT 1",
+    )
+    .bind(repair_id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+/// Stock-issued part cost not yet represented by a used line, so delivery
+/// can add it exactly once alongside the lines' truth.
+pub async fn unlinked_stock_parts_cost(
+    conn: &mut SqliteConnection,
+    repair_id: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(i.unit_cost_minor), 0) FROM repair_part_issues i           WHERE i.repair_id = ?1 AND NOT EXISTS (               SELECT 1 FROM repair_part_lines l                WHERE l.repair_id = i.repair_id AND l.state = 'used'                  AND l.product_id = i.product_id)",
+    )
+    .bind(repair_id)
+    .fetch_one(&mut *conn)
+    .await
+}
+
+pub async fn set_parts_cost(
+    conn: &mut SqliteConnection,
+    id: &str,
+    parts_cost_minor: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE repairs SET parts_cost_minor = ?2 WHERE id = ?1")
+        .bind(id)
+        .bind(parts_cost_minor)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod accounting_tests {
     use super::*;
@@ -1251,12 +2210,13 @@ mod accounting_tests {
         use sqlx::Connection;
         let mut conn = SqliteConnection::connect("sqlite::memory:").await.unwrap();
         sqlx::query("CREATE TABLE cash_source_postings (source_kind TEXT, source_id TEXT, signed_minor INTEGER, occurred_at INTEGER)").execute(&mut conn).await.unwrap();
+        sqlx::query("CREATE TABLE repairs (id TEXT, refund_minor INTEGER, refund_pay_method TEXT, refunded_at INTEGER, cancellation_refund_minor INTEGER, cancellation_refund_pay_method TEXT, cancellation_refunded_at INTEGER)").execute(&mut conn).await.unwrap();
         sqlx::query("INSERT INTO cash_source_postings VALUES ('repair_cash_refund','r1',-200,2000),('repair_deposit','r1',200,1000)").execute(&mut conn).await.unwrap();
         assert!(period_repair_refunds(&mut conn, Some(1000), Some(1999)).await.unwrap().is_empty());
         let payout = period_repair_refunds(&mut conn, Some(2000), Some(2999)).await.unwrap();
-        assert_eq!(payout.get("r1"), Some(&200));
+        assert_eq!(payout, vec![("r1".to_string(), 200, "cash".to_string())]);
         let mut bucket = RepairKindFinancialBucket::empty("hardware", true);
-        apply_period_refund(&mut bucket, *payout.get("r1").unwrap());
+        apply_period_refund(&mut bucket, payout[0].1, &payout[0].2);
         assert_eq!(bucket.total_revenue_minor, -200);
         assert_eq!(bucket.recorded_profit_minor, Some(-200));
         assert_eq!(bucket.cash_collected_minor, -200);
@@ -1275,13 +2235,23 @@ mod accounting_tests {
             delivered_at: (status == "delivered").then_some(2), cancelled_at: (status == "cancelled").then_some(3),
             cancelled_parts_status: parts_status.map(str::to_owned), cancelled_parts_cost_minor: cancel_cost,
             verified_refund_minor: 0, refund_source_unresolved: false,
+            brand_id: None, model_name: None, device_condition: String::new(),
+            due_at: None, ready_at: None, waiting_reason: None,
+            approved_price_minor: None, approved_at: None, approved_by: None,
+            approval_method: None, original_estimated_price_minor: None,
+            deposit_pay_method: None, deposit_wallet_id: None,
+            refund_minor: None, refund_pay_method: None, refund_wallet_id: None,
+            refunded_at: None,
+            cancellation_refund_minor: None, cancellation_refund_pay_method: None,
+            cancellation_refund_wallet_id: None, cancellation_refunded_at: None,
+            cancellation_refunded_by: None,
         }
     }
 
     #[test]
     fn open_estimate_does_not_enter_actual_cost_or_profit() {
         let mut bucket = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut bucket, &row("received", None, None), true, false, false, true);
+        add_to_bucket(&mut bucket, &row("received", None, None), true, false, false, true, &original_deposit_allocations(&row("received", None, None), &[]));
         assert_eq!(bucket.parts_cost_minor, Some(0));
         assert_eq!(bucket.net_profit_minor, Some(100));
     }
@@ -1289,7 +2259,7 @@ mod accounting_tests {
     #[test]
     fn delivery_recognizes_final_cost_in_delivery_period() {
         let mut bucket = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut bucket, &row("delivered", None, None), true, true, false, false);
+        add_to_bucket(&mut bucket, &row("delivered", None, None), true, true, false, false, &original_deposit_allocations(&row("delivered", None, None), &[]));
         assert_eq!(bucket.parts_cost_minor, Some(500));
         assert_eq!(bucket.net_profit_minor, Some(500));
     }
@@ -1297,22 +2267,22 @@ mod accounting_tests {
     #[test]
     fn cancellation_cost_requires_explicit_disposition() {
         let mut no_parts = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut no_parts, &row("cancelled", Some("no_parts"), None), false, false, true, false);
+        add_to_bucket(&mut no_parts, &row("cancelled", Some("no_parts"), None), false, false, true, false, &original_deposit_allocations(&row("cancelled", Some("no_parts"), None), &[]));
         assert_eq!(no_parts.parts_cost_minor, Some(0));
         assert_eq!(no_parts.net_profit_minor, Some(0));
 
         let mut used = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut used, &row("cancelled", Some("used"), Some(250)), false, false, true, false);
+        add_to_bucket(&mut used, &row("cancelled", Some("used"), Some(250)), false, false, true, false, &original_deposit_allocations(&row("cancelled", Some("used"), Some(250)), &[]));
         assert_eq!(used.parts_cost_minor, Some(250));
         assert_eq!(used.net_profit_minor, Some(-250));
 
         let mut pending = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut pending, &row("cancelled", None, None), false, false, true, false);
+        add_to_bucket(&mut pending, &row("cancelled", None, None), false, false, true, false, &original_deposit_allocations(&row("cancelled", None, None), &[]));
         assert_eq!(pending.parts_cost_minor, None);
         assert_eq!(pending.net_profit_minor, None);
 
         let mut missing_used_cost = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut missing_used_cost, &row("cancelled", Some("used"), None), false, false, true, false);
+        add_to_bucket(&mut missing_used_cost, &row("cancelled", Some("used"), None), false, false, true, false, &original_deposit_allocations(&row("cancelled", Some("used"), None), &[]));
         assert_eq!(missing_used_cost.parts_cost_minor, None);
         assert_eq!(missing_used_cost.net_profit_minor, None);
         assert_eq!(missing_used_cost.pending_parts_count, 1);
@@ -1322,8 +2292,8 @@ mod accounting_tests {
     #[test]
     fn pending_cancellation_preserves_recorded_totals() {
         let mut bucket = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut bucket, &row("delivered", None, None), true, true, false, false);
-        add_to_bucket(&mut bucket, &row("cancelled", None, None), false, false, true, false);
+        add_to_bucket(&mut bucket, &row("delivered", None, None), true, true, false, false, &original_deposit_allocations(&row("delivered", None, None), &[]));
+        add_to_bucket(&mut bucket, &row("cancelled", None, None), false, false, true, false, &original_deposit_allocations(&row("cancelled", None, None), &[]));
         assert_eq!(bucket.parts_cost_minor, None);
         assert_eq!(bucket.recorded_parts_cost_minor, Some(500));
         assert_eq!(bucket.recorded_profit_minor, Some(500));
@@ -1349,7 +2319,7 @@ mod accounting_tests {
         cancelled.verified_refund_minor = 200;
 
         let mut original = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut original, &cancelled, true, true, false, false);
+        add_to_bucket(&mut original, &cancelled, true, true, false, false, &original_deposit_allocations(&cancelled, &[]));
         assert_eq!(original.tickets_count, 1);
         assert_eq!(original.delivered_count, 1);
         assert_eq!(original.cancelled_count, 0);
@@ -1357,8 +2327,8 @@ mod accounting_tests {
         assert_eq!(original.parts_cost_minor, Some(80));
 
         let mut correction = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut correction, &cancelled, false, false, true, false);
-        apply_period_refund(&mut correction, 200);
+        add_to_bucket(&mut correction, &cancelled, false, false, true, false, &original_deposit_allocations(&cancelled, &[]));
+        apply_period_refund(&mut correction, 200, "cash");
         assert_eq!(correction.cancelled_count, 1);
         assert_eq!(correction.verified_refund_minor, 200);
         assert_eq!(correction.total_revenue_minor, -200);
@@ -1370,7 +2340,7 @@ mod accounting_tests {
         unresolved.verified_refund_minor = 0;
         unresolved.refund_source_unresolved = true;
         let mut pending_refund = RepairKindFinancialBucket::empty("hardware", true);
-        add_to_bucket(&mut pending_refund, &unresolved, false, false, true, false);
+        add_to_bucket(&mut pending_refund, &unresolved, false, false, true, false, &original_deposit_allocations(&unresolved, &[]));
         assert_eq!(pending_refund.unresolved_refund_count, 1);
         assert_eq!(pending_refund.net_profit_minor, None, "an unverified payout cannot be shown as a confirmed net");
     }

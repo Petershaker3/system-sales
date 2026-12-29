@@ -163,3 +163,17 @@ test('repairPeriodRange returns null bounds for all and valid millisecond window
   assert.equal(serviceKindLabel('software'), 'سوفت وير');
   assert.equal(payMethodLabel('vf'), 'فودافون كاش');
 });
+
+test('intake WhatsApp receipt carries accessories and never the lock code', () => {
+  const url = buildRepairWhatsAppUrl(sampleTicket(), 'محل النور', 'intake');
+  assert.ok(url);
+  const text = decodeURIComponent(url);
+  assert.ok(text.includes('الملحقات المستلمة'));
+  assert.ok(!text.includes('2580'));
+});
+
+test('search matches accessories and part supplier', () => {
+  const t = sampleTicket({ partName: 'شاشة', partSupplier: 'شركة النور' });
+  assert.equal(filterRepairTickets([t], 'جراب', 'all', 'all').length, 1);
+  assert.equal(filterRepairTickets([t], 'شركة النور', 'all', 'all').length, 1);
+});

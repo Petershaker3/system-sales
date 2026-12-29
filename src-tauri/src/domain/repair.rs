@@ -23,6 +23,9 @@ pub const MAX_REPAIR_TECHNICIAN_CHARS: usize = 120;
 pub const MAX_REPAIR_NOTE_CHARS: usize = 400;
 /// The part the technician fitted, and who it was bought from (owner, 2026-11-09).
 pub const MAX_REPAIR_PART_CHARS: usize = 120;
+pub const MAX_REPAIR_MODEL_CHARS: usize = 160;
+pub const MAX_REPAIR_CONDITION_CHARS: usize = 240;
+pub const MAX_REPAIR_FAULT_PRESET_CHARS: usize = 120;
 pub const MAX_REPAIR_PRICE_MINOR: i64 = 100_000_000; // 1,000,000 EGP
 
 /// Stable identifier of a repair/software ticket (`UUID v7`).
@@ -175,6 +178,77 @@ pub struct RepairTicket {
     pub cancelled_at: Option<i64>,
     pub cancelled_parts_status: Option<String>,
     pub cancelled_parts_cost_minor: Option<i64>,
+    // Repairs redesign (`0062`). `device_lock` above is always empty in every
+    // payload; `has_device_lock` says a code exists and `reveal_repair_lock`
+    // is the only way to read it (permission-gated, audited).
+    pub has_device_lock: bool,
+    pub brand_id: Option<String>,
+    pub model_name: Option<String>,
+    pub device_condition: String,
+    pub due_at: Option<i64>,
+    pub ready_at: Option<i64>,
+    pub waiting_reason: Option<String>,
+    pub approved_price_minor: Option<i64>,
+    pub approved_at: Option<i64>,
+    pub approved_by: Option<String>,
+    pub approval_method: Option<String>,
+    pub original_estimated_price_minor: Option<i64>,
+    pub deposit_pay_method: Option<String>,
+    pub deposit_wallet_id: Option<String>,
+    pub refund_minor: Option<i64>,
+    pub refund_pay_method: Option<String>,
+    pub refund_wallet_id: Option<String>,
+    pub refunded_at: Option<i64>,
+    /// Cancellation refund provenance (`0063`): where a cancelled ticket's
+    /// refund actually went, when the operator stated it. `None` on
+    /// historical cancellations — no destination is invented for them.
+    pub cancellation_refund_minor: Option<i64>,
+    pub cancellation_refund_pay_method: Option<String>,
+    pub cancellation_refund_wallet_id: Option<String>,
+    pub cancellation_refunded_at: Option<i64>,
+    pub cancellation_refunded_by: Option<String>,
+    /// Expected/used/removed part lines (`0062`); empty on legacy tickets.
+    /// `price_minor` inside is `None` when the caller may not view cost.
+    pub part_lines: Vec<RepairPartLine>,
+}
+
+/// One expected/used/removed part line (`0062`). An `expected` line is paper
+/// only — it counts as parts cost only once confirmed `used` at completion.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairPartLine {
+    pub id: String,
+    pub repair_id: String,
+    pub state: String,
+    pub part_name: String,
+    pub price_minor: Option<i64>,
+    pub supplier_id: Option<String>,
+    pub supplier_name: String,
+    pub product_id: Option<String>,
+    pub created_by: String,
+    pub created_at: i64,
+    pub confirmed_by: Option<String>,
+    pub confirmed_at: Option<i64>,
+    pub removed_by: Option<String>,
+    pub removed_at: Option<i64>,
+}
+
+/// A reusable fault chip (`0062`); hiding replaces deleting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairFaultPreset {
+    pub id: String,
+    pub label: String,
+    pub service_kind: String,
+    pub sort_order: i64,
+    pub hidden: bool,
+}
+
+/// A brand choice for the intake picker (reuses `brands`, `0017`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RepairBrandOption {
+    pub id: String,
+    pub name: String,
+    pub hidden: bool,
+    pub sort_order: i64,
 }
 
 /// Separate financial accounting bucket (`hardware`, `software`, or `all`).
@@ -265,6 +339,10 @@ pub struct RepairsOverview {
     pub combined: RepairKindFinancialBucket,
     pub technicians: Vec<RepairTechnicianSummary>,
     pub undated_cancellations: Vec<UndatedRepairCancellation>,
+    pub fault_presets: Vec<RepairFaultPreset>,
+    pub model_suggestions: Vec<String>,
+    pub technician_suggestions: Vec<String>,
+    pub brands: Vec<RepairBrandOption>,
 }
 
 pub fn validate_customer(
@@ -359,6 +437,12 @@ pub enum RepairError {
     AlreadyDelivered,
     /// The ticket was already undone; a second undo would refund twice (`ADR-046`).
     AlreadyCancelled,
+    /// A price above the originally quoted estimate needs the customer's
+    /// recorded approval (amount/time/by/method) in the same command.
+    CustomerApprovalRequired,
+    /// Money/part edits on a delivered or cancelled ticket are refused;
+    /// the undo/cancel paths are the way back.
+    TicketClosedForMoneyEdit,
 }
 
 impl RepairError {
@@ -374,6 +458,8 @@ impl RepairError {
             RepairError::NotFound => "REPAIR_NOT_FOUND",
             RepairError::AlreadyDelivered => "REPAIR_ALREADY_DELIVERED",
             RepairError::AlreadyCancelled => "REPAIR_ALREADY_CANCELLED",
+            RepairError::CustomerApprovalRequired => "REPAIR_CUSTOMER_APPROVAL_REQUIRED",
+            RepairError::TicketClosedForMoneyEdit => "REPAIR_TICKET_CLOSED_FOR_MONEY_EDIT",
         }
     }
 }

@@ -207,7 +207,7 @@ export function filterRepairTickets(
       return true;
     }
     const hay = normalizeArabic(
-      `${t.ticketNo} ${t.customerName} ${t.customerPhone} ${t.deviceName} ${t.issue} ${t.technicianName ?? ''} ${t.imei ?? ''} ${t.note}`
+      `${t.ticketNo} ${t.customerName} ${t.customerPhone} ${t.deviceName} ${t.issue} ${t.technicianName ?? ''} ${t.imei ?? ''} ${t.note} ${t.accessories ?? ''} ${t.partName ?? ''} ${t.partSupplier ?? ''}`
     );
     return hay.includes(q);
   });
@@ -251,6 +251,7 @@ export function buildRepairWhatsAppUrl(
       `البيان: ${ticket.issue}\n` +
       `التكلفة المتوقعة: ${estTxt}` +
       (ticket.depositMinor > 0 ? ` (مدفوع عربون ${depTxt} والباقي ${remTxt})` : '') +
+      (ticket.accessories ? `\nالملحقات المستلمة: ${ticket.accessories}` : '') +
       `\nالموعد المتوقع: ${ticket.dueLabel}`;
   } else if (kind === 'ready') {
     text =

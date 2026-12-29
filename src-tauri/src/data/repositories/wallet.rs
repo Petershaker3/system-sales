@@ -275,10 +275,57 @@ pub async fn compute_wallet_balance_minor(
     .fetch_one(&mut *conn)
     .await?;
 
+    // A delivered remainder that landed in this wallet stays in the
+    // wallet's history when the ticket is later cancelled with a recorded
+    // refund destination (`0063`): the cancellation outflow is subtracted
+    // below only when it actually left this wallet. A legacy cancellation
+    // (no recorded destination) keeps the old same-source reading and the
+    // remainder drops out, exactly as before.
     let repairs_in_minor: i64 = sqlx::query_scalar(
         "SELECT COALESCE(SUM(MAX(0, final_price_minor - deposit_minor)), 0)
          FROM repairs
-         WHERE status = 'delivered' AND pay_wallet_id = ?1",
+         WHERE pay_wallet_id = ?1
+           AND (status = 'delivered'
+                OR (status = 'cancelled'
+                    AND cancellation_refund_minor IS NOT NULL))",
+    )
+    .bind(wid)
+    .fetch_one(&mut *conn)
+    .await?;
+
+    // Repairs redesign (`0062`): a deposit that landed in this wallet is in
+    // the wallet from intake, not only the delivery remainder. Historical
+    // rows have no `deposit_wallet_id`, so their balance reads as before.
+    // A cancelled ticket's deposit went back, so it no longer counts —
+    // unless the refund's destination is recorded (`0063`) or an explicit
+    // delivery refund already returned part of it, in which case the
+    // deposit stays in the history and each recorded outflow subtracts
+    // exactly once: a Vodafone deposit refunded in cash stays in the
+    // wallet, a refund back to this wallet leaves it.
+    let repair_deposits_minor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(deposit_minor), 0)
+         FROM repairs
+         WHERE deposit_wallet_id = ?1
+           AND (status <> 'cancelled'
+                OR cancellation_refund_minor IS NOT NULL
+                OR refund_minor IS NOT NULL)",
+    )
+    .bind(wid)
+    .fetch_one(&mut *conn)
+    .await?;
+    let repair_refunds_minor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(refund_minor), 0)
+         FROM repairs
+         WHERE refund_wallet_id = ?1 AND refund_minor IS NOT NULL",
+    )
+    .bind(wid)
+    .fetch_one(&mut *conn)
+    .await?;
+    let cancellation_refunds_minor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(cancellation_refund_minor), 0)
+         FROM repairs
+         WHERE cancellation_refund_wallet_id = ?1
+           AND cancellation_refund_minor IS NOT NULL",
     )
     .bind(wid)
     .fetch_one(&mut *conn)
@@ -286,7 +333,8 @@ pub async fn compute_wallet_balance_minor(
 
     Ok(
         wallet.opening_balance_minor + ops_delta + payments_minor + credit_payments_minor
-            + repairs_in_minor,
+            + repairs_in_minor + repair_deposits_minor - repair_refunds_minor
+            - cancellation_refunds_minor,
     )
 }
 /// Compute statistics for one wallet in a `[from_ms, to_ms]` time window (`walletStats` in `analytics.js`).
@@ -357,14 +405,62 @@ pub async fn compute_wallet_period_stats(
     .fetch_one(&mut *conn)
     .await?;
 
+    // Dated exactly like the balance: the delivery remainder in its
+    // delivery period (kept after a recorded-destination cancellation),
+    // the deposit at its original intake allocation for this wallet
+    // (current allocation minus later corrections) in the creation
+    // period, each deposit correction signed in its own period, and each
+    // recorded refund outflow in the period it left this wallet. A legacy
+    // cancellation keeps the old reading: its deposit and remainder do
+    // not appear at all.
     let repairs_in_minor: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(MAX(0, final_price_minor - deposit_minor)), 0)
-         FROM repairs
-         WHERE status = 'delivered'
-           AND pay_wallet_id = ?1
-           AND delivered_at IS NOT NULL
-           AND delivered_at >= ?2
-           AND delivered_at <= ?3",
+        "SELECT COALESCE(SUM(amount), 0) FROM (
+            SELECT MAX(0, final_price_minor - deposit_minor) AS amount
+              FROM repairs
+             WHERE pay_wallet_id = ?1
+               AND (status = 'delivered'
+                    OR (status = 'cancelled'
+                        AND cancellation_refund_minor IS NOT NULL))
+               AND delivered_at IS NOT NULL
+               AND delivered_at >= ?2
+               AND delivered_at <= ?3
+            UNION ALL
+            SELECT (CASE WHEN deposit_wallet_id = ?1 THEN deposit_minor ELSE 0 END)
+                   - COALESCE((SELECT SUM(a.signed_minor)
+                                 FROM repair_money_adjustments a
+                                WHERE a.repair_id = repairs.id
+                                  AND a.wallet_id = ?1), 0)
+              FROM repairs
+             WHERE (status <> 'cancelled'
+                    OR cancellation_refund_minor IS NOT NULL
+                    OR refund_minor IS NOT NULL)
+               AND (deposit_wallet_id = ?1
+                    OR EXISTS (SELECT 1 FROM repair_money_adjustments a
+                                WHERE a.repair_id = repairs.id
+                                  AND a.wallet_id = ?1))
+               AND created_at >= ?2 AND created_at <= ?3
+            UNION ALL
+            SELECT a.signed_minor
+              FROM repair_money_adjustments a
+              JOIN repairs r ON r.id = a.repair_id
+             WHERE a.wallet_id = ?1
+               AND (r.status <> 'cancelled'
+                    OR r.cancellation_refund_minor IS NOT NULL
+                    OR r.refund_minor IS NOT NULL)
+               AND a.occurred_at >= ?2 AND a.occurred_at <= ?3
+            UNION ALL
+            SELECT -refund_minor FROM repairs
+             WHERE refund_wallet_id = ?1 AND refund_minor IS NOT NULL
+               AND refunded_at IS NOT NULL
+               AND refunded_at >= ?2 AND refunded_at <= ?3
+            UNION ALL
+            SELECT -cancellation_refund_minor FROM repairs
+             WHERE cancellation_refund_wallet_id = ?1
+               AND cancellation_refund_minor IS NOT NULL
+               AND cancellation_refunded_at IS NOT NULL
+               AND cancellation_refunded_at >= ?2
+               AND cancellation_refunded_at <= ?3
+         )",
     )
     .bind(wid)
     .bind(from_ms)

@@ -834,11 +834,17 @@ function sendOverdueRepairWhatsApp(customerName: string, customerPhone: string, 
   const msg = isReady
     ? `أهلاً ${customerName}، نذكرك إن جهازك (${deviceName} — تذكرة ${ticketNo}) جاهز للاستلام في ${appearance.shopName || 'المحل'}.`
     : `أهلاً ${customerName}، بخصوص جهازك (${deviceName} — تذكرة ${ticketNo}) في ${appearance.shopName || 'المحل'}، جاري استكمال الصيانة وهنبلغك فور انتهاء العمل.`;
-  if (norm) {
-    const url = buildWhatsAppUrl(norm, msg);
-    if (url) openChatUrl(url);
+  if (!norm) {
+    toast(`رقم العميل ${customerName} مش صالح لواتساب — ما اتفتحش حاجة.`, 'info');
+    return;
   }
-  toast(`تم تجهيز رسالة واتساب للعميل ${customerName}`, 'ok');
+  const url = buildWhatsAppUrl(norm, msg);
+  const res = url ? openChatUrl(url) : 'refused';
+  if (!url || res === 'blocked' || res === 'refused') {
+    toast('تعذّر فتح واتساب — ما اتبعتش حاجة.', 'info');
+    return;
+  }
+  toast(`اتفتح واتساب بمسودة للعميل ${customerName}؛ راجعها قبل الإرسال.`, 'ok');
 }
 
 function setReportMonth(d: Date): void {
