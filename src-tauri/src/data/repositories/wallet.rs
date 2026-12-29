@@ -7,6 +7,7 @@ use crate::domain::identity::{Timestamp, UserId};
 use crate::domain::wallet::{
     ServicesWindowTotals, WalletAlertState, WalletId, WalletName, WalletOpId, WalletOpKind,
     WalletOpRecord, WalletPayMethod, WalletPeriodStats, WalletRecord, WalletSummary, WalletVia,
+    OPENING_ADJUST_NOTE_PREFIX,
 };
 
 /// List all wallets ordered by `sort ASC, id ASC`.
@@ -522,9 +523,10 @@ pub async fn insert_wallet_op(
     sqlx::query(
         "INSERT INTO wallet_ops (
             id, wallet_id, to_wallet_id, kind, via, service_type, reference,
+            customer_number, request_id,
             amount_minor, fee_minor, note, created_by, created_at,
             voided_by, voided_at, void_reason
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, NULL, NULL, NULL)",
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, NULL, NULL, NULL)",
     )
     .bind(op.id.as_str())
     .bind(op.wallet_id.as_ref().map(|w| w.as_str()))
@@ -533,6 +535,8 @@ pub async fn insert_wallet_op(
     .bind(op.via.map(|v| v.as_str()))
     .bind(op.service_type.as_deref())
     .bind(op.reference.as_deref())
+    .bind(op.customer_number.as_deref())
+    .bind(op.request_id.as_deref())
     .bind(op.amount_minor)
     .bind(op.fee_minor)
     .bind(op.note.as_deref())
@@ -550,6 +554,7 @@ pub async fn find_wallet_op_by_id(
 ) -> Result<Option<WalletOpRecord>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT id, wallet_id, to_wallet_id, kind, via, service_type, reference,
+                customer_number, request_id,
                 amount_minor, fee_minor, note, created_by, created_at,
                 voided_by, voided_at, void_reason
          FROM wallet_ops
@@ -563,6 +568,52 @@ pub async fn find_wallet_op_by_id(
         Some(r) => row_to_wallet_op(r).map(Some),
         None => Ok(None),
     }
+}
+
+/// Find the operation a client request already recorded (`0065`), if any.
+/// The caller holds `BEGIN IMMEDIATE`, so this read and the insert that may
+/// follow it cannot race another save of the same request.
+pub async fn find_wallet_op_by_request_id(
+    conn: &mut SqliteConnection,
+    request_id: &str,
+) -> Result<Option<WalletOpRecord>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, wallet_id, to_wallet_id, kind, via, service_type, reference,
+                customer_number, request_id,
+                amount_minor, fee_minor, note, created_by, created_at,
+                voided_by, voided_at, void_reason
+         FROM wallet_ops
+         WHERE request_id = ?1",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    match row {
+        Some(r) => row_to_wallet_op(r).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// The signed sum of a wallet's documented opening-balance adjustments: the
+/// unvoided `adjust` rows `update_wallet` posted with
+/// [`OPENING_ADJUST_NOTE_PREFIX`]. Added to the stored opening figure it is
+/// the effective opening balance the screens read.
+pub async fn opening_adjustments_sum_minor(
+    conn: &mut SqliteConnection,
+    wallet_id: &str,
+) -> Result<i64, sqlx::Error> {
+    let pattern = format!("{OPENING_ADJUST_NOTE_PREFIX}%");
+    sqlx::query_scalar(
+        "SELECT COALESCE(SUM(amount_minor), 0)
+         FROM wallet_ops
+         WHERE wallet_id = ?1 AND kind = 'adjust' AND voided_at IS NULL
+           AND note LIKE ?2",
+    )
+    .bind(wallet_id)
+    .bind(pattern)
+    .fetch_one(&mut *conn)
+    .await
 }
 
 /// Mark an unvoided `wallet_ops` row as voided with a reason.
@@ -601,6 +652,7 @@ pub async fn list_wallet_ops(
         Some(wid) => {
             sqlx::query(
                 "SELECT id, wallet_id, to_wallet_id, kind, via, service_type, reference,
+                        customer_number, request_id,
                         amount_minor, fee_minor, note, created_by, created_at,
                         voided_by, voided_at, void_reason
                  FROM wallet_ops
@@ -620,6 +672,7 @@ pub async fn list_wallet_ops(
         None => {
             sqlx::query(
                 "SELECT id, wallet_id, to_wallet_id, kind, via, service_type, reference,
+                        customer_number, request_id,
                         amount_minor, fee_minor, note, created_by, created_at,
                         voided_by, voided_at, void_reason
                  FROM wallet_ops
@@ -776,6 +829,8 @@ fn row_to_wallet_op(row: sqlx::sqlite::SqliteRow) -> Result<WalletOpRecord, sqlx
     let via_raw: Option<String> = row.try_get("via")?;
     let service_type: Option<String> = row.try_get("service_type")?;
     let reference: Option<String> = row.try_get("reference")?;
+    let customer_number: Option<String> = row.try_get("customer_number")?;
+    let request_id: Option<String> = row.try_get("request_id")?;
     let amount_minor: i64 = row.try_get("amount_minor")?;
     let fee_minor: i64 = row.try_get("fee_minor")?;
     let note: Option<String> = row.try_get("note")?;
@@ -802,6 +857,8 @@ fn row_to_wallet_op(row: sqlx::sqlite::SqliteRow) -> Result<WalletOpRecord, sqlx
         },
         service_type,
         reference,
+        customer_number,
+        request_id,
         amount_minor,
         fee_minor,
         note,

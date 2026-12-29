@@ -89,6 +89,10 @@ export interface WalletOp {
   readonly via: WalletVia | null;
   readonly serviceType: string | null;
   readonly reference: string | null;
+  /** The customer's number on a deposit/withdrawal, when taken (`0065`). */
+  readonly customerNumber: string | null;
+  /** The client request identity that recorded this op, when sent (`0065`). */
+  readonly requestId: string | null;
   readonly amountMinor: number;
   readonly feeMinor: number;
   readonly drawerDeltaMinor: number;
@@ -128,6 +132,12 @@ export interface UpdateWalletPayload {
   readonly company: string | null;
   readonly sort: number;
   readonly hidden: boolean;
+  /**
+   * Why the opening balance is changing. Required — with a fresh owner PIN
+   * approval (`OWNER_APPROVAL_REQUIRED` without one, then retry) — only when
+   * `openingBalanceMinor` differs from the wallet's effective opening.
+   */
+  readonly openingReason?: string | null;
 }
 
 export function walletsOverview(
@@ -151,7 +161,9 @@ export function recordWalletOp(
   kind: 'deposit' | 'withdraw',
   amountMinor: number,
   feeMinor: number,
-  note: string | null = null
+  note: string | null = null,
+  customerNumber: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp> {
   return invoke<WalletOp>('record_wallet_op', {
     walletId,
@@ -159,6 +171,8 @@ export function recordWalletOp(
     amountMinor,
     feeMinor,
     note,
+    customerNumber,
+    requestId,
   });
 }
 
@@ -168,7 +182,8 @@ export function recordServiceOp(
   reference: string | null,
   amountMinor: number,
   feeMinor: number,
-  note: string | null = null
+  note: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp> {
   return invoke<WalletOp>('record_service_op', {
     kind,
@@ -177,6 +192,7 @@ export function recordServiceOp(
     amountMinor,
     feeMinor,
     note,
+    requestId,
   });
 }
 
@@ -186,7 +202,8 @@ export function recordWalletMovement(
   toWalletId: string | null,
   via: WalletVia | null,
   amountMinor: number,
-  note: string | null = null
+  note: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp> {
   return invoke<WalletOp>('record_wallet_movement', {
     kind,
@@ -195,6 +212,7 @@ export function recordWalletMovement(
     via,
     amountMinor,
     note,
+    requestId,
   });
 }
 
@@ -202,13 +220,15 @@ export function reconcileWallet(
   walletId: string,
   realBalanceMinor: number,
   reason: string,
-  note: string | null = null
+  note: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp | null> {
   return invoke<WalletOp | null>('reconcile_wallet', {
     walletId,
     realBalanceMinor,
     reason,
     note,
+    requestId,
   });
 }
 

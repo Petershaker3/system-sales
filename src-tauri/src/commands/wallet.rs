@@ -138,6 +138,10 @@ pub struct WalletOpDto {
     pub via: Option<String>,
     pub service_type: Option<String>,
     pub reference: Option<String>,
+    /// The customer's number on a deposit/withdrawal (`0065`), when taken.
+    pub customer_number: Option<String>,
+    /// The client request identity that recorded this op (`0065`), when sent.
+    pub request_id: Option<String>,
     pub amount_minor: i64,
     pub fee_minor: i64,
     pub drawer_delta_minor: i64,
@@ -149,8 +153,11 @@ pub struct WalletOpDto {
     pub void_reason: Option<String>,
 }
 
-impl From<WalletOpRecord> for WalletOpDto {
-    fn from(op: WalletOpRecord) -> Self {
+impl WalletOpDto {
+    /// `hide_fee` is the seller overview: `feeMinor` reads zero while
+    /// `drawerDeltaMinor` keeps the real cash movement, computed from the
+    /// unhidden fee before it is zeroed.
+    fn from_op(op: WalletOpRecord, hide_fee: bool) -> Self {
         let drawer_delta_minor = op.drawer_delta();
         Self {
             id: op.id.as_str().to_owned(),
@@ -160,8 +167,10 @@ impl From<WalletOpRecord> for WalletOpDto {
             via: op.via.map(|v| v.as_str().to_owned()),
             service_type: op.service_type,
             reference: op.reference,
+            customer_number: op.customer_number,
+            request_id: op.request_id,
             amount_minor: op.amount_minor,
-            fee_minor: op.fee_minor,
+            fee_minor: if hide_fee { 0 } else { op.fee_minor },
             drawer_delta_minor,
             note: op.note,
             created_by: op.created_by.as_str(),
@@ -170,6 +179,12 @@ impl From<WalletOpRecord> for WalletOpDto {
             voided_at: op.voided_at.map(|ts| ts.as_millis()),
             void_reason: op.void_reason,
         }
+    }
+}
+
+impl From<WalletOpRecord> for WalletOpDto {
+    fn from(op: WalletOpRecord) -> Self {
+        Self::from_op(op, false)
     }
 }
 
@@ -215,7 +230,11 @@ impl From<WalletsOverview> for WalletsOverviewDto {
     fn from(o: WalletsOverview) -> Self {
         Self {
             wallets: o.wallets.into_iter().map(Into::into).collect(),
-            ops: o.ops.into_iter().map(Into::into).collect(),
+            ops: o
+                .ops
+                .into_iter()
+                .map(|op| WalletOpDto::from_op(op, o.hide_money))
+                .collect(),
             services_window: o.services_window.into(),
         }
     }
@@ -261,6 +280,7 @@ pub async fn report_wallet_fee_events(
 
 /// Record a customer wallet operation (`deposit` or `withdraw`) with a typed commission (`fee_minor`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_wallet_op(
     ctx: Ctx<'_>,
     wallet_id: String,
@@ -268,6 +288,8 @@ pub async fn record_wallet_op(
     amount_minor: i64,
     fee_minor: i64,
     note: Option<String>,
+    customer_number: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WalletOpDto, WalletCommandError> {
     let op = use_cases::record_wallet_op(
         &ctx.pool,
@@ -277,6 +299,8 @@ pub async fn record_wallet_op(
         amount_minor,
         fee_minor,
         note.as_deref(),
+        customer_number.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
     Ok(op.into())
@@ -284,6 +308,7 @@ pub async fn record_wallet_op(
 
 /// Record a quick service operation (`bill`, `card`, or `software`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_service_op(
     ctx: Ctx<'_>,
     kind: String,
@@ -292,6 +317,7 @@ pub async fn record_service_op(
     amount_minor: i64,
     fee_minor: i64,
     note: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WalletOpDto, WalletCommandError> {
     let op = use_cases::record_service_op(
         &ctx.pool,
@@ -302,6 +328,7 @@ pub async fn record_service_op(
         amount_minor,
         fee_minor,
         note.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
     Ok(op.into())
@@ -309,6 +336,7 @@ pub async fn record_service_op(
 
 /// Record an owner wallet movement (`topup`, `unload`, or `move`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_wallet_movement(
     ctx: Ctx<'_>,
     kind: String,
@@ -317,6 +345,7 @@ pub async fn record_wallet_movement(
     via: Option<String>,
     amount_minor: i64,
     note: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WalletOpDto, WalletCommandError> {
     let op = use_cases::record_wallet_movement(
         &ctx.pool,
@@ -327,6 +356,7 @@ pub async fn record_wallet_movement(
         via.as_deref(),
         amount_minor,
         note.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
     Ok(op.into())
@@ -340,6 +370,7 @@ pub async fn reconcile_wallet(
     real_balance_minor: i64,
     reason: String,
     note: Option<String>,
+    request_id: Option<String>,
 ) -> Result<Option<WalletOpDto>, WalletCommandError> {
     let op = use_cases::reconcile_wallet(
         &ctx.pool,
@@ -348,6 +379,7 @@ pub async fn reconcile_wallet(
         real_balance_minor,
         &reason,
         note.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
     Ok(op.map(Into::into))
@@ -434,6 +466,7 @@ pub async fn update_wallet(
     company: Option<String>,
     sort: i64,
     hidden: bool,
+    opening_reason: Option<String>,
 ) -> Result<WalletRecordDto, WalletCommandError> {
     let wallet = use_cases::update_wallet(
         &ctx.pool,
@@ -452,6 +485,7 @@ pub async fn update_wallet(
             company,
             sort,
             hidden,
+            opening_reason,
         },
     )
     .await?;
