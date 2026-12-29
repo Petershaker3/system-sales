@@ -317,6 +317,12 @@ pub struct WalletOpRecord {
     pub via: Option<WalletVia>,
     pub service_type: Option<String>,
     pub reference: Option<String>,
+    /// The customer's number on a deposit/withdrawal (`0065`), normalized by
+    /// [`validate_customer_number`]; `None` when the counter did not take one.
+    pub customer_number: Option<String>,
+    /// The client's idempotency identity (`0065`): a retried save with the
+    /// same request id returns this row instead of posting a second one.
+    pub request_id: Option<String>,
     pub amount_minor: i64,
     pub fee_minor: i64,
     pub note: Option<String>,
@@ -422,6 +428,20 @@ pub struct ServicesWindowTotals {
     pub wallet_drawer_net_minor: i64,
 }
 
+/// One most-used commission value over a period: every non-voided operation
+/// that charged exactly `fee_minor`, grouped. `effective_pct` is the group's
+/// total fee as a percentage of its total amount (0 when the amounts sum to
+/// zero, e.g. software-only fees), so a flat 5 EGP on small transfers and on
+/// large ones does not read as the same commission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalletFeeStat {
+    pub fee_minor: i64,
+    pub count: u64,
+    pub total_fee_minor: i64,
+    pub total_amount_minor: i64,
+    pub effective_pct: f64,
+}
+
 /// Compute auto wallet commission (`max(fee_min_minor, round(amount_minor * fee_pct / 100))`).
 pub fn compute_auto_wallet_fee_minor(amount_minor: i64, fee_pct: u8, fee_min_minor: i64) -> i64 {
     if amount_minor <= 0 {
@@ -452,6 +472,57 @@ pub fn validate_optional_note(raw: Option<&str>) -> Result<Option<String>, Walle
         return Err(WalletError::WalletOpNoteInvalid);
     }
     Ok(Some(trimmed.to_owned()))
+}
+
+/// Note prefix of the documented opening-balance adjustment `update_wallet`
+/// posts when the opening balance changes. The stored `opening_balance_minor`
+/// stays the historical figure; the effective opening the screens read is
+/// that figure plus the unvoided adjustments carrying this prefix, so every
+/// change is a ledger row with a reason instead of a silently edited column.
+/// A reconciliation note starts with «جرد:», never this prefix, so the two
+/// kinds of `adjust` cannot be confused.
+pub const OPENING_ADJUST_NOTE_PREFIX: &str = "تعديل رصيد افتتاحي: ";
+
+/// Validate an optional customer number (`0065`): blank becomes `None` (the
+/// operation still records without one). Spaces are stripped and Arabic-Indic
+/// digits are read as the Latin digits they are, so «٠١٠٠ ١٢٣ ٤٥٦٧» stores as
+/// `01001234567`. What remains must be an optional leading `+` and 7..=20
+/// digits — a phone number, not a name or a reference.
+pub fn validate_customer_number(raw: Option<&str>) -> Result<Option<String>, WalletError> {
+    let Some(text) = raw else {
+        return Ok(None);
+    };
+    let normalized: String = text
+        .trim()
+        .chars()
+        .filter(|c| *c != ' ')
+        .map(|c| match c {
+            '\u{660}'..='\u{669}' => char::from_digit(c as u32 - 0x660, 10).unwrap_or(c),
+            '\u{6f0}'..='\u{6f9}' => char::from_digit(c as u32 - 0x6f0, 10).unwrap_or(c),
+            other => other,
+        })
+        .collect();
+    if normalized.is_empty() {
+        return Ok(None);
+    }
+    let digits = normalized.strip_prefix('+').unwrap_or(&normalized);
+    if !(7..=20).contains(&digits.len()) || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return Err(WalletError::WalletCustomerNumberInvalid);
+    }
+    Ok(Some(normalized))
+}
+
+/// Validate an optional client request identity (`0065`): blank becomes
+/// `None` (no idempotency asked for); anything present must be a short
+/// control-free token the unique index can hold.
+pub fn validate_request_id(raw: Option<&str>) -> Result<Option<String>, WalletError> {
+    let Some(text) = raw.map(str::trim).filter(|t| !t.is_empty()) else {
+        return Ok(None);
+    };
+    if text.chars().count() > 128 || text.chars().any(char::is_control) {
+        return Err(WalletError::WalletRequestIdInvalid);
+    }
+    Ok(Some(text.to_owned()))
 }
 
 /// Validate a required void reason (`1..=300` chars, no control chars).
@@ -488,6 +559,12 @@ pub enum WalletError {
     WalletOpNotFound,
     WalletOpAlreadyVoided,
     WalletVoidReasonRequired,
+    /// A customer number that is not 7..=20 digits with an optional `+` (`0065`).
+    WalletCustomerNumberInvalid,
+    /// A client request identity too long or carrying control characters (`0065`).
+    WalletRequestIdInvalid,
+    /// The opening balance changed without the reason that documents it.
+    WalletOpeningReasonRequired,
     ReportPeriodInvalid,
 }
 
@@ -512,6 +589,9 @@ impl WalletError {
             WalletError::WalletOpNotFound => "WALLET_OP_NOT_FOUND",
             WalletError::WalletOpAlreadyVoided => "WALLET_OP_ALREADY_VOIDED",
             WalletError::WalletVoidReasonRequired => "WALLET_VOID_REASON_REQUIRED",
+            WalletError::WalletCustomerNumberInvalid => "WALLET_CUSTOMER_NUMBER_INVALID",
+            WalletError::WalletRequestIdInvalid => "WALLET_REQUEST_ID_INVALID",
+            WalletError::WalletOpeningReasonRequired => "WALLET_OPENING_REASON_REQUIRED",
             WalletError::ReportPeriodInvalid => "WALLET_REPORT_PERIOD_INVALID",
         }
     }
@@ -536,5 +616,30 @@ mod tests {
         assert_eq!(compute_auto_wallet_fee_minor(20_000, 1, 500), 500);
         // 1,000 EGP at 1% = 10 EGP >= 5 EGP min -> 10 EGP (1,000 piastres)
         assert_eq!(compute_auto_wallet_fee_minor(100_000, 1, 500), 1_000);
+    }
+
+    #[test]
+    fn customer_number_normalizes_spaces_and_arabic_digits() {
+        assert_eq!(validate_customer_number(None), Ok(None));
+        assert_eq!(validate_customer_number(Some("  ")), Ok(None));
+        assert_eq!(
+            validate_customer_number(Some("0100 123 4567")),
+            Ok(Some("01001234567".to_owned()))
+        );
+        assert_eq!(
+            validate_customer_number(Some("\u{660}\u{661}\u{660}\u{660}1234567")),
+            Ok(Some("01001234567".to_owned()))
+        );
+        assert_eq!(
+            validate_customer_number(Some("+20 100 123 4567")),
+            Ok(Some("+201001234567".to_owned()))
+        );
+        for bad in ["123", "0100-123-4567", "abcdefghijk", "+20+1001234567", "010012345678901234567"] {
+            assert_eq!(
+                validate_customer_number(Some(bad)),
+                Err(WalletError::WalletCustomerNumberInvalid),
+                "{bad}"
+            );
+        }
     }
 }

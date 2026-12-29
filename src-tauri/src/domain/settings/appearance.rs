@@ -50,6 +50,10 @@ pub enum AppearanceKey {
     ServiceFeeMode,
     ServiceFeePct,
     ServiceFeeMin,
+    /// Commission tiers (`ui.service_fee_tiers`): `upToEgp:pct:minEgp` rows,
+    /// comma separated, the last row's ceiling `*`. Empty means the single
+    /// tier `ui.service_fee_pct`/`ui.service_fee_min` already describe.
+    ServiceFeeTiers,
     BillFee,
     BackupOnShift,
     BackupEvery2h,
@@ -69,7 +73,7 @@ pub enum AppearanceKey {
 }
 
 impl AppearanceKey {
-    pub const ALL: [AppearanceKey; 36] = [
+    pub const ALL: [AppearanceKey; 37] = [
         AppearanceKey::Look,
         AppearanceKey::Theme,
         AppearanceKey::Accent,
@@ -98,6 +102,7 @@ impl AppearanceKey {
         AppearanceKey::ServiceFeeMode,
         AppearanceKey::ServiceFeePct,
         AppearanceKey::ServiceFeeMin,
+        AppearanceKey::ServiceFeeTiers,
         AppearanceKey::BillFee,
         AppearanceKey::BackupOnShift,
         AppearanceKey::BackupEvery2h,
@@ -140,6 +145,7 @@ impl AppearanceKey {
             AppearanceKey::ServiceFeeMode => "ui.service_fee_mode",
             AppearanceKey::ServiceFeePct => "ui.service_fee_pct",
             AppearanceKey::ServiceFeeMin => "ui.service_fee_min",
+            AppearanceKey::ServiceFeeTiers => "ui.service_fee_tiers",
             AppearanceKey::BillFee => "ui.bill_fee",
             AppearanceKey::BackupOnShift => "ui.backup_on_shift",
             AppearanceKey::BackupEvery2h => "ui.backup_every_2h",
@@ -191,6 +197,7 @@ impl AppearanceKey {
                 | AppearanceKey::ServiceFeeMode
                 | AppearanceKey::ServiceFeePct
                 | AppearanceKey::ServiceFeeMin
+                | AppearanceKey::ServiceFeeTiers
                 | AppearanceKey::BillFee
                 | AppearanceKey::BackupOnShift
                 | AppearanceKey::BackupEvery2h
@@ -391,6 +398,8 @@ pub const DEFAULT_SELLER_CAN_CLOSE_SHIFT: &str = "off";
 pub const DEFAULT_SERVICE_FEE_MODE: &str = "manual";
 pub const DEFAULT_SERVICE_FEE_PCT: &str = "1";
 pub const DEFAULT_SERVICE_FEE_MIN: &str = "5";
+/// Default commission tiers: none — the single pct/min pair rules.
+pub const DEFAULT_SERVICE_FEE_TIERS: &str = "";
 pub const DEFAULT_BILL_FEE: &str = "5";
 
 /// Default automatic backup policy settings (`ADR-027`, `PLAN.md` §17, §19).
@@ -410,6 +419,62 @@ pub fn parse_service_fee_egp(raw: &str) -> Option<(u16, String)> {
         return None;
     }
     Some((egp, egp.to_string()))
+}
+
+/// How many commission tiers a shop may keep.
+pub const MAX_SERVICE_FEE_TIERS: usize = 8;
+
+/// Parse and canonicalize commission tiers (`ui.service_fee_tiers`).
+///
+/// The stored form is `upToEgp:pct:minEgp` rows joined by commas — for
+/// example `500:1:5,*:2:10` reads «up to 500 EGP, 1% with a 5 EGP floor;
+/// above that, 2% with a 10 EGP floor». Ceilings are whole EGP, strictly
+/// rising, and the last row's ceiling is `*` (no ceiling), so every amount
+/// lands in exactly one tier. Empty is a real answer: no tiers, and the
+/// single `ui.service_fee_pct`/`ui.service_fee_min` pair rules as before.
+pub fn parse_service_fee_tiers(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let rows: Vec<&str> = trimmed.split(',').collect();
+    if rows.len() > MAX_SERVICE_FEE_TIERS {
+        return None;
+    }
+    let mut canonical: Vec<String> = Vec::with_capacity(rows.len());
+    let mut previous_ceiling: u32 = 0;
+    for (index, row) in rows.iter().enumerate() {
+        let mut parts = row.trim().split(':');
+        let (ceiling_raw, pct_raw, min_raw) = (parts.next()?, parts.next()?, parts.next()?);
+        if parts.next().is_some() {
+            return None;
+        }
+        let last = index + 1 == rows.len();
+        let ceiling = if ceiling_raw.trim() == "*" {
+            if !last {
+                return None;
+            }
+            "*".to_owned()
+        } else {
+            if last {
+                return None;
+            }
+            let ceiling_text = ceiling_raw.trim();
+            if ceiling_text.is_empty() || !ceiling_text.chars().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            let ceiling: u32 = ceiling_text.parse().ok()?;
+            if ceiling == 0 || ceiling > 10_000_000 || ceiling <= previous_ceiling {
+                return None;
+            }
+            previous_ceiling = ceiling;
+            ceiling.to_string()
+        };
+        let (_pct, pct) = parse_discount_limit_pct(pct_raw)?;
+        let (_min, min) = parse_service_fee_egp(min_raw)?;
+        canonical.push(format!("{ceiling}:{pct}:{min}"));
+    }
+    Some(canonical.join(","))
 }
 
 /// Parse and canonicalize a discount limit percentage (`0..=100`).
@@ -518,6 +583,8 @@ pub struct Appearance {
     pub service_fee_mode: String,
     pub service_fee_pct: String,
     pub service_fee_min: String,
+    /// `ui.service_fee_tiers`: commission tiers, empty for the single pair.
+    pub service_fee_tiers: String,
     pub bill_fee: String,
     pub backup_on_shift: String,
     pub backup_every_2h: String,
@@ -570,6 +637,7 @@ impl Default for Appearance {
             service_fee_mode: DEFAULT_SERVICE_FEE_MODE.to_owned(),
             service_fee_pct: DEFAULT_SERVICE_FEE_PCT.to_owned(),
             service_fee_min: DEFAULT_SERVICE_FEE_MIN.to_owned(),
+            service_fee_tiers: DEFAULT_SERVICE_FEE_TIERS.to_owned(),
             bill_fee: DEFAULT_BILL_FEE.to_owned(),
             backup_on_shift: DEFAULT_BACKUP_ON_SHIFT.to_owned(),
             backup_every_2h: DEFAULT_BACKUP_EVERY_2H.to_owned(),
@@ -747,6 +815,16 @@ impl Appearance {
                 }
                 return Ok(());
             }
+            AppearanceKey::ServiceFeeTiers => {
+                let canonical = parse_service_fee_tiers(value).ok_or_else(|| {
+                    SettingsError::MalformedValue {
+                        key: parsed.as_str().to_owned(),
+                        reason: "service fee tiers must be upToEgp:pct:minEgp rows with rising ceilings and a final *:pct:minEgp row, or empty",
+                    }
+                })?;
+                self.service_fee_tiers = canonical;
+                return Ok(());
+            }
             _ => {}
         }
 
@@ -783,6 +861,7 @@ impl Appearance {
             | AppearanceKey::WarrantyItem
             | AppearanceKey::ServiceFeePct
             | AppearanceKey::ServiceFeeMin
+            | AppearanceKey::ServiceFeeTiers
             | AppearanceKey::BillFee
             | AppearanceKey::NavOrder
             | AppearanceKey::PosHiddenButtons
@@ -828,6 +907,7 @@ impl Appearance {
             | AppearanceKey::WarrantyItem
             | AppearanceKey::ServiceFeePct
             | AppearanceKey::ServiceFeeMin
+            | AppearanceKey::ServiceFeeTiers
             | AppearanceKey::BillFee
             | AppearanceKey::NavOrder
             | AppearanceKey::PosHiddenButtons
@@ -1042,5 +1122,74 @@ mod tests {
             .filter(|k| k.is_for_everyone())
             .collect();
         assert_eq!(everyone, vec![AppearanceKey::Theme]);
+    }
+
+    #[test]
+    fn service_fee_tiers_parse_or_stay_empty() {
+        let mut a = Appearance::default();
+        assert_eq!(a.service_fee_tiers, "", "the single pct/min pair rules by default");
+        assert!(a.set("ui.service_fee_tiers", "500:1:5, *:2:10").is_ok());
+        assert_eq!(a.service_fee_tiers, "500:1:5,*:2:10", "stored canonical, no spaces");
+        assert!(AppearanceKey::ServiceFeeTiers.is_catalog_choice());
+        for bad in [
+            "500:1:5",
+            "*:2:10,500:1:5",
+            "500:1:5,500:2:10,*",
+            "500:101:5,*:2:10",
+            "500:1,*:2:10",
+            "0:1:5,*:2:10",
+            "abc:1:5,*:2:10",
+        ] {
+            assert_eq!(
+                a.set("ui.service_fee_tiers", bad).map_err(|e| e.code()),
+                Err("SETTING_VALUE_INVALID"),
+                "{bad}"
+            );
+        }
+        assert_eq!(a.service_fee_tiers, "500:1:5,*:2:10", "a refusal changes nothing");
+        assert!(a.set("ui.service_fee_tiers", "").is_ok(), "back to the single pair");
+        assert_eq!(a.service_fee_tiers, "");
+    }
+
+    #[test]
+    fn service_fee_tiers_reject_each_shape_that_breaks_the_ladder() {
+        // Each bad value breaks exactly one rule, so a loosened check cannot
+        // hide behind another rule rejecting the same string.
+        for bad in [
+            "500:1:5,500:2:10,*:3:10", // duplicate ceiling
+            "500:1:5,300:2:10,*:3:10", // descending ceilings
+            "500:1:5,*:2:10,1000:3:10", // `*` in the middle
+            "500:1:5,*:2:10,*:3:10",   // `*` twice
+            "500:1:5,1000:2:10",       // no final `*`: amounts above 1000 land nowhere
+            "10000001:1:5,*:2:10",     // ceiling past the maximum
+            "500:1:5,,*:2:10",         // empty row
+            "500:1:5,*:2:10,",         // trailing comma, empty last row
+            "500:1:10001,*:2:10",      // floor past the maximum
+            "1:1:1,2:1:1,3:1:1,4:1:1,5:1:1,6:1:1,7:1:1,8:1:1,*:1:1", // nine rows
+        ] {
+            assert_eq!(parse_service_fee_tiers(bad), None, "{bad}");
+        }
+        // The shapes that must keep working, boundaries included.
+        assert_eq!(parse_service_fee_tiers(""), Some(String::new()));
+        assert_eq!(
+            parse_service_fee_tiers("*:2:10"),
+            Some("*:2:10".to_owned()),
+            "a lone open tier is the whole ladder"
+        );
+        assert_eq!(
+            parse_service_fee_tiers("10000000:100:10000,*:0:0"),
+            Some("10000000:100:10000,*:0:0".to_owned()),
+            "ceiling, pct and floor at their maxima; zero pct/floor allowed"
+        );
+        assert_eq!(
+            parse_service_fee_tiers("1:1:1,2:1:1,3:1:1,4:1:1,5:1:1,6:1:1,7:1:1,*:1:1"),
+            Some("1:1:1,2:1:1,3:1:1,4:1:1,5:1:1,6:1:1,7:1:1,*:1:1".to_owned()),
+            "eight rows is the maximum, not past it"
+        );
+        assert_eq!(
+            parse_service_fee_tiers(" 0500 : 01 : 05 , * : 02 : 10 "),
+            Some("500:1:5,*:2:10".to_owned()),
+            "spaces and leading zeros canonicalize away"
+        );
     }
 }

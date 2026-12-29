@@ -1737,12 +1737,14 @@ await page.click('[data-open-services]');
 await page.waitForSelector('[data-services-modal]', { timeout: 3000 });
 await sleep(150);
 check(
-  'Quick Services modal (F9) opens from POS with 3 tabs (محافظ · كروت شحن · فواتير — software moved under Maintenance per ADR-016 #35) and no customer phone input',
+  'Quick Services modal (F9) opens from POS with 3 tabs (محافظ · كروت شحن · فواتير — software moved under Maintenance per ADR-016 #35) and an optional customer number',
   (await count('[data-svc-tab]')) === 3 &&
     (await count('[data-svc-tab="software"]')) === 0 &&
     (await count('[data-svc-wallet]')) === 5 &&
-    (await count('#svc-phone')) === 0
+    (await count('[data-svc-customer]')) === 1
 );
+// Direction is the unified last-used default; this scenario is a deposit.
+await page.click('[data-svc-wallet-type="deposit"]');
 
 // In manual commission mode (default), submitting a deposit without typing commission blocks and focuses #svc-fee
 await page.type('[data-svc-amt]', '1000');
@@ -1785,10 +1787,21 @@ await clickText('.rail .nav-btn', 'المحافظ');
 await page.waitForSelector('[data-wallets-screen]', { timeout: 3000 });
 await sleep(200);
 check(
-  'Wallets screen displays the 5 shop wallet cards, period summary table, and operations log',
+  'Wallets screen displays the 5 shop wallet cards (period stats on the cards, no duplicate table) and the searchable operations log',
   (await count('[data-wal-card]')) === 5 &&
-    (await count('[data-wal-summary-row]')) === 5 &&
+    (await count('[data-wal-summary-row]')) === 0 &&
+    (await count('[data-wallets-log-search]')) === 1 &&
     (await count('[data-wal-op-row]')) >= 2
+);
+
+// Most-used commissions come from the backend aggregate (`wallet_fee_stats`)
+// over the whole period: the 10 EGP deposit fee and the 5 EGP bill fee above.
+await page.waitForSelector('[data-wallets-top-commissions]', { timeout: 3000 });
+check(
+  'Wallets screen shows most-used commissions from wallet_fee_stats (10 and 5 EGP fees)',
+  (await text('[data-wallets-top-commissions]')).includes('10 ج.م') &&
+    (await text('[data-wallets-top-commissions]')).includes('5 ج.م'),
+  await text('[data-wallets-top-commissions]')
 );
 
 // Owner tops up Etisalat Cash (`et`) by 300 EGP from the drawer
@@ -1839,6 +1852,26 @@ check(
     (await count('[data-set-bill-fee]')) === 1
 );
 await shot('44-wallets-settings');
+// Out-of-order fee tiers are refused with the row named, and nothing is saved:
+// two rows, ceilings 1000 then 500.
+await page.click('[data-fee-tier-add]');
+await page.click('[data-fee-tier-add]');
+await sleep(100);
+for (const [sel, val] of [['[data-fee-tier-upto="0"]', '1000'], ['[data-fee-tier-upto="1"]', '500']]) {
+  await page.$eval(sel, (el, v) => {
+    el.value = v;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, val);
+}
+await page.click('[data-fee-tiers-save]');
+await sleep(200);
+check(
+  'Invalid fee tiers (ceilings out of order) are blocked, naming row 2, not saved',
+  (await count('[data-fee-tiers-error]')) === 1 &&
+    (await text('[data-fee-tiers-error]')).includes('الشريحة رقم 2') &&
+    (await count('[data-fee-tier-row]')) === 2,
+  await text('[data-fee-tiers-error]')
+);
 await page.click('[data-fee-mode="manual"]');
 await sleep(150);
 
@@ -3533,8 +3566,12 @@ check(
 );
 
 // The second number is the second row of the group; link it to the method it sits under.
+// Details are collapsed and saving is explicit now: open, pick, then «حفظ».
+await page.$$eval('.wm-wal-details', (els) => els.forEach((el) => { el.open = true; }));
 const paySelects = await page.$$('[data-wal-set-pay]');
 if (paySelects[1]) await paySelects[1].select('vf');
+const walSaveBtns = await page.$$('[data-wal-set-save]');
+if (walSaveBtns[1]) await walSaveBtns[1].click();
 await sleep(450);
 const payValues = await page.$$eval('[data-wal-set-pay]', (els) =>
   els.map((el) => el.value)

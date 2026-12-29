@@ -17,7 +17,7 @@ use mobile_shop_system_lib::services::catalog::CatalogContext;
 use mobile_shop_system_lib::services::customer as customer_service;
 use mobile_shop_system_lib::services::repair::{self as repair_service, CreateRepairInput};
 use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
-use mobile_shop_system_lib::services::identity::{auth, bootstrap, pin, session, users};
+use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session, users};
 use mobile_shop_system_lib::services::inventory::stock as inventory;
 use mobile_shop_system_lib::services::sales::{self as sales, SaleLineWithUnitInput};
 use mobile_shop_system_lib::services::shift as shift_service;
@@ -95,7 +95,7 @@ async fn setup_shop() -> (
 
 #[tokio::test]
 async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_software_and_sales() {
-    let (pool, tokens, _manager_uid, _seller_uid, product_id) = setup_shop().await;
+    let (pool, tokens, manager_uid, _seller_uid, product_id) = setup_shop().await;
 
     // 1. Seeded 5 shop wallets exist (`vf`, `et`, `or`, `we`, `ip`).
     let initial = wallet_service::wallets_overview(&pool, tokens.as_ref(), 0, 0, i64::MAX, None, 50)
@@ -103,7 +103,11 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
         .expect("initial wallets overview");
     assert_eq!(initial.wallets.len(), 5);
 
-    // 2. Owner sets Vodafone Cash opening balance to 15,000 EGP (1_500_000 minor).
+    // 2. Owner sets Vodafone Cash opening balance to 15,000 EGP (1_500_000 minor):
+    //    a documented opening adjustment, so it takes a reason and the owner PIN.
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approval for the opening balance");
     wallet_service::update_wallet(
         &pool,
         tokens.as_ref(),
@@ -122,6 +126,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
             company: None,
             sort: 1,
             hidden: false,
+            opening_reason: Some("رصيد المحفظة الفعلي أول التشغيل".to_owned()),
         },
     )
     .await
@@ -158,6 +163,8 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
         100_000,
         1_000,
         Some("تحويل سريع"),
+        None,
+        None,
     )
     .await
     .expect("record deposit");
@@ -170,6 +177,8 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
         "deposit",
         2_000_000,
         500,
+        None,
+        None,
         None,
     )
     .await
@@ -186,6 +195,8 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
         50_000,
         500,
         None,
+        None,
+        None,
     )
     .await
     .expect("record withdrawal");
@@ -201,6 +212,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
         20_000,
         500,
         None,
+        None,
     )
     .await
     .expect("record bill");
@@ -213,6 +225,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
         None,
         0,
         15_000,
+        None,
         None,
     )
     .await
@@ -229,6 +242,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
         Some("drawer"),
         30_000,
         Some("شحن اتصالات"),
+        None,
     )
     .await
     .expect("topup et from drawer");
@@ -287,7 +301,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
     let voided = wallet_service::void_wallet_op(
         &pool,
         tokens.as_ref(),
-        wit_op.id.as_str(),
+        wit_op.op.id.as_str(),
         "اتسجّلت بالغلط",
     )
     .await
@@ -347,6 +361,7 @@ async fn wallet_reconciliation_custom_wallet_lifecycle_and_immutability_triggers
         125_000,
         "عملية ماتسجّلتش",
         Some("مراجعة التطبيق"),
+        None,
     )
     .await
     .expect("reconcile et")
@@ -425,6 +440,7 @@ async fn two_numbers_of_one_company_keep_their_own_money() {
             company: Some("فودافون كاش".to_owned()),
             sort: second.sort,
             hidden: false,
+            opening_reason: None,
         },
     )
     .await
@@ -559,6 +575,7 @@ async fn every_money_flow_names_the_number_that_took_it() {
             company: Some("فودافون كاش".to_owned()),
             sort: second.sort,
             hidden: false,
+            opening_reason: None,
         },
     )
     .await
@@ -780,8 +797,8 @@ async fn concurrent_wallet_adjustments_to_same_observation_do_not_double_post() 
     let owner = bootstrap::create_first_manager(&pool, "Peter", PASSWORD).await.expect("owner").user_id;
     auth::login(&pool, &tokens, owner, PASSWORD).await.expect("login");
     let (a, b) = tokio::join!(
-        wallet_service::reconcile_wallet(&pool, &tokens, "vf", 500, "physical observation", None),
-        wallet_service::reconcile_wallet(&pool, &tokens, "vf", 500, "physical observation", None)
+        wallet_service::reconcile_wallet(&pool, &tokens, "vf", 500, "physical observation", None, None),
+        wallet_service::reconcile_wallet(&pool, &tokens, "vf", 500, "physical observation", None, None)
     );
     let a = a.expect("first request");
     let b = b.expect("second request");
@@ -806,16 +823,16 @@ async fn wallet_cash_operation_and_later_void_are_distinct_shift_events() {
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager");
     shift_service::configure_drawer(&pool, tokens.as_ref(), "d1", "First", "cfg1").await.expect("drawer");
     let first = shift_service::open_shift(&pool, tokens.as_ref(), 0).await.expect("open");
-    wallet_service::record_wallet_movement(&pool, tokens.as_ref(), "topup", "vf", None, Some("out"), 1000, None).await.expect("external topup");
-    let op = wallet_service::record_wallet_op(&pool, tokens.as_ref(), "vf", "deposit", 100, 10, None).await.expect("deposit");
-    let incoming: (String, i64) = sqlx::query_as("SELECT drawer_id,signed_minor FROM cash_source_postings WHERE source_kind='wallet_op' AND source_id=?1").bind(op.id.as_str()).fetch_one(&pool).await.expect("incoming");
+    wallet_service::record_wallet_movement(&pool, tokens.as_ref(), "topup", "vf", None, Some("out"), 1000, None, None).await.expect("external topup");
+    let op = wallet_service::record_wallet_op(&pool, tokens.as_ref(), "vf", "deposit", 100, 10, None, None, None).await.expect("deposit");
+    let incoming: (String, i64) = sqlx::query_as("SELECT drawer_id,signed_minor FROM cash_source_postings WHERE source_kind='wallet_op' AND source_id=?1").bind(op.op.id.as_str()).fetch_one(&pool).await.expect("incoming");
     assert_eq!(incoming, ("d1".into(), 110));
     shift_service::close_shift(&pool, tokens.as_ref(), first.shift.id.as_str(), 110, None).await.expect("close");
     shift_service::configure_drawer(&pool, tokens.as_ref(), "d2", "Second", "cfg2").await.expect("second drawer");
     let second = shift_service::open_shift(&pool, tokens.as_ref(), 110).await.expect("open second");
     tokio::time::sleep(std::time::Duration::from_millis(3)).await;
-    let voided = wallet_service::void_wallet_op(&pool, tokens.as_ref(), op.id.as_str(), "reversed").await.expect("void");
-    let created_at = op.created_at.as_millis();
+    let voided = wallet_service::void_wallet_op(&pool, tokens.as_ref(), op.op.id.as_str(), "reversed").await.expect("void");
+    let created_at = op.op.created_at.as_millis();
     let voided_at = voided.voided_at.expect("void timestamp").as_millis();
     assert!(voided_at > created_at, "test needs separate operation and void event dates");
     let created_fee_events = wallet_service::report_fee_events(&pool, tokens.as_ref(), created_at, created_at + 1)
@@ -827,7 +844,7 @@ async fn wallet_cash_operation_and_later_void_are_distinct_shift_events() {
     assert_eq!(void_fee_events.len(), 1);
     assert_eq!(void_fee_events[0].fee_minor, 10);
     assert_eq!(void_fee_events[0].voided_at, Some(voided_at));
-    let reversal: (String, String, i64) = sqlx::query_as("SELECT shift_id,drawer_id,signed_minor FROM cash_source_postings WHERE source_kind='wallet_void' AND source_id=?1").bind(op.id.as_str()).fetch_one(&pool).await.expect("compensation");
+    let reversal: (String, String, i64) = sqlx::query_as("SELECT shift_id,drawer_id,signed_minor FROM cash_source_postings WHERE source_kind='wallet_void' AND source_id=?1").bind(op.op.id.as_str()).fetch_one(&pool).await.expect("compensation");
     assert_eq!(reversal, (second.shift.id.as_str().to_owned(), "d2".into(), -110));
     let second_totals = shift_service::current_shift_summary(&pool, tokens.as_ref()).await.expect("second summary").open_shift.expect("open").totals;
     assert_eq!(second_totals.services_cash_in_minor, -110, "void belongs to the later shift");
@@ -840,7 +857,519 @@ async fn wallet_cash_operation_and_later_void_are_distinct_shift_events() {
     assert_eq!(first_totals.services_fee_minor, 10);
     assert_eq!(first_totals.expected_cash_minor, 110);
     drop(conn);
-    assert!(wallet_service::void_wallet_op(&pool, tokens.as_ref(), op.id.as_str(), "again").await.is_err());
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cash_source_postings WHERE source_id=?1").bind(op.id.as_str()).fetch_one(&pool).await.expect("count");
+    assert!(wallet_service::void_wallet_op(&pool, tokens.as_ref(), op.op.id.as_str(), "again").await.is_err());
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM cash_source_postings WHERE source_id=?1").bind(op.op.id.as_str()).fetch_one(&pool).await.expect("count");
     assert_eq!(count, 2);
+}
+
+/// `0065`: a retried save returns the recorded operation — same id, one row,
+/// one audit entry — and the customer's number is stored normalized.
+#[tokio::test]
+async fn wallet_op_request_id_is_idempotent_and_customer_number_is_saved() {
+    let (pool, tokens, _manager_uid, _seller_uid, _product_id) = setup_shop().await;
+
+    let first = wallet_service::record_wallet_op(
+        &pool,
+        tokens.as_ref(),
+        "vf",
+        "withdraw",
+        50_000,
+        500,
+        None,
+        Some("0100 123 4567"),
+        Some("req-withdraw-1"),
+    )
+    .await
+    .expect("record withdrawal");
+    assert_eq!(first.op.customer_number.as_deref(), Some("01001234567"));
+    assert_eq!(first.op.request_id.as_deref(), Some("req-withdraw-1"));
+
+    // The retry — even with different figures typed again — is the same save.
+    let retry = wallet_service::record_wallet_op(
+        &pool,
+        tokens.as_ref(),
+        "vf",
+        "withdraw",
+        50_000,
+        500,
+        None,
+        Some("01001234567"),
+        Some("req-withdraw-1"),
+    )
+    .await
+    .expect("retry returns the recorded op");
+    assert_eq!(retry.op.id, first.op.id, "a retry must not post the money twice");
+
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wallet_ops WHERE request_id = 'req-withdraw-1'")
+        .fetch_one(&pool)
+        .await
+        .expect("count ops");
+    assert_eq!(ops, 1);
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert_eq!(
+        audit::count_by_type(&mut conn, audit::event::WALLET_OP_RECORDED)
+            .await
+            .unwrap(),
+        1,
+        "a retry writes no second audit row"
+    );
+    drop(conn);
+
+    // A number that is not a number is refused; no number at all still records.
+    let invalid = wallet_service::record_wallet_op(
+        &pool,
+        tokens.as_ref(),
+        "vf",
+        "withdraw",
+        10_000,
+        100,
+        None,
+        Some("123"),
+        Some("req-bad-number"),
+    )
+    .await
+    .expect_err("a three-digit customer number must fail");
+    assert_eq!(invalid.code(), "WALLET_CUSTOMER_NUMBER_INVALID");
+
+    // Services are idempotent the same way.
+    let bill = wallet_service::record_service_op(
+        &pool,
+        tokens.as_ref(),
+        "bill",
+        "net",
+        Some("0223456789"),
+        20_000,
+        500,
+        None,
+        Some("req-bill-1"),
+    )
+    .await
+    .expect("record bill");
+    let bill_retry = wallet_service::record_service_op(
+        &pool,
+        tokens.as_ref(),
+        "bill",
+        "net",
+        Some("0223456789"),
+        20_000,
+        500,
+        None,
+        Some("req-bill-1"),
+    )
+    .await
+    .expect("bill retry");
+    assert_eq!(bill_retry.op.id, bill.op.id);
+}
+
+/// A seller works the wallets without reading the shop's position in them:
+/// balances, opening figures, period money and commission totals are zero,
+/// while counts and limits stay. Each operation's fee is hidden at the DTO —
+/// and so is its drawer delta, which encodes the fee beside the amount
+/// (`|drawerDelta| - |amount|`), on the overview and on the save response
+/// alike. The manager still reads the real figures, and the stored row (the
+/// internal drawer accounting) never changes.
+#[tokio::test]
+async fn seller_overview_hides_balances_and_commissions_but_keeps_counts() {
+    let (pool, tokens, manager_uid, seller_uid, _product_id) = setup_shop().await;
+
+    let recorded = wallet_service::record_wallet_op(
+        &pool,
+        tokens.as_ref(),
+        "vf",
+        "withdraw",
+        50_000,
+        500,
+        None,
+        Some("01001234567"),
+        None,
+    )
+    .await
+    .expect("record withdrawal");
+    assert!(!recorded.hide_money, "the manager reads the real commission");
+    let manager_dto = mobile_shop_system_lib::commands::wallet::WalletOpDto::from_op(
+        recorded.op,
+        recorded.hide_money,
+    );
+    assert_eq!(manager_dto.fee_minor, 500);
+    assert_eq!(manager_dto.drawer_delta_minor, -49_500);
+
+    auth::login(&pool, tokens.as_ref(), seller_uid, PASSWORD)
+        .await
+        .expect("seller login");
+    let overview = wallet_service::wallets_overview(&pool, tokens.as_ref(), 0, 0, i64::MAX, None, 50)
+        .await
+        .expect("seller overview");
+    assert!(overview.hide_money);
+    let vf = overview
+        .wallets
+        .iter()
+        .find(|w| w.wallet.id.as_str() == "vf")
+        .expect("vf wallet");
+    assert_eq!(vf.balance_minor, 0, "the seller does not read the balance");
+    assert_eq!(vf.wallet.opening_balance_minor, 0);
+    assert_eq!(vf.period.fees_minor, 0);
+    assert_eq!(vf.period.wit_minor, 0);
+    assert_eq!(vf.period.sales_in_minor, 0);
+    assert_eq!(vf.period.wit_count, 1, "counts stay: the counter worked one op");
+    assert!(vf.wallet.max_limit_minor > 0, "limits stay");
+    assert_eq!(overview.services_window.services_fee_minor, 0);
+    assert_eq!(
+        overview.services_window.services_cash_in_minor, 0,
+        "aggregate cash in carries the fees; it hides too"
+    );
+    assert_eq!(overview.services_window.services_cash_out_minor, 0);
+    assert_eq!(overview.services_window.wallet_drawer_net_minor, 0);
+    assert_eq!(overview.services_window.services_count, 1);
+
+    // At the transport boundary neither the fee nor the drawer delta that
+    // encodes it reaches the seller: amount alone derives nothing.
+    let dto = mobile_shop_system_lib::commands::wallet::WalletsOverviewDto::from(overview);
+    let op = dto.ops.first().expect("the withdrawal");
+    assert_eq!(op.fee_minor, 0);
+    assert_eq!(op.amount_minor, 50_000);
+    assert_eq!(
+        op.drawer_delta_minor, 0,
+        "the real delta (-49_500) would hand back the 500 fee"
+    );
+    assert_eq!(op.customer_number.as_deref(), Some("01001234567"));
+
+    // The save response hides the same way when the seller records the op —
+    // including a software fee, where the delta is the fee itself.
+    let seller_recorded = wallet_service::record_service_op(
+        &pool,
+        tokens.as_ref(),
+        "software",
+        "فورمات",
+        None,
+        0,
+        15_000,
+        None,
+        None,
+    )
+    .await
+    .expect("seller records a service");
+    assert!(seller_recorded.hide_money);
+    let seller_dto = mobile_shop_system_lib::commands::wallet::WalletOpDto::from_op(
+        seller_recorded.op,
+        seller_recorded.hide_money,
+    );
+    assert_eq!(seller_dto.fee_minor, 0);
+    assert_eq!(seller_dto.drawer_delta_minor, 0);
+
+    // Hiding is presentation only: the manager's overview still totals the
+    // real commissions and drawer movement from the stored rows.
+    auth::login(&pool, tokens.as_ref(), manager_uid, PASSWORD)
+        .await
+        .expect("manager login again");
+    let manager_overview =
+        wallet_service::wallets_overview(&pool, tokens.as_ref(), 0, 0, i64::MAX, None, 50)
+            .await
+            .expect("manager overview");
+    assert!(!manager_overview.hide_money);
+    assert_eq!(manager_overview.services_window.services_fee_minor, 15_500);
+    let manager_dto =
+        mobile_shop_system_lib::commands::wallet::WalletsOverviewDto::from(manager_overview);
+    let withdrawal = manager_dto
+        .ops
+        .iter()
+        .find(|op| op.kind == "withdraw")
+        .expect("the withdrawal");
+    assert_eq!(withdrawal.fee_minor, 500);
+    assert_eq!(withdrawal.drawer_delta_minor, -49_500);
+}
+
+/// Changing the opening balance is documented money: a reason and the owner
+/// PIN, posted as an `adjust` row, with the stored opening left historical.
+#[tokio::test]
+async fn opening_balance_change_needs_reason_and_owner_pin_and_posts_an_adjustment() {
+    let (pool, tokens, manager_uid, _seller_uid, _product_id) = setup_shop().await;
+
+    let input = |opening_balance_minor: i64, opening_reason: Option<&str>| UpdateWalletInput {
+        wallet_id: "vf".to_owned(),
+        name: "فودافون كاش".to_owned(),
+        number: "01001234567".to_owned(),
+        color: "#e60000".to_owned(),
+        opening_balance_minor,
+        min_alert_minor: 300_000,
+        max_limit_minor: 9_000_000,
+        daily_limit_minor: 6_000_000,
+        monthly_limit_minor: 0,
+        pay_method: Some("vf".to_owned()),
+        company: None,
+        sort: 1,
+        hidden: false,
+        opening_reason: opening_reason.map(str::to_owned),
+    };
+
+    // No reason: refused before the PIN is even asked for.
+    let no_reason = wallet_service::update_wallet(&pool, tokens.as_ref(), input(100_000, None))
+        .await
+        .expect_err("opening change without a reason must fail");
+    assert_eq!(no_reason.code(), "WALLET_OPENING_REASON_REQUIRED");
+
+    // A reason but no fresh owner approval: refused, nothing written.
+    let no_pin = wallet_service::update_wallet(
+        &pool,
+        tokens.as_ref(),
+        input(100_000, Some("رصيد فعلي")),
+    )
+    .await
+    .expect_err("opening change without the owner PIN must fail");
+    assert_eq!(no_pin.code(), "OWNER_APPROVAL_REQUIRED");
+
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approval");
+    let updated = wallet_service::update_wallet(
+        &pool,
+        tokens.as_ref(),
+        input(100_000, Some("رصيد فعلي")),
+    )
+    .await
+    .expect("documented opening change");
+    assert_eq!(updated.opening_balance_minor, 100_000, "the effective opening");
+
+    let stored_opening: i64 =
+        sqlx::query_scalar("SELECT opening_balance_minor FROM wallets WHERE id = 'vf'")
+            .fetch_one(&pool)
+            .await
+            .expect("stored opening");
+    assert_eq!(stored_opening, 0, "the historical figure is not rewritten");
+    let (adjust_amount, adjust_note): (i64, String) = sqlx::query_as(
+        "SELECT amount_minor, note FROM wallet_ops WHERE wallet_id = 'vf' AND kind = 'adjust'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("the documented adjustment");
+    assert_eq!(adjust_amount, 100_000);
+    assert_eq!(adjust_note, "تعديل رصيد افتتاحي: رصيد فعلي");
+
+    // A second change targets the effective opening, not the stored one:
+    // 100_000 -> 150_000 posts +50_000, never another +150_000.
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approval again");
+    wallet_service::update_wallet(&pool, tokens.as_ref(), input(150_000, Some("تصحيح")))
+        .await
+        .expect("second opening change");
+    let overview = wallet_service::wallets_overview(&pool, tokens.as_ref(), 0, 0, i64::MAX, None, 50)
+        .await
+        .expect("overview");
+    let vf = overview
+        .wallets
+        .iter()
+        .find(|w| w.wallet.id.as_str() == "vf")
+        .expect("vf wallet");
+    assert_eq!(vf.wallet.opening_balance_minor, 150_000);
+    assert_eq!(vf.balance_minor, 150_000);
+
+    // An update that leaves the opening alone needs neither reason nor PIN.
+    wallet_service::update_wallet(&pool, tokens.as_ref(), input(150_000, None))
+        .await
+        .expect("configuration-only update");
+}
+
+/// Most-used commissions aggregate in SQL over the whole period — well past
+/// the overview's 100-row operations cap — with voided and zero-fee rows out,
+/// the overview's inclusive period bounds, an optional wallet filter, a
+/// clamped limit, and nothing at all for a seller.
+#[tokio::test]
+async fn wallet_fee_stats_aggregate_the_whole_period_and_hide_from_sellers() {
+    let (pool, tokens, manager_uid, seller_uid, _product_id) = setup_shop().await;
+    let (from_ms, to_ms) = (1_000_000_i64, 2_000_000_i64);
+    let mid_ms = 1_500_000_i64;
+    let mut seq = 0_u32;
+    // Direct rows: the aggregate reads history, and seeding 150+ operations
+    // through the service would need balances and shift state this test is
+    // not about. `created_at` is controlled exactly, bounds included.
+    let mut seed = |kind: &'static str,
+                    wallet_id: Option<&'static str>,
+                    amount_minor: i64,
+                    fee_minor: i64,
+                    created_at: i64,
+                    voided: bool| {
+        seq += 1;
+        let id = format!("fee-stat-{seq}");
+        let pool = pool.clone();
+        let created_by = manager_uid.as_str();
+        async move {
+            sqlx::query(
+                "INSERT INTO wallet_ops (id, wallet_id, kind, service_type, amount_minor,
+                                         fee_minor, created_by, created_at,
+                                         voided_by, voided_at, void_reason)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )
+            .bind(id)
+            .bind(wallet_id)
+            .bind(kind)
+            .bind(if kind == "bill" { Some("net") } else { None })
+            .bind(amount_minor)
+            .bind(fee_minor)
+            .bind(created_by.clone())
+            .bind(created_at)
+            .bind(if voided { Some(created_by.clone()) } else { None })
+            .bind(if voided { Some(created_at + 1) } else { None })
+            .bind(if voided { Some("seeded void") } else { None })
+            .execute(&pool)
+            .await
+            .expect("seed wallet op");
+        }
+    };
+    // fee 500: 60 on vf + 7 on et + 4 bills (no wallet) = 71 uses.
+    for _ in 0..60 {
+        seed("withdraw", Some("vf"), 50_000, 500, mid_ms, false).await;
+    }
+    for _ in 0..7 {
+        seed("withdraw", Some("et"), 50_000, 500, mid_ms, false).await;
+    }
+    for _ in 0..4 {
+        seed("bill", None, 20_000, 500, mid_ms, false).await;
+    }
+    // fee 1000: 50 uses on vf.
+    for _ in 0..50 {
+        seed("withdraw", Some("vf"), 100_000, 1_000, mid_ms, false).await;
+    }
+    // fee 2000: exactly on both inclusive bounds counts; outside does not.
+    seed("withdraw", Some("vf"), 40_000, 2_000, from_ms, false).await;
+    seed("withdraw", Some("vf"), 40_000, 2_000, to_ms, false).await;
+    seed("withdraw", Some("vf"), 40_000, 2_000, from_ms - 1, false).await;
+    seed("withdraw", Some("vf"), 40_000, 2_000, to_ms + 1, false).await;
+    // Voided and zero-fee rows never count.
+    for _ in 0..5 {
+        seed("withdraw", Some("vf"), 40_000, 2_000, mid_ms, true).await;
+    }
+    for _ in 0..5 {
+        seed("withdraw", Some("vf"), 40_000, 0, mid_ms, false).await;
+    }
+    // 25 one-off fees, so the limit clamp has something to clamp.
+    for fee in 100..125_i64 {
+        seed("withdraw", Some("vf"), 10_000, fee, mid_ms, false).await;
+    }
+
+    let stats = wallet_service::wallet_fee_stats(&pool, tokens.as_ref(), from_ms, to_ms, None, 20)
+        .await
+        .expect("manager fee stats");
+    assert_eq!(stats.len(), 20, "28 fee values, limit 20");
+    assert_eq!(stats[0].fee_minor, 500);
+    assert_eq!(stats[0].count, 71, "60 vf + 7 et + 4 bills, past any 100-row cap");
+    assert_eq!(stats[0].total_fee_minor, 35_500);
+    assert_eq!(stats[0].total_amount_minor, 3_430_000);
+    assert!(
+        (stats[0].effective_pct - 35_500.0 * 100.0 / 3_430_000.0).abs() < 1e-9,
+        "effective pct is total fee over total amount: {}",
+        stats[0].effective_pct
+    );
+    assert_eq!(stats[1].fee_minor, 1_000);
+    assert_eq!(stats[1].count, 50);
+    assert_eq!(stats[1].total_fee_minor, 50_000);
+    assert_eq!(stats[1].total_amount_minor, 5_000_000);
+    assert!((stats[1].effective_pct - 1.0).abs() < 1e-9);
+    assert_eq!(stats[2].fee_minor, 2_000);
+    assert_eq!(
+        stats[2].count, 2,
+        "both inclusive bounds count; outside, voided and zero-fee rows do not"
+    );
+    // One-off fees follow, larger total fee first.
+    assert_eq!(stats[3].fee_minor, 124);
+    assert_eq!(stats[3].count, 1);
+
+    // The limit clamps at both ends.
+    let one = wallet_service::wallet_fee_stats(&pool, tokens.as_ref(), from_ms, to_ms, None, 0)
+        .await
+        .expect("limit 0 clamps to 1");
+    assert_eq!(one.len(), 1);
+    let clamped =
+        wallet_service::wallet_fee_stats(&pool, tokens.as_ref(), from_ms, to_ms, None, 100)
+        .await
+        .expect("limit 100 clamps to 20");
+    assert_eq!(clamped.len(), 20);
+
+    // One wallet only: et and bill rows drop out of the 500 group.
+    let vf_only =
+        wallet_service::wallet_fee_stats(&pool, tokens.as_ref(), from_ms, to_ms, Some("vf"), 3)
+            .await
+            .expect("vf fee stats");
+    assert_eq!(vf_only.len(), 3);
+    assert_eq!(vf_only[0].fee_minor, 500);
+    assert_eq!(vf_only[0].count, 60);
+    assert_eq!(vf_only[0].total_amount_minor, 3_000_000);
+    assert_eq!(vf_only[2].fee_minor, 2_000);
+    assert_eq!(vf_only[2].count, 2);
+
+    // A seller gets nothing — the fee values themselves are the manager's.
+    auth::login(&pool, tokens.as_ref(), seller_uid, PASSWORD)
+        .await
+        .expect("seller login");
+    let seller_stats =
+        wallet_service::wallet_fee_stats(&pool, tokens.as_ref(), from_ms, to_ms, None, 20)
+            .await
+            .expect("seller fee stats");
+    assert!(seller_stats.is_empty(), "no fee values leak to a seller");
+}
+
+/// The same client request recorded concurrently — separate tasks, separate
+/// pooled connections on a real file database — posts exactly once: every
+/// caller gets the same operation, one row, one audit entry. `BEGIN
+/// IMMEDIATE` serializes the check-then-insert; the unique `request_id`
+/// index (`0065`) is the backstop.
+#[tokio::test]
+async fn concurrent_same_request_id_records_exactly_one_wallet_op() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pool = mobile_shop_system_lib::data::db::open(&dir.path().join("wallet.db"))
+        .await
+        .expect("database");
+    let tokens = Arc::new(InMemoryTokenStore::new());
+    let owner = bootstrap::create_first_manager(&pool, "Peter", PASSWORD)
+        .await
+        .expect("owner")
+        .user_id;
+    auth::login(&pool, tokens.as_ref(), owner, PASSWORD)
+        .await
+        .expect("login");
+
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let pool = pool.clone();
+        let tokens = tokens.clone();
+        tasks.push(tokio::spawn(async move {
+            wallet_service::record_wallet_op(
+                &pool,
+                tokens.as_ref(),
+                "vf",
+                "withdraw",
+                50_000,
+                500,
+                None,
+                Some("01001234567"),
+                Some("req-concurrent-1"),
+            )
+            .await
+        }));
+    }
+    let mut ids = Vec::new();
+    for task in tasks {
+        let recorded = task
+            .await
+            .expect("task joins")
+            .expect("every concurrent save succeeds by deduping");
+        ids.push(recorded.op.id);
+    }
+    assert!(
+        ids.iter().all(|id| *id == ids[0]),
+        "all callers receive the one recorded operation: {ids:?}"
+    );
+    let rows: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM wallet_ops WHERE request_id = 'req-concurrent-1'")
+            .fetch_one(&pool)
+            .await
+            .expect("count ops");
+    assert_eq!(rows, 1, "exactly one operation was posted");
+    let mut conn = pool.acquire().await.expect("acquire");
+    assert_eq!(
+        audit::count_by_type(&mut conn, audit::event::WALLET_OP_RECORDED)
+            .await
+            .unwrap(),
+        1,
+        "exactly one audit entry was written"
+    );
 }

@@ -297,3 +297,11 @@ pub const REPAIR_CANCELLATION_REFUND_PROVENANCE: &str =
 /// Additive in effect; historical movements are untouched.
 pub const STOCK_COUNT_SESSION_MOVEMENTS: &str =
     include_str!("0064_stock_count_session_movements.sql");
+
+/// `0065`: a wallet operation may name the customer's number
+/// (`customer_number`) and carries the client's idempotency identity
+/// (`request_id`, unique where present), so a retried save returns the
+/// recorded operation instead of posting twice. Additive only; historical
+/// rows keep NULL in both.
+pub const WALLETS_CUSTOMER_REQUEST: &str =
+    include_str!("0065_wallets_customer_request.sql");

@@ -13,15 +13,29 @@ import {
   type WalletSummary,
 } from '../../api/wallet';
 import {
+  bindFrozenOpRequest,
   BILL_TYPES,
-  computeAutoWalletFeeMinor,
+  CHANGED_AFTER_FAILURE_WARNING,
+  computeTieredFeeMinor,
   drawerCashDeltaForCustomerOp,
+  feeTierForAmount,
+  parseFeeTiers,
   RECHARGE_CARD_VALUES,
+  readLastWalletDirection,
+  rememberWalletDirection,
   resolveServiceFeeMinor,
   resolveWalletPeriodBounds,
   TELECOM_OPERATORS,
   walletBalanceAfterCustomerOp,
+  walletOpSnapshot,
+  walletOpSnapshotsEqual,
+  walletReceiptFromServerOp,
+  type FrozenOpRequest,
+  type WalletDirection,
+  type WalletOpSnapshot,
 } from '../wallets/wallets';
+import { buildWhatsAppUrl, normalizeEgyptianPhone } from './receipt';
+import { openChatUrl } from '../../ui/external';
 import { appearance } from '../../ui/appearance';
 import { money, moneyInputValue, moneyUnitWord, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
@@ -35,12 +49,17 @@ const props = withDefaults(
   defineProps<{
     initialTab?: ServicesTab;
     initialWalletId?: string | null;
-    initialWalletType?: 'deposit' | 'withdraw';
+    /**
+     * Balances/fees are the manager's; the backend zeroes them for a seller, so a
+     * seller must neither see them nor be blocked by the zeroed balance. Defaults
+     * to the safe side (hidden, never blocked) when a caller forgets to say.
+     */
+    isManager?: boolean;
   }>(),
   {
     initialTab: 'wallet',
     initialWalletId: null,
-    initialWalletType: 'deposit',
+    isManager: false,
   }
 );
 
@@ -55,12 +74,32 @@ const loading = ref(false);
 const busy = ref(false);
 
 // --- Wallet tab state ---
-const walletType = ref<'deposit' | 'withdraw'>(props.initialWalletType);
+// One last-used direction for every door (POS, wallets screen, F9): whichever
+// way the last op went is how the modal opens, wherever it was opened from.
+const walletType = ref<WalletDirection>(readLastWalletDirection());
+function setWalletType(direction: WalletDirection): void {
+  walletType.value = direction;
+  rememberWalletDirection(direction);
+}
 const selectedWalletId = ref<string>(props.initialWalletId ?? 'vf');
 const svcAmtText = ref('');
 const svcFeeText = ref('');
 const svcFeeTouched = ref(false);
 const svcNoteText = ref('');
+const svcCustomerText = ref('');
+// Idempotency: the request id is bound to the FROZEN snapshot of the payload
+// that was sent. An unchanged retry reuses id + snapshot verbatim; changing
+// any field after a failure mints a fresh id (with a duplicate warning),
+// never the old id carrying new numbers. Dropped only after success.
+const walletFrozen = ref<FrozenOpRequest | null>(null);
+const cardFrozen = ref<FrozenOpRequest | null>(null);
+const billFrozen = ref<FrozenOpRequest | null>(null);
+const walletFailed = ref(false);
+const cardFailed = ref(false);
+const billFailed = ref(false);
+// After a wallet op with a customer number: the receipt waits here instead of
+// the modal closing, so WhatsApp is one tap and «تمام» is the other.
+const receiptPanel = ref<{ number: string; url: string; text: string } | null>(null);
 const svcAmtInput = ref<HTMLInputElement | null>(null);
 const svcFeeInput = ref<HTMLInputElement | null>(null);
 
@@ -108,13 +147,28 @@ const svcAmtMinor = computed<number>(() => {
   return m !== null && m > 0 ? m : 0;
 });
 
+const feeTiers = computed(() => parseFeeTiers(appearance.serviceFeeTiers));
+const activeTier = computed(() => feeTierForAmount(svcAmtMinor.value, feeTiers.value));
 const autoWalletFeeMinor = computed<number>(() =>
-  computeAutoWalletFeeMinor(
+  computeTieredFeeMinor(
     svcAmtMinor.value,
+    feeTiers.value,
     feePctNum.value,
     feeMinEgp.value * 100
   )
 );
+const feeHint = computed<string>(() => {
+  if (!isAutoFee.value) return 'مش ثابتة، اكتبها (لو مفيش اكتب 0)';
+  const tier = activeTier.value;
+  if (tier) {
+    const range =
+      tier.upToEgp === null
+        ? 'فوق آخر شريحة'
+        : `لحد ${money(tier.upToEgp * 100)}`;
+    return `شريحة ${range}: ${num(tier.pct)}٪، وأقل حاجة ${money(Math.round(tier.minEgp * 100))}. تقدر تغيّرها`;
+  }
+  return `محسوبة ${num(feePctNum.value)}٪، وأقل حاجة ${money(feeMinEgp.value * 100)}. تقدر تغيّرها`;
+});
 
 watch(
   [svcAmtMinor, isAutoFee, autoWalletFeeMinor],
@@ -158,6 +212,7 @@ const drawerDeltaMinor = computed<number>(() =>
 );
 
 const insufficientWalletBalance = computed<boolean>(() => {
+  if (!props.isManager) return false; // zeroed balance must never block a seller
   const w = selectedWallet.value;
   if (!w || walletType.value !== 'deposit' || svcAmtMinor.value <= 0) {
     return false;
@@ -166,6 +221,7 @@ const insufficientWalletBalance = computed<boolean>(() => {
 });
 
 const overDailyLimit = computed<boolean>(() => {
+  if (!props.isManager) return false;
   const w = selectedWallet.value;
   if (!w || svcAmtMinor.value <= 0 || w.wallet.dailyLimitMinor <= 0) {
     return false;
@@ -174,6 +230,7 @@ const overDailyLimit = computed<boolean>(() => {
 });
 
 const afterLowAlert = computed<boolean>(() => {
+  if (!props.isManager) return false;
   const w = selectedWallet.value;
   if (
     !w ||
@@ -188,6 +245,7 @@ const afterLowAlert = computed<boolean>(() => {
 });
 
 const afterOverMax = computed<boolean>(() => {
+  if (!props.isManager) return false;
   const w = selectedWallet.value;
   if (
     !w ||
@@ -242,6 +300,63 @@ const resolvedBillFeeMinor = computed<number | null>(() =>
     appearance.serviceFeeMode,
     autoBillFeeMinor.value
   )
+);
+
+function currentWalletSnapshot(): WalletOpSnapshot {
+  const customerRaw = svcCustomerText.value.trim();
+  return walletOpSnapshot({
+    walletId: selectedWallet.value?.wallet.id ?? null,
+    kind: walletType.value,
+    amountMinor: svcAmtMinor.value,
+    feeMinor: resolvedWalletFeeMinor.value ?? -1,
+    note: svcNoteText.value.trim() || null,
+    customerNumber: customerRaw
+      ? normalizeEgyptianPhone(customerRaw) || customerRaw
+      : null,
+  });
+}
+function currentCardSnapshot(): WalletOpSnapshot {
+  const op =
+    TELECOM_OPERATORS.find((o) => o.id === cardOpId.value) ??
+    TELECOM_OPERATORS[0];
+  return walletOpSnapshot({
+    kind: 'card',
+    serviceType: `كارت شحن ${op.name} ${money(cardAmtMinor.value)}`,
+    reference: op.id,
+    amountMinor: cardAmtMinor.value,
+    feeMinor: resolvedCardFeeMinor.value ?? -1,
+    note: cardNoteText.value.trim() || null,
+  });
+}
+function currentBillSnapshot(): WalletOpSnapshot {
+  const bt =
+    BILL_TYPES.find((b) => b.id === billTypeId.value) ?? BILL_TYPES[0];
+  return walletOpSnapshot({
+    kind: 'bill',
+    serviceType: bt.id,
+    reference: billAcctText.value.trim() || null,
+    amountMinor: billAmtMinor.value,
+    feeMinor: resolvedBillFeeMinor.value ?? -1,
+    note: bt.name,
+  });
+}
+const walletChangedAfterFailure = computed<boolean>(
+  () =>
+    walletFailed.value &&
+    walletFrozen.value !== null &&
+    !walletOpSnapshotsEqual(walletFrozen.value.snapshot, currentWalletSnapshot())
+);
+const cardChangedAfterFailure = computed<boolean>(
+  () =>
+    cardFailed.value &&
+    cardFrozen.value !== null &&
+    !walletOpSnapshotsEqual(cardFrozen.value.snapshot, currentCardSnapshot())
+);
+const billChangedAfterFailure = computed<boolean>(
+  () =>
+    billFailed.value &&
+    billFrozen.value !== null &&
+    !walletOpSnapshotsEqual(billFrozen.value.snapshot, currentBillSnapshot())
 );
 
 async function loadWallets(): Promise<void> {
@@ -307,22 +422,56 @@ async function submitWalletOp(): Promise<void> {
     return;
   }
 
+  const bound = bindFrozenOpRequest(walletFrozen.value, currentWalletSnapshot());
+  if (bound.changed && walletFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  walletFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await recordWalletOp(
-      w.wallet.id,
-      walletType.value,
-      svcAmtMinor.value,
-      feeMinor,
-      svcNoteText.value.trim() || null
+    const op = await recordWalletOp(
+      snap.walletId as string,
+      snap.kind as WalletDirection,
+      snap.amountMinor,
+      snap.feeMinor,
+      snap.note,
+      snap.customerNumber,
+      bound.request.requestId
     );
+    walletFrozen.value = null;
+    walletFailed.value = false;
+    if (op.kind === 'deposit' || op.kind === 'withdraw') {
+      rememberWalletDirection(op.kind);
+    }
+    // Success + receipt speak about the SERVER op that actually saved, never
+    // the current form: on a recovered retry the two can differ.
+    const serverWalletName =
+      wallets.value.find((x) => x.wallet.id === op.walletId)?.wallet.name ??
+      op.walletId ??
+      w.wallet.name;
+    const kindLabel = op.kind === 'deposit' ? 'إيداع' : 'سحب';
     toast(
-      `اتسجّلت عملية المحفظة، رصيد ${w.wallet.name}: ${money(afterBalanceMinor.value)}`,
+      props.isManager
+        ? `اتسجّلت عملية ${kindLabel} محفظة ${serverWalletName}: ${money(Math.abs(op.amountMinor))}` +
+            (op.feeMinor > 0 ? `، العمولة ${money(op.feeMinor)}` : '')
+        : 'اتسجّلت عملية المحفظة',
       'ok'
     );
     emit('recorded');
-    emit('close');
+    const receipt = walletReceiptFromServerOp(op, serverWalletName, appearance.shopName);
+    const waNumber = normalizeEgyptianPhone(receipt?.number);
+    if (receipt && waNumber) {
+      receiptPanel.value = {
+        number: waNumber,
+        url: buildWhatsAppUrl(waNumber, receipt.text),
+        text: receipt.text,
+      };
+    } else {
+      emit('close');
+    }
   } catch (err) {
+    walletFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -348,27 +497,33 @@ async function submitCardOp(): Promise<void> {
     cardFeeInput.value?.focus();
     return;
   }
-  const op =
-    TELECOM_OPERATORS.find((o) => o.id === cardOpId.value) ??
-    TELECOM_OPERATORS[0];
-
+  const bound = bindFrozenOpRequest(cardFrozen.value, currentCardSnapshot());
+  if (bound.changed && cardFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  cardFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await recordServiceOp(
+    const op = await recordServiceOp(
       'card',
-      `كارت شحن ${op.name} ${money(cardAmtMinor.value)}`,
-      op.id,
-      cardAmtMinor.value,
-      feeMinor,
-      cardNoteText.value.trim() || null
+      snap.serviceType as string,
+      snap.reference,
+      snap.amountMinor,
+      snap.feeMinor,
+      snap.note,
+      bound.request.requestId
     );
+    cardFrozen.value = null;
+    cardFailed.value = false;
     toast(
-      `اتسجّل كارت شحن ${op.name} (${money(cardAmtMinor.value + feeMinor)})`,
+      `اتسجّل ${op.serviceType ?? 'كارت شحن'} (${money(op.amountMinor + op.feeMinor)})`,
       'ok'
     );
     emit('recorded');
     emit('close');
   } catch (err) {
+    cardFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -387,26 +542,33 @@ async function submitBillOp(): Promise<void> {
     billFeeInput.value?.focus();
     return;
   }
-  const bt =
-    BILL_TYPES.find((b) => b.id === billTypeId.value) ?? BILL_TYPES[0];
-
+  const bound = bindFrozenOpRequest(billFrozen.value, currentBillSnapshot());
+  if (bound.changed && billFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  billFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await recordServiceOp(
+    const op = await recordServiceOp(
       'bill',
-      bt.id,
-      billAcctText.value.trim() || null,
-      billAmtMinor.value,
-      feeMinor,
-      bt.name
+      snap.serviceType as string,
+      snap.reference,
+      snap.amountMinor,
+      snap.feeMinor,
+      snap.note,
+      bound.request.requestId
     );
+    billFrozen.value = null;
+    billFailed.value = false;
     toast(
-      `اتسجّل دفع فاتورة ${bt.name} (${money(billAmtMinor.value + feeMinor)})`,
+      `اتسجّل دفع فاتورة ${op.note ?? op.serviceType ?? ''} (${money(op.amountMinor + op.feeMinor)})`,
       'ok'
     );
     emit('recorded');
     emit('close');
   } catch (err) {
+    billFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -422,6 +584,18 @@ async function submitBillOp(): Promise<void> {
     @close="emit('close')"
   >
     <div data-services-modal>
+      <div v-if="receiptPanel" data-svc-receipt-panel>
+        <div class="note" style="margin-bottom: 12px">
+          <Icon name="check" />
+          <span>
+            اتسجّلت العملية. الإيصال جاهز يتبعت واتساب على
+            <b class="mono" dir="ltr">{{ receiptPanel.number }}</b>
+            — دوس الزر وهيفتح المحادثة والرسالة مكتوبة، وانت اللي بتدوس إرسال هناك.
+          </span>
+        </div>
+        <pre class="svc-receipt-text" style="white-space: pre-wrap; margin: 0">{{ receiptPanel.text }}</pre>
+      </div>
+      <template v-else>
       <div class="tabs" style="margin-bottom: 14px">
         <button
           type="button"
@@ -468,7 +642,7 @@ async function submitBillOp(): Promise<void> {
               class="btn"
               :class="walletType === 'withdraw' ? 'primary' : 'ghost'"
               data-svc-wallet-type="withdraw"
-              @click="walletType = 'withdraw'"
+              @click="setWalletType('withdraw')"
             >
               <Icon name="arrow-up-from-line" />
               <span>سحب (العميل بيحوّل على محفظتك، وانت بتديله كاش)</span>
@@ -478,7 +652,7 @@ async function submitBillOp(): Promise<void> {
               class="btn"
               :class="walletType === 'deposit' ? 'primary' : 'ghost'"
               data-svc-wallet-type="deposit"
-              @click="walletType = 'deposit'"
+              @click="setWalletType('deposit')"
             >
               <Icon name="arrow-down-to-line" />
               <span>إيداع (العميل بيدفع كاش، وانت بتحوّل من محفظتك)</span>
@@ -501,7 +675,7 @@ async function submitBillOp(): Promise<void> {
               ></span>
               <span class="t">
                 <b><bdi dir="auto">{{ ws.wallet.name }}</bdi></b>
-                <small class="num">{{ money(ws.balanceMinor) }}</small>
+                <small v-if="isManager" class="num">{{ money(ws.balanceMinor) }}</small>
               </span>
             </button>
           </div>
@@ -549,35 +723,51 @@ async function submitBillOp(): Promise<void> {
                 data-svc-fee
                 @input="svcFeeTouched = true"
               />
-              <small class="hint">
-                {{
-                  isAutoFee
-                    ? `محسوبة ${num(feePctNum)}٪، وأقل حاجة ${money(feeMinEgp * 100)}. تقدر تغيّرها`
-                    : 'مش ثابتة، اكتبها (لو مفيش اكتب 0)'
-                }}
-              </small>
+              <small class="hint">{{ feeHint }}</small>
             </div>
           </div>
 
-          <!-- الملاحظة تحت المبلغ والعمولة: سطر لوحدها عشان الاتنين يفضلوا جنب
-               بعض على أي عرض (طلب المالك، 2026-11-09). -->
-          <div class="field" style="margin-top: 10px">
-            <label class="lbl" for="svc-note">ملاحظة (اختياري)</label>
-            <input
-              id="svc-note"
-              v-model="svcNoteText"
-              class="in sm"
-              placeholder="ملاحظة قصيرة"
-              data-svc-note
-            />
+          <!-- رقم العميل والملاحظة على نفس المستوى في صف واحد (svc-row2). -->
+          <div class="svc-row2" style="margin-top: 10px">
+            <div class="field">
+              <label class="lbl" for="svc-customer">رقم العميل (اختياري، للإيصال واتساب)</label>
+              <input
+                id="svc-customer"
+                v-model="svcCustomerText"
+                class="in sm mono"
+                dir="ltr"
+                inputmode="tel"
+                placeholder="01xxxxxxxxx"
+                data-svc-customer
+              />
+            </div>
+            <div class="field">
+              <label class="lbl" for="svc-note">ملاحظة (اختياري)</label>
+              <input
+                id="svc-note"
+                v-model="svcNoteText"
+                class="in sm"
+                placeholder="ملاحظة قصيرة"
+                data-svc-note
+              />
+            </div>
           </div>
 
+          <div
+            v-if="walletChangedAfterFailure"
+            class="note warn"
+            style="margin-top: 10px"
+            data-svc-changed-warning
+          >
+            <Icon name="triangle-alert" />
+            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+          </div>
           <div
             class="due-box"
             style="margin-top: 12px; justify-content: space-between"
             data-svc-due-box
           >
-            <div>
+            <div v-if="isManager">
               <small>رصيد <bdi dir="auto">{{ selectedWallet.wallet.name }}</bdi> بعدها</small>
               <b
                 class="num"
@@ -741,6 +931,15 @@ async function submitBillOp(): Promise<void> {
             />
           </div>
 
+          <div
+            v-if="cardChangedAfterFailure"
+            class="note warn"
+            style="margin-top: 10px"
+            data-svc-changed-warning
+          >
+            <Icon name="triangle-alert" />
+            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+          </div>
           <div class="due-box" style="margin-top: 12px">
             <small>تحصّل من العميل كاش</small>
             <b class="num" data-svc-card-total>
@@ -820,6 +1019,15 @@ async function submitBillOp(): Promise<void> {
               data-svc-bill-acct
             />
           </div>
+          <div
+            v-if="billChangedAfterFailure"
+            class="note warn"
+            style="margin-top: 10px"
+            data-svc-changed-warning
+          >
+            <Icon name="triangle-alert" />
+            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+          </div>
           <div class="due-box" style="margin-top: 12px">
             <small>تحصّل من العميل</small>
             <b class="num" data-svc-bill-total>
@@ -828,9 +1036,25 @@ async function submitBillOp(): Promise<void> {
           </div>
         </form>
       </div>
+      </template>
     </div>
 
     <template #foot>
+      <template v-if="receiptPanel">
+        <button type="button" class="btn ghost" data-svc-receipt-done @click="emit('close')">
+          تمام
+        </button>
+        <button
+          type="button"
+          class="btn primary lg"
+          data-svc-receipt-wa
+          @click="openChatUrl(receiptPanel.url)"
+        >
+          <Icon name="message-circle" />
+          <span>جاهز للإرسال واتساب</span>
+        </button>
+      </template>
+      <template v-else>
       <button type="button" class="btn ghost" @click="emit('close')">
         إلغاء
       </button>
@@ -867,6 +1091,7 @@ async function submitBillOp(): Promise<void> {
         <Icon name="check" />
         <span>سجّل الدفع</span>
       </button>
+      </template>
     </template>
   </Modal>
 </template>

@@ -8,7 +8,8 @@ use serde::Serialize;
 use tauri::State;
 
 use crate::domain::wallet::{
-    ServicesWindowTotals, WalletOpRecord, WalletPeriodStats, WalletRecord, WalletSummary,
+    ServicesWindowTotals, WalletFeeStat, WalletOpRecord, WalletPeriodStats, WalletRecord,
+    WalletSummary,
 };
 use crate::services::identity::IdentityContext;
 use crate::services::wallet::{
@@ -138,6 +139,10 @@ pub struct WalletOpDto {
     pub via: Option<String>,
     pub service_type: Option<String>,
     pub reference: Option<String>,
+    /// The customer's number on a deposit/withdrawal (`0065`), when taken.
+    pub customer_number: Option<String>,
+    /// The client request identity that recorded this op (`0065`), when sent.
+    pub request_id: Option<String>,
     pub amount_minor: i64,
     pub fee_minor: i64,
     pub drawer_delta_minor: i64,
@@ -149,9 +154,15 @@ pub struct WalletOpDto {
     pub void_reason: Option<String>,
 }
 
-impl From<WalletOpRecord> for WalletOpDto {
-    fn from(op: WalletOpRecord) -> Self {
-        let drawer_delta_minor = op.drawer_delta();
+impl WalletOpDto {
+    /// `hide_fee` is the seller view: `feeMinor` and `drawerDeltaMinor` both
+    /// read zero. The real drawer delta encodes the fee (deposit
+    /// `amount + fee`, withdraw `-(amount - fee)`, software `fee` alone), so
+    /// zeroing the fee while keeping the delta would let the seller derive
+    /// the commission from the amount beside it. Internal drawer accounting
+    /// reads the stored row, never this DTO, and stays exact.
+    pub fn from_op(op: WalletOpRecord, hide_fee: bool) -> Self {
+        let drawer_delta_minor = if hide_fee { 0 } else { op.drawer_delta() };
         Self {
             id: op.id.as_str().to_owned(),
             wallet_id: op.wallet_id.map(|w| w.as_str().to_owned()),
@@ -160,8 +171,10 @@ impl From<WalletOpRecord> for WalletOpDto {
             via: op.via.map(|v| v.as_str().to_owned()),
             service_type: op.service_type,
             reference: op.reference,
+            customer_number: op.customer_number,
+            request_id: op.request_id,
             amount_minor: op.amount_minor,
-            fee_minor: op.fee_minor,
+            fee_minor: if hide_fee { 0 } else { op.fee_minor },
             drawer_delta_minor,
             note: op.note,
             created_by: op.created_by.as_str(),
@@ -215,7 +228,11 @@ impl From<WalletsOverview> for WalletsOverviewDto {
     fn from(o: WalletsOverview) -> Self {
         Self {
             wallets: o.wallets.into_iter().map(Into::into).collect(),
-            ops: o.ops.into_iter().map(Into::into).collect(),
+            ops: o
+                .ops
+                .into_iter()
+                .map(|op| WalletOpDto::from_op(op, o.hide_money))
+                .collect(),
             services_window: o.services_window.into(),
         }
     }
@@ -259,8 +276,56 @@ pub async fn report_wallet_fee_events(
     }).collect())
 }
 
+/// One most-used commission value over a period (`wallet_fee_stats`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WalletFeeStatDto {
+    pub fee_minor: i64,
+    pub count: u64,
+    pub total_fee_minor: i64,
+    pub total_amount_minor: i64,
+    pub effective_pct: f64,
+}
+
+impl From<WalletFeeStat> for WalletFeeStatDto {
+    fn from(s: WalletFeeStat) -> Self {
+        Self {
+            fee_minor: s.fee_minor,
+            count: s.count,
+            total_fee_minor: s.total_fee_minor,
+            total_amount_minor: s.total_amount_minor,
+            effective_pct: s.effective_pct,
+        }
+    }
+}
+
+/// The most-used commission values in the overview's inclusive period,
+/// aggregated over all non-voided fee-charging operations (not the capped
+/// operations list). `wallet_id` narrows to one wallet; `limit` clamps to
+/// 1..=20. A seller receives an empty list — fee values are the manager's.
+#[tauri::command]
+pub async fn wallet_fee_stats(
+    ctx: Ctx<'_>,
+    period_from_ms: i64,
+    period_to_ms: i64,
+    wallet_id: Option<String>,
+    limit: Option<u32>,
+) -> Result<Vec<WalletFeeStatDto>, WalletCommandError> {
+    let stats = use_cases::wallet_fee_stats(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        period_from_ms,
+        period_to_ms,
+        wallet_id.as_deref(),
+        limit.unwrap_or(20),
+    )
+    .await?;
+    Ok(stats.into_iter().map(Into::into).collect())
+}
+
 /// Record a customer wallet operation (`deposit` or `withdraw`) with a typed commission (`fee_minor`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_wallet_op(
     ctx: Ctx<'_>,
     wallet_id: String,
@@ -268,8 +333,10 @@ pub async fn record_wallet_op(
     amount_minor: i64,
     fee_minor: i64,
     note: Option<String>,
+    customer_number: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WalletOpDto, WalletCommandError> {
-    let op = use_cases::record_wallet_op(
+    let recorded = use_cases::record_wallet_op(
         &ctx.pool,
         ctx.tokens.as_ref(),
         &wallet_id,
@@ -277,13 +344,16 @@ pub async fn record_wallet_op(
         amount_minor,
         fee_minor,
         note.as_deref(),
+        customer_number.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
-    Ok(op.into())
+    Ok(WalletOpDto::from_op(recorded.op, recorded.hide_money))
 }
 
 /// Record a quick service operation (`bill`, `card`, or `software`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_service_op(
     ctx: Ctx<'_>,
     kind: String,
@@ -292,8 +362,9 @@ pub async fn record_service_op(
     amount_minor: i64,
     fee_minor: i64,
     note: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WalletOpDto, WalletCommandError> {
-    let op = use_cases::record_service_op(
+    let recorded = use_cases::record_service_op(
         &ctx.pool,
         ctx.tokens.as_ref(),
         &kind,
@@ -302,13 +373,15 @@ pub async fn record_service_op(
         amount_minor,
         fee_minor,
         note.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
-    Ok(op.into())
+    Ok(WalletOpDto::from_op(recorded.op, recorded.hide_money))
 }
 
 /// Record an owner wallet movement (`topup`, `unload`, or `move`).
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 pub async fn record_wallet_movement(
     ctx: Ctx<'_>,
     kind: String,
@@ -317,6 +390,7 @@ pub async fn record_wallet_movement(
     via: Option<String>,
     amount_minor: i64,
     note: Option<String>,
+    request_id: Option<String>,
 ) -> Result<WalletOpDto, WalletCommandError> {
     let op = use_cases::record_wallet_movement(
         &ctx.pool,
@@ -327,9 +401,11 @@ pub async fn record_wallet_movement(
         via.as_deref(),
         amount_minor,
         note.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
-    Ok(op.into())
+    // Owner-only (`ManageCatalog`): the manager reads the real figures.
+    Ok(WalletOpDto::from_op(op, false))
 }
 
 /// Reconcile a wallet's balance against its real app balance (`adjust`, owner only).
@@ -340,6 +416,7 @@ pub async fn reconcile_wallet(
     real_balance_minor: i64,
     reason: String,
     note: Option<String>,
+    request_id: Option<String>,
 ) -> Result<Option<WalletOpDto>, WalletCommandError> {
     let op = use_cases::reconcile_wallet(
         &ctx.pool,
@@ -348,9 +425,11 @@ pub async fn reconcile_wallet(
         real_balance_minor,
         &reason,
         note.as_deref(),
+        request_id.as_deref(),
     )
     .await?;
-    Ok(op.map(Into::into))
+    // Owner-only (`ManageCatalog`): the manager reads the real figures.
+    Ok(op.map(|op| WalletOpDto::from_op(op, false)))
 }
 
 /// Void a recorded operation with a reason (owner only).
@@ -361,7 +440,10 @@ pub async fn void_wallet_op(
     reason: String,
 ) -> Result<WalletOpDto, WalletCommandError> {
     let op = use_cases::void_wallet_op(&ctx.pool, ctx.tokens.as_ref(), &op_id, &reason).await?;
-    Ok(op.into())
+    // Owner-only (`ManageCatalog`): a seller cannot void, so the manager
+    // who did reads the real fee; the voided row's drawer delta is zero
+    // either way.
+    Ok(WalletOpDto::from_op(op, false))
 }
 
 /// Create a custom shop wallet (owner only).
@@ -434,6 +516,7 @@ pub async fn update_wallet(
     company: Option<String>,
     sort: i64,
     hidden: bool,
+    opening_reason: Option<String>,
 ) -> Result<WalletRecordDto, WalletCommandError> {
     let wallet = use_cases::update_wallet(
         &ctx.pool,
@@ -452,6 +535,7 @@ pub async fn update_wallet(
             company,
             sort,
             hidden,
+            opening_reason,
         },
     )
     .await?;

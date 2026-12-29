@@ -271,6 +271,9 @@ export const ErrorCode = {
   WALLET_OP_NOT_FOUND: 'WALLET_OP_NOT_FOUND',
   WALLET_OP_ALREADY_VOIDED: 'WALLET_OP_ALREADY_VOIDED',
   WALLET_VOID_REASON_REQUIRED: 'WALLET_VOID_REASON_REQUIRED',
+  WALLET_CUSTOMER_NUMBER_INVALID: 'WALLET_CUSTOMER_NUMBER_INVALID',
+  WALLET_REQUEST_ID_INVALID: 'WALLET_REQUEST_ID_INVALID',
+  WALLET_OPENING_REASON_REQUIRED: 'WALLET_OPENING_REASON_REQUIRED',
   WALLET_REPORT_PERIOD_INVALID: 'WALLET_REPORT_PERIOD_INVALID',
 
   // النواقص (البند 1.15، ADR-030)
@@ -710,6 +713,12 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'العملية دي اتلغت قبل كده بالفعل.',
   [ErrorCode.WALLET_VOID_REASON_REQUIRED]:
     'اكتب سبب إلغاء العملية الأول.',
+  [ErrorCode.WALLET_CUSTOMER_NUMBER_INVALID]:
+    'رقم العميل مش مظبوط، اكتبه أرقام بس.',
+  [ErrorCode.WALLET_REQUEST_ID_INVALID]:
+    'معرّف العملية مش مظبوط، حاول تاني.',
+  [ErrorCode.WALLET_OPENING_REASON_REQUIRED]:
+    'اكتب سبب تغيير الرصيد الافتتاحي.',
   [ErrorCode.WALLET_REPORT_PERIOD_INVALID]:
     'فترة التقرير غير صالحة. اختار تاريخ بداية ونهاية صحيحين.',
 

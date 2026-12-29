@@ -15,9 +15,13 @@ import {
   type WalletSummary,
 } from '../../api/wallet';
 import {
+  formatFeeTiers,
+  parseFeeTiers,
+  validateFeeTiers,
   resolveWalletPeriodBounds,
   WALLET_PAY_OPTIONS,
   WALLET_PRESETS,
+  type FeeTier,
 } from '../wallets/wallets';
 import {
   appearance,
@@ -27,6 +31,7 @@ import {
 import { money, moneyInputValue, moneyUnitWord, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import { toast } from '../../ui/toast';
+import { withOwnerApproval } from '../../shell/approval';
 
 interface EditableWalletRow {
   id: string;
@@ -46,6 +51,9 @@ interface EditableWalletRow {
   hidden: boolean;
   isCustom: boolean;
   balanceMinor: number;
+  /** Opening balance as loaded; changing it needs `openingReason`. */
+  originalOpeningMinor: number;
+  openingReason: string;
 }
 
 const rows = ref<EditableWalletRow[]>([]);
@@ -54,6 +62,48 @@ const newWalNumber = ref('');
 const newWalCompany = ref('');
 const newWalColor = ref('#0d7377');
 const busy = ref(false);
+
+interface TierRow { upTo: string; pct: string; min: string }
+const tierRows = ref<TierRow[]>([]);
+function loadTierRows(): void {
+  tierRows.value = parseFeeTiers(appearance.serviceFeeTiers).map((t) => ({
+    upTo: t.upToEgp === null ? '*' : String(t.upToEgp),
+    pct: String(t.pct),
+    min: String(t.minEgp),
+  }));
+}
+function addTierRow(): void {
+  tierRows.value.push({ upTo: '*', pct: feePctInput.value || '1', min: feeMinInput.value || '5' });
+}
+function removeTierRow(i: number): void {
+  tierRows.value.splice(i, 1);
+}
+const tierError = ref<string | null>(null);
+async function saveFeeTiers(): Promise<void> {
+  const numOrNaN = (raw: string): number =>
+    raw.trim() === '' ? Number.NaN : Number(raw);
+  const tiers: FeeTier[] = tierRows.value.map((r) => ({
+    upToEgp: r.upTo.trim() === '*' ? null : numOrNaN(r.upTo),
+    pct: numOrNaN(r.pct),
+    minEgp: numOrNaN(r.min),
+  }));
+  // Order is part of the meaning: out-of-order/duplicate ceilings or «*» in
+  // the middle are refused here, naming the row, and nothing is saved.
+  const validation = validateFeeTiers(tiers);
+  if (!validation.ok) {
+    tierError.value = validation.message;
+    toast(validation.message, 'err');
+    return;
+  }
+  tierError.value = null;
+  try {
+    await setAppearance({ serviceFeeTiers: formatFeeTiers(tiers) });
+    loadTierRows();
+    toast(tiers.length ? 'اتحفظت شرائح العمولة' : 'اتلغت الشرائح، العمولة بالقاعدة الواحدة', 'ok');
+  } catch (err) {
+    toast(describeError(err), 'err');
+  }
+}
 
 const feePctInput = ref(appearance.serviceFeePct);
 const feeMinInput = ref(appearance.serviceFeeMin);
@@ -86,6 +136,8 @@ function summaryToRow(ws: WalletSummary): EditableWalletRow {
     hidden: w.hidden,
     isCustom: w.isCustom,
     balanceMinor: ws.balanceMinor,
+    originalOpeningMinor: w.openingBalanceMinor,
+    openingReason: '',
   };
 }
 
@@ -106,6 +158,7 @@ async function loadWallets(): Promise<void> {
 }
 
 onMounted(() => {
+  loadTierRows();
   void loadWallets();
 });
 
@@ -114,7 +167,12 @@ async function saveWalletRow(
   msg = 'اتحفظت إعدادات المحفظة'
 ): Promise<void> {
   if (busy.value) return;
-  const openingMinor = parseMoney(row.openingEgp) ?? 0;
+  const openingMinor = Math.max(0, parseMoney(row.openingEgp) ?? 0);
+  const openingChanged = openingMinor !== row.originalOpeningMinor;
+  if (openingChanged && !row.openingReason.trim()) {
+    toast('غيّرت الرصيد الافتتاحي، اكتب سبب التغيير الأول', 'err');
+    return;
+  }
   const minMinor = parseMoney(row.minAlertEgp) ?? 0;
   const maxMinor = parseMoney(row.maxLimitEgp) ?? 0;
   const dailyMinor = parseMoney(row.dailyLimitEgp) ?? 0;
@@ -122,12 +180,13 @@ async function saveWalletRow(
 
   busy.value = true;
   try {
-    await updateWallet({
+    const outcome = await withOwnerApproval(() => updateWallet({
       walletId: row.id,
       name: row.name.trim(),
       number: row.number.trim(),
       color: row.color,
-      openingBalanceMinor: Math.max(0, openingMinor),
+      openingBalanceMinor: openingMinor,
+      openingReason: openingChanged ? row.openingReason.trim() : null,
       minAlertMinor: Math.max(0, minMinor),
       maxLimitMinor: Math.max(0, maxMinor),
       dailyLimitMinor: Math.max(0, dailyMinor),
@@ -136,7 +195,8 @@ async function saveWalletRow(
       company: row.company.trim() || null,
       sort: row.sort,
       hidden: row.hidden,
-    });
+    }), `تعديل الرصيد الافتتاحي لمحفظة ${row.name}`);
+    if (outcome.status === 'cancelled') return;
     await loadWallets();
     toast(msg, 'ok');
   } catch (err) {
@@ -167,7 +227,7 @@ async function moveWalletRow(
       name: a.name,
       number: a.number,
       color: a.color,
-      openingBalanceMinor: Math.max(0, parseMoney(a.openingEgp) ?? 0),
+      openingBalanceMinor: a.originalOpeningMinor,
       minAlertMinor: Math.max(0, parseMoney(a.minAlertEgp) ?? 0),
       maxLimitMinor: Math.max(0, parseMoney(a.maxLimitEgp) ?? 0),
       dailyLimitMinor: Math.max(0, parseMoney(a.dailyLimitEgp) ?? 0),
@@ -182,7 +242,7 @@ async function moveWalletRow(
       name: b.name,
       number: b.number,
       color: b.color,
-      openingBalanceMinor: Math.max(0, parseMoney(b.openingEgp) ?? 0),
+      openingBalanceMinor: b.originalOpeningMinor,
       minAlertMinor: Math.max(0, parseMoney(b.minAlertEgp) ?? 0),
       maxLimitMinor: Math.max(0, parseMoney(b.maxLimitEgp) ?? 0),
       dailyLimitMinor: Math.max(0, parseMoney(b.dailyLimitEgp) ?? 0),
@@ -202,6 +262,7 @@ async function moveWalletRow(
 
 async function removeWalletRow(row: EditableWalletRow): Promise<void> {
   if (busy.value) return;
+  if (!window.confirm(`حذف محفظة «${row.name}» نهائيًا؟`)) return;
   busy.value = true;
   try {
     await deleteWallet(row.id);
@@ -409,18 +470,25 @@ async function saveAutoFeeSettings(): Promise<void> {
             class="clr"
             title="لون المحفظة"
             :aria-label="`لون ${view.row.name}`"
-            @change="saveWalletRow(view.row)"
           />
           <input
             v-model="view.row.name"
             class="wm-wal-name"
             :aria-label="`اسم ${view.row.name}`"
             :data-wal-set-name="view.row.id"
-            @change="saveWalletRow(view.row)"
           />
           <span class="wm-wal-bal num">
             الرصيد دلوقتي: <b>{{ money(view.row.balanceMinor) }}</b>
           </span>
+          <button
+            type="button"
+            class="btn sm primary"
+            :disabled="busy"
+            :data-wal-set-save="view.row.id"
+            @click="saveWalletRow(view.row)"
+          >
+            حفظ
+          </button>
           <button
             type="button"
             class="icon-btn sm"
@@ -448,11 +516,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               :checked="!view.row.hidden"
               :data-wal-set-visible="view.row.id"
               @change="
-                view.row.hidden = !($event.target as HTMLInputElement).checked;
-                saveWalletRow(
-                  view.row,
-                  view.row.hidden ? 'اتخفت المحفظة' : 'اتظهرت المحفظة'
-                );
+                view.row.hidden = !($event.target as HTMLInputElement).checked
               "
             />
             <span />
@@ -469,6 +533,8 @@ async function saveAutoFeeSettings(): Promise<void> {
           </button>
         </div>
 
+        <details class="wm-wal-details">
+          <summary>باقي التفاصيل</summary>
         <div class="wm-wal-grid">
           <div class="field">
             <label class="lbl">رقم محفظة المحل</label>
@@ -478,8 +544,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               dir="ltr"
               placeholder="0100... أو user@instapay"
               :data-wal-set-number="view.row.id"
-              @change="saveWalletRow(view.row)"
-            />
+              />
           </div>
           <div class="field">
             <label class="lbl">الشركة (لتجميع الأرقام)</label>
@@ -489,8 +554,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               list="wal-companies"
               placeholder="مثلاً: فودافون كاش"
               :data-wal-set-company="view.row.id"
-              @change="saveWalletRow(view.row)"
-            />
+              />
           </div>
           <div class="field">
             <label class="lbl">الرصيد الافتتاحي ({{ moneyUnitWord() }})</label>
@@ -500,8 +564,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               dir="ltr"
               inputmode="numeric"
               :data-wal-set-open="view.row.id"
-              @change="saveWalletRow(view.row)"
-            />
+              />
           </div>
           <div class="field">
             <label class="lbl">نبّهني لما تقل عن</label>
@@ -512,8 +575,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               inputmode="numeric"
               placeholder="0 = من غير تنبيه"
               :data-wal-set-min="view.row.id"
-              @change="saveWalletRow(view.row)"
-            />
+              />
           </div>
           <div class="field">
             <label class="lbl">أقصى رصيد للمحفظة</label>
@@ -524,8 +586,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               inputmode="numeric"
               placeholder="0 = من غير سقف"
               :data-wal-set-max="view.row.id"
-              @change="saveWalletRow(view.row)"
-            />
+              />
           </div>
           <div class="field">
             <label class="lbl">الحد اليومي للتحويلات</label>
@@ -536,8 +597,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               inputmode="numeric"
               placeholder="0 = من غير حد"
               :data-wal-set-daily="view.row.id"
-              @change="saveWalletRow(view.row)"
-            />
+              />
           </div>
           <div class="field">
             <label class="lbl">الحد الشهري للتحويلات</label>
@@ -548,8 +608,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               inputmode="numeric"
               placeholder="0 = من غير حد شهري"
               :data-wal-set-monthly="view.row.id"
-              @change="saveWalletRow(view.row)"
-            />
+              />
           </div>
           <div class="field">
             <label class="lbl">فلوس البيع بتنزل فيها؟</label>
@@ -557,8 +616,7 @@ async function saveAutoFeeSettings(): Promise<void> {
               v-model="view.row.payMethod"
               class="in"
               :data-wal-set-pay="view.row.id"
-              @change="saveWalletRow(view.row)"
-            >
+              >
               <option
                 v-for="opt in WALLET_PAY_OPTIONS"
                 :key="opt.id"
@@ -568,7 +626,20 @@ async function saveAutoFeeSettings(): Promise<void> {
               </option>
             </select>
           </div>
+          <div
+            v-if="(parseMoney(view.row.openingEgp) ?? 0) !== view.row.originalOpeningMinor"
+            class="field"
+          >
+            <label class="lbl">سبب تغيير الرصيد الافتتاحي (لازم)</label>
+            <input
+              v-model="view.row.openingReason"
+              class="in"
+              placeholder="مثلاً: تصحيح رصيد البداية"
+              :data-wal-set-open-reason="view.row.id"
+            />
+          </div>
         </div>
+        </details>
       </div>
       </div>
     </div>
@@ -705,7 +776,6 @@ async function saveAutoFeeSettings(): Promise<void> {
           dir="ltr"
           inputmode="numeric"
           data-set-fee-pct
-          @change="saveAutoFeeSettings"
         />
       </div>
       <div class="field">
@@ -717,7 +787,6 @@ async function saveAutoFeeSettings(): Promise<void> {
           dir="ltr"
           inputmode="numeric"
           data-set-fee-min
-          @change="saveAutoFeeSettings"
         />
       </div>
       <div class="field">
@@ -729,8 +798,55 @@ async function saveAutoFeeSettings(): Promise<void> {
           dir="ltr"
           inputmode="numeric"
           data-set-bill-fee
-          @change="saveAutoFeeSettings"
         />
+      </div>
+    </div>
+    <div v-if="appearance.serviceFeeMode === 'auto'" style="margin-top: 12px">
+      <div class="between" style="margin-bottom: 8px">
+        <b>شرائح العمولة حسب المبلغ</b>
+        <button type="button" class="btn sm ghost" data-fee-tier-add @click="addTierRow">
+          <Icon name="plus" /><span>ضيف شريحة</span>
+        </button>
+      </div>
+      <p v-if="tierRows.length === 0" class="sub" style="margin: 0 0 8px">
+        مفيش شرائح، العمولة بالقاعدة الواحدة اللي فوق. ضيف شريحة لو العمولة بتتغير حسب المبلغ.
+      </p>
+      <div
+        v-for="(tier, i) in tierRows"
+        :key="i"
+        class="g3"
+        style="margin-bottom: 8px; align-items: end"
+        :data-fee-tier-row="i"
+      >
+        <div class="field">
+          <label class="lbl">لحد مبلغ ({{ moneyUnitWord() }})، أو * لما فوق</label>
+          <input v-model="tier.upTo" class="in mono" dir="ltr" inputmode="decimal" placeholder="500 أو *" :data-fee-tier-upto="i" />
+        </div>
+        <div class="field">
+          <label class="lbl">العمولة %</label>
+          <input v-model="tier.pct" class="in mono" dir="ltr" inputmode="decimal" :data-fee-tier-pct="i" />
+        </div>
+        <div class="field">
+          <label class="lbl">أقل عمولة ({{ moneyUnitWord() }})</label>
+          <div class="row" style="gap: 8px">
+            <input v-model="tier.min" class="in mono" dir="ltr" inputmode="decimal" :data-fee-tier-min="i" />
+            <button type="button" class="icon-btn sm" title="شيل الشريحة" :data-fee-tier-del="i" @click="removeTierRow(i)">
+              <Icon name="trash-2" />
+            </button>
+          </div>
+        </div>
+      </div>
+      <div v-if="tierError" class="note danger" style="margin-top: 10px" data-fee-tiers-error>
+        <Icon name="triangle-alert" />
+        <span>{{ tierError }} — الشرائح ما اتحفظتش.</span>
+      </div>
+      <div class="row" style="gap: 8px; margin-top: 10px">
+        <button type="button" class="btn primary" data-fee-settings-save @click="saveAutoFeeSettings">
+          حفظ العمولة
+        </button>
+        <button type="button" class="btn" data-fee-tiers-save @click="saveFeeTiers">
+          حفظ الشرائح
+        </button>
       </div>
     </div>
   </section>

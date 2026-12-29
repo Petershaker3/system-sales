@@ -298,9 +298,19 @@ async fn hardware_and_software_repairs_track_kanban_stages_and_separate_money_bu
 
 #[tokio::test]
 async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shift_and_wallets() {
-    let (pool, tokens, _manager_uid, _seller_uid, product_id) = setup_shop_for_repairs().await;
+    let (pool, tokens, manager_uid, _seller_uid, product_id) = setup_shop_for_repairs().await;
 
-    // 1. Configure Vodafone Cash wallet with 10,000 EGP opening balance.
+    // 1. Configure Vodafone Cash wallet with 10,000 EGP opening balance: a
+    //    documented opening adjustment, so it takes a reason and the owner PIN.
+    let manager_session = session::resolve(&pool, tokens.as_ref())
+        .await
+        .expect("resolve manager");
+    pin::set_own_pin(&pool, &manager_session, None, OWNER_PIN)
+        .await
+        .expect("set owner pin");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approval for the opening balance");
     wallet_service::update_wallet(
         &pool,
         tokens.as_ref(),
@@ -318,6 +328,7 @@ async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shif
             company: None,
             sort: 1,
             hidden: false,
+            opening_reason: Some("رصيد المحفظة الفعلي أول التشغيل".to_owned()),
         },
     )
     .await

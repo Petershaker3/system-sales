@@ -194,6 +194,7 @@ pub fn run() {
             commands::shift::latest_shift_cash_count,
             commands::wallet::wallets_overview,
             commands::wallet::report_wallet_fee_events,
+            commands::wallet::wallet_fee_stats,
             commands::wallet::record_wallet_op,
             commands::wallet::record_service_op,
             commands::wallet::record_wallet_movement,

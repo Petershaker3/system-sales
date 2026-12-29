@@ -88,6 +88,7 @@ pub async fn update(
         AppearanceKey::ServiceFeeMode => validated.service_fee_mode,
         AppearanceKey::ServiceFeePct => validated.service_fee_pct,
         AppearanceKey::ServiceFeeMin => validated.service_fee_min,
+        AppearanceKey::ServiceFeeTiers => validated.service_fee_tiers,
         AppearanceKey::BillFee => validated.bill_fee,
         AppearanceKey::BackupOnShift => validated.backup_on_shift,
         AppearanceKey::BackupEvery2h => validated.backup_every_2h,

@@ -8,13 +8,16 @@ use sqlx::SqlitePool;
 
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::wallet as repo;
-use crate::domain::identity::{DomainError, Permission, Timestamp};
+use crate::domain::identity::{DomainError, Permission, Role, Sensitivity, Timestamp};
 use crate::domain::wallet::{
-    validate_non_negative_minor, validate_optional_note, validate_void_reason,
-    validate_wallet_color, validate_wallet_company, validate_wallet_number, ServicesWindowTotals,
-    WalletError, WalletId, WalletName, WalletOpId, WalletOpKind, WalletOpRecord, WalletPayMethod,
-    WalletRecord, WalletSummary, WalletVia, MAX_SERVICE_REFERENCE_CHARS, MAX_SERVICE_TYPE_CHARS,
+    validate_customer_number, validate_non_negative_minor, validate_optional_note,
+    validate_request_id, validate_void_reason, validate_wallet_color, validate_wallet_company,
+    validate_wallet_number, ServicesWindowTotals, WalletError, WalletFeeStat, WalletId, WalletName,
+    WalletOpId, WalletOpKind, WalletOpRecord, WalletPayMethod, WalletRecord, WalletSummary,
+    WalletVia,
+    MAX_SERVICE_REFERENCE_CHARS, MAX_SERVICE_TYPE_CHARS, OPENING_ADJUST_NOTE_PREFIX,
 };
+use crate::services::identity::approval as approval_service;
 use crate::services::identity::secure_store::SecureTokenStore;
 use crate::services::identity::session as identity_session;
 
@@ -24,6 +27,40 @@ pub struct WalletsOverview {
     pub wallets: Vec<WalletSummary>,
     pub ops: Vec<WalletOpRecord>,
     pub services_window: ServicesWindowTotals,
+    /// True when the viewer is not a manager: balances, opening figures,
+    /// period money and commission totals were zeroed below, and the command
+    /// DTO must also zero each operation's `feeMinor` and `drawerDeltaMinor`
+    /// — the real drawer delta encodes the fee (`|drawerDelta| - |amount|`),
+    /// so keeping it would hand the hidden commission straight back. The op
+    /// rows keep their real fee here; internal drawer accounting (shift
+    /// totals, cash postings) reads the stored row, never the DTO.
+    pub hide_money: bool,
+}
+
+/// A just-recorded customer operation plus whether the operator who recorded
+/// it may read its commission. The flag travels with the row from the same
+/// session that recorded it, so the command DTO zeroes `feeMinor` and
+/// `drawerDeltaMinor` for a seller exactly as the overview does — the save
+/// response must not leak what the overview hides.
+#[derive(Debug, Clone)]
+pub struct RecordedWalletOp {
+    pub op: WalletOpRecord,
+    pub hide_money: bool,
+}
+
+/// The operation an earlier save of this client request already recorded
+/// (`0065`), read inside the caller's `BEGIN IMMEDIATE` transaction so the
+/// check and the insert cannot race. `None` request id asks for nothing.
+async fn existing_for_request(
+    tx: &mut sqlx::SqliteConnection,
+    request_id: &Option<String>,
+) -> Result<Option<WalletOpRecord>, WalletServiceError> {
+    let Some(request_id) = request_id else {
+        return Ok(None);
+    };
+    repo::find_wallet_op_by_request_id(tx, request_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable.into())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -51,6 +88,10 @@ pub struct UpdateWalletInput {
     pub company: Option<String>,
     pub sort: i64,
     pub hidden: bool,
+    /// Why the opening balance is changing. Required (with a fresh owner PIN
+    /// approval) only when `opening_balance_minor` differs from the wallet's
+    /// effective opening; ignored otherwise.
+    pub opening_reason: Option<String>,
 }
 
 /// Service error combining identity/session errors and wallet domain errors.
@@ -110,7 +151,7 @@ pub async fn wallets_overview(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    let wallets = repo::compute_wallet_summaries(
+    let mut wallets = repo::compute_wallet_summaries(
         &mut conn,
         today_from_ms.max(0),
         period_from_ms.max(0),
@@ -130,7 +171,7 @@ pub async fn wallets_overview(
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
 
-    let services_window = repo::compute_services_window_totals(
+    let mut services_window = repo::compute_services_window_totals(
         &mut conn,
         period_from_ms.max(0),
         period_to_ms.max(0),
@@ -138,10 +179,52 @@ pub async fn wallets_overview(
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
 
+    // The opening figure the screens read is the effective one: the stored
+    // historical opening plus its documented adjustments. Balances were
+    // already computed from the stored figure and every op, so this only
+    // re-labels the opening, it moves no money.
+    for summary in &mut wallets {
+        let adjustments =
+            repo::opening_adjustments_sum_minor(&mut conn, summary.wallet.id.as_str())
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+        summary.wallet.opening_balance_minor += adjustments;
+    }
+
+    // A seller works the wallets without reading the shop's position in
+    // them: the list, numbers, alert state, limits and operation counts stay
+    // (they are how the counter works), while balances, opening figures,
+    // period money and commission totals read as zero. Operation amounts
+    // stay — that is cash in the seller's own hand — while the fee on each
+    // op, and the drawer delta that encodes it, are hidden at the DTO (see
+    // `hide_money`).
+    let hide_money = session.role() != Role::Manager;
+    if hide_money {
+        for summary in &mut wallets {
+            summary.balance_minor = 0;
+            summary.wallet.opening_balance_minor = 0;
+            for stats in [&mut summary.today, &mut summary.period] {
+                stats.dep_minor = 0;
+                stats.wit_minor = 0;
+                stats.fees_minor = 0;
+                stats.used_minor = 0;
+                stats.sales_in_minor = 0;
+            }
+        }
+        services_window.services_fee_minor = 0;
+        // The window's cash totals carry the same commissions in aggregate
+        // (cash in = amounts + fees), so they hide with the fee total; the
+        // count stays, it derives nothing.
+        services_window.services_cash_in_minor = 0;
+        services_window.services_cash_out_minor = 0;
+        services_window.wallet_drawer_net_minor = 0;
+    }
+
     Ok(WalletsOverview {
         wallets,
         ops,
         services_window,
+        hide_money,
     })
 }
 
@@ -172,7 +255,59 @@ impl From<repo::ReportWalletFeeEvent> for ReportWalletFeeEvent {
     }
 }
 
-/// Record a customer wallet operation (`deposit` or `withdraw`) without requiring a customer number (`ADR-016` #27).
+/// The most-used commission values in a period, aggregated in SQL over every
+/// non-voided operation that charged a fee — not over the overview's capped
+/// operations list, which would silently drop older rows from the count.
+/// The period is the overview's inclusive `[period_from_ms, period_to_ms]`.
+/// A seller gets an empty list: the same rule that hides each operation's
+/// fee hides the fee values themselves, with no totals to derive them from.
+pub async fn wallet_fee_stats(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    period_from_ms: i64,
+    period_to_ms: i64,
+    wallet_id: Option<&str>,
+    limit: u32,
+) -> Result<Vec<WalletFeeStat>, WalletServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    if session.role() != Role::Manager {
+        return Ok(Vec::new());
+    }
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let aggregates = repo::wallet_fee_aggregates(
+        &mut conn,
+        period_from_ms.max(0),
+        period_to_ms.max(0),
+        wallet_id.map(str::trim).filter(|s| !s.is_empty()),
+        limit.clamp(1, 20),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(aggregates
+        .into_iter()
+        .map(|a| WalletFeeStat {
+            fee_minor: a.fee_minor,
+            count: a.count,
+            total_fee_minor: a.total_fee_minor,
+            total_amount_minor: a.total_amount_minor,
+            effective_pct: if a.total_amount_minor > 0 {
+                a.total_fee_minor as f64 * 100.0 / a.total_amount_minor as f64
+            } else {
+                0.0
+            },
+        })
+        .collect())
+}
+
+/// Record a customer wallet operation (`deposit` or `withdraw`). The
+/// customer's number is welcome but never required (`ADR-016` #27, `0065`);
+/// a `request_id` makes the save idempotent — a retry returns the recorded
+/// operation, with no second posting and no second audit row.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_wallet_op(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -181,7 +316,9 @@ pub async fn record_wallet_op(
     amount_minor: i64,
     fee_minor: i64,
     note_raw: Option<&str>,
-) -> Result<WalletOpRecord, WalletServiceError> {
+    customer_number_raw: Option<&str>,
+    request_id_raw: Option<&str>,
+) -> Result<RecordedWalletOp, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
 
@@ -199,13 +336,22 @@ pub async fn record_wallet_op(
         return Err(WalletError::WalletOpFeeExceedsAmount.into());
     }
     let note = validate_optional_note(note_raw)?;
+    let customer_number = validate_customer_number(customer_number_raw)?;
+    let request_id = validate_request_id(request_id_raw)?;
     let actor = session.user_id();
     let now = Timestamp::now();
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+
+    if let Some(existing) = existing_for_request(&mut tx, &request_id).await? {
+        return Ok(RecordedWalletOp {
+            op: existing,
+            hide_money: session.role() != Role::Manager,
+        });
+    }
 
     let wallet = repo::find_wallet_by_id(&mut tx, wallet_id.trim())
         .await
@@ -229,6 +375,8 @@ pub async fn record_wallet_op(
         via: None,
         service_type: None,
         reference: None,
+        customer_number,
+        request_id,
         amount_minor,
         fee_minor,
         note,
@@ -259,10 +407,17 @@ pub async fn record_wallet_op(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    Ok(op)
+    Ok(RecordedWalletOp {
+        op,
+        hide_money: session.role() != Role::Manager,
+    })
 }
 
-/// Record a quick service operation (`bill`, `card`, or `software`) in `wallet_ops` (`ADR-025` §1).
+/// Record a quick service operation (`bill`, `card`, or `software`) in
+/// `wallet_ops` (`ADR-025` §1). The reference already names the customer's
+/// number/account here, so there is no separate customer number; a
+/// `request_id` makes the save idempotent exactly as for wallet operations.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_service_op(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -272,7 +427,8 @@ pub async fn record_service_op(
     amount_minor: i64,
     fee_minor: i64,
     note_raw: Option<&str>,
-) -> Result<WalletOpRecord, WalletServiceError> {
+    request_id_raw: Option<&str>,
+) -> Result<RecordedWalletOp, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
 
@@ -331,8 +487,21 @@ pub async fn record_service_op(
         amount_minor
     };
     let note = validate_optional_note(note_raw)?;
+    let request_id = validate_request_id(request_id_raw)?;
     let actor = session.user_id();
     let now = Timestamp::now();
+
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+
+    if let Some(existing) = existing_for_request(&mut tx, &request_id).await? {
+        return Ok(RecordedWalletOp {
+            op: existing,
+            hide_money: session.role() != Role::Manager,
+        });
+    }
 
     let op = WalletOpRecord {
         id: WalletOpId::generate(),
@@ -342,6 +511,8 @@ pub async fn record_service_op(
         via: None,
         service_type: Some(service_type.to_owned()),
         reference,
+        customer_number: None,
+        request_id,
         amount_minor: normalized_amount,
         fee_minor,
         note,
@@ -351,11 +522,6 @@ pub async fn record_service_op(
         voided_at: None,
         void_reason: None,
     };
-
-    let mut tx = pool
-        .begin()
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
 
     repo::insert_wallet_op(&mut tx, &op)
         .await
@@ -377,10 +543,15 @@ pub async fn record_service_op(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    Ok(op)
+    Ok(RecordedWalletOp {
+        op,
+        hide_money: session.role() != Role::Manager,
+    })
 }
 
-/// Record an owner wallet movement (`topup`, `unload`, or `move`) (`ADR-025` §1).
+/// Record an owner wallet movement (`topup`, `unload`, or `move`)
+/// (`ADR-025` §1). A `request_id` makes the save idempotent.
+#[allow(clippy::too_many_arguments)]
 pub async fn record_wallet_movement(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -390,6 +561,7 @@ pub async fn record_wallet_movement(
     via_raw: Option<&str>,
     amount_minor: i64,
     note_raw: Option<&str>,
+    request_id_raw: Option<&str>,
 ) -> Result<WalletOpRecord, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
@@ -405,13 +577,18 @@ pub async fn record_wallet_movement(
         return Err(WalletError::WalletOpAmountInvalid.into());
     }
     let note = validate_optional_note(note_raw)?;
+    let request_id = validate_request_id(request_id_raw)?;
     let actor = session.user_id();
     let now = Timestamp::now();
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+
+    if let Some(existing) = existing_for_request(&mut tx, &request_id).await? {
+        return Ok(existing);
+    }
 
     let wallet = repo::find_wallet_by_id(&mut tx, wallet_id.trim())
         .await
@@ -462,6 +639,8 @@ pub async fn record_wallet_movement(
         via,
         service_type: None,
         reference: None,
+        customer_number: None,
+        request_id,
         amount_minor,
         fee_minor: 0,
         note,
@@ -504,6 +683,7 @@ pub async fn reconcile_wallet(
     real_balance_minor: i64,
     reason_raw: &str,
     note_raw: Option<&str>,
+    request_id_raw: Option<&str>,
 ) -> Result<Option<WalletOpRecord>, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
@@ -512,6 +692,7 @@ pub async fn reconcile_wallet(
         return Err(WalletError::WalletOpAmountInvalid.into());
     }
 
+    let request_id = validate_request_id(request_id_raw)?;
     let actor = session.user_id();
     let now = Timestamp::now();
 
@@ -519,6 +700,10 @@ pub async fn reconcile_wallet(
         .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+
+    if let Some(existing) = existing_for_request(&mut tx, &request_id).await? {
+        return Ok(Some(existing));
+    }
 
     let wallet = repo::find_wallet_by_id(&mut tx, wallet_id.trim())
         .await
@@ -551,6 +736,8 @@ pub async fn reconcile_wallet(
         via: None,
         service_type: None,
         reference: None,
+        customer_number: None,
+        request_id,
         amount_minor: diff_minor,
         fee_minor: 0,
         note: final_note,
@@ -788,6 +975,21 @@ pub async fn payment_wallet_candidates(
 }
 
 /// Update an existing shop wallet's configuration (owner only).
+///
+/// Changing the opening balance is the one edit here that moves money, so it
+/// is documented like money: it needs a reason (`opening_reason`, else
+/// `WALLET_OPENING_REASON_REQUIRED`) and a fresh owner PIN approval
+/// (`Sensitivity::Sensitive`, spent in this transaction — without one the
+/// answer is `OWNER_APPROVAL_REQUIRED` and the screen asks for the PIN and
+/// retries, exactly as for every sensitive operation). The stored
+/// `opening_balance_minor` stays the historical figure — a zero `adjust` row
+/// is CHECK-forbidden (`0024`), and rewriting the column would erase what
+/// the wallet opened with — so the difference posts as an `adjust` operation
+/// noted «تعديل رصيد افتتاحي: {reason}». The balance moves by the same
+/// difference, the history shows why, and the wallet this returns (like
+/// `wallets_overview`) reads the effective opening: stored figure plus its
+/// documented adjustments. An update that leaves the opening alone needs
+/// neither reason nor PIN.
 pub async fn update_wallet(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -810,7 +1012,7 @@ pub async fn update_wallet(
     let now = Timestamp::now();
 
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
@@ -828,13 +1030,58 @@ pub async fn update_wallet(
         }
     }
 
+    let effective_opening_minor = existing.opening_balance_minor
+        + repo::opening_adjustments_sum_minor(&mut tx, existing.id.as_str())
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+    let opening_diff_minor = opening_balance_minor - effective_opening_minor;
+
+    let opening_op = if opening_diff_minor != 0 {
+        let reason = input
+            .opening_reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|r| !r.is_empty())
+            .ok_or(WalletError::WalletOpeningReasonRequired)?;
+        let note = validate_optional_note(Some(&format!(
+            "{OPENING_ADJUST_NOTE_PREFIX}{reason}"
+        )))?;
+        // Reason first, then the PIN: a missing reason is the screen's to fix
+        // without spending an approval, and a refused approval rolls the
+        // whole update back, configuration edits included.
+        let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+        approval_service::consume_in_tx(&mut tx, &session, approval).await?;
+        Some(WalletOpRecord {
+            id: WalletOpId::generate(),
+            wallet_id: Some(existing.id.clone()),
+            to_wallet_id: None,
+            kind: WalletOpKind::Adjust,
+            via: None,
+            service_type: None,
+            reference: None,
+            customer_number: None,
+            request_id: None,
+            amount_minor: opening_diff_minor,
+            fee_minor: 0,
+            note,
+            created_by: actor,
+            created_at: now,
+            voided_by: None,
+            voided_at: None,
+            void_reason: None,
+        })
+    } else {
+        None
+    };
+
     // No `pay_method` is taken away from another wallet here. Several numbers of one company
     // may receive the same method since `ADR-040`; clearing the link elsewhere would silently
     // re-point where tomorrow's money lands because someone edited an unrelated number.
+    // `opening_balance_minor` is likewise not rewritten: it is the historical
+    // figure, and the adjustment above is what moves the effective opening.
     existing.name = name;
     existing.number = number;
     existing.color = color;
-    existing.opening_balance_minor = opening_balance_minor;
     existing.min_alert_minor = min_alert_minor;
     existing.max_limit_minor = max_limit_minor;
     existing.daily_limit_minor = daily_limit_minor;
@@ -848,7 +1095,17 @@ pub async fn update_wallet(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    let detail = format!(r#"{{"action":"updated","wallet_id":"{}"}}"#, existing.id.as_str());
+    if let Some(op) = &opening_op {
+        repo::insert_wallet_op(&mut tx, op)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+
+    let detail = format!(
+        r#"{{"action":"updated","wallet_id":"{}","opening_diff_minor":{}}}"#,
+        existing.id.as_str(),
+        opening_diff_minor
+    );
     audit::append(&mut tx, actor, audit::event::WALLET_CHANGED, now, Some(detail))
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
@@ -857,6 +1114,9 @@ pub async fn update_wallet(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
+    // The caller reads the effective opening it just set, not the stored
+    // historical figure the adjustment now stands beside.
+    existing.opening_balance_minor = opening_balance_minor;
     Ok(existing)
 }
 

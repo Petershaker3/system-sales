@@ -11,21 +11,30 @@ import {
   reconcileWallet,
   recordWalletMovement,
   voidWalletOp,
+  walletFeeStats,
   walletsOverview,
+  type WalletFeeStat,
   type WalletOp,
   type WalletSummary,
   type WalletVia,
 } from '../../api/wallet';
 import ServicesModal from '../pos/ServicesModal.vue';
 import {
+  bindFrozenOpRequest,
   BILL_TYPES,
+  CHANGED_AFTER_FAILURE_WARNING,
+  filterWalletOps,
   opWalletDeltaMinor,
   RECONCILE_REASONS,
   resolveWalletMonthBounds,
   resolveWalletPeriodBounds,
   TELECOM_OPERATORS,
   WALLET_PERIODS,
+  walletOpSnapshot,
+  walletOpSnapshotsEqual,
   walletStateBadge,
+  type FrozenOpRequest,
+  type WalletOpSnapshot,
   type WalletPeriodKey,
 } from './wallets';
 import {
@@ -64,6 +73,18 @@ const wallets = ref<readonly WalletSummary[]>([]);
 const monthUsedMinor = ref<ReadonlyMap<string, number>>(new Map());
 const ops = ref<readonly WalletOp[]>([]);
 const period = ref<WalletPeriodKey>('today');
+const opsLimit = ref(100);
+const logQuery = ref('');
+const todayIso = new Date().toISOString().slice(0, 10);
+const customFrom = ref(todayIso);
+const customTo = ref(todayIso);
+// Idempotency keys bound to frozen payload snapshots (see wallets.ts): an
+// unchanged retry reuses key + payload; a change after failure mints a fresh
+// key with a duplicate warning instead of reusing the old key on new data.
+const moveFrozen = ref<FrozenOpRequest | null>(null);
+const countFrozen = ref<FrozenOpRequest | null>(null);
+const moveFailed = ref(false);
+const countFailed = ref(false);
 const selectedWalletId = ref<string>('all');
 const loading = ref(false);
 const busy = ref(false);
@@ -111,27 +132,28 @@ const alertWalletsCount = computed<number>(() =>
 );
 
 const currentPeriodLabel = computed<string>(() => {
+  if (period.value === 'custom') return `من ${customFrom.value} لـ ${customTo.value}`;
   return WALLET_PERIODS.find((p) => p.k === period.value)?.label ?? 'النهارده';
 });
 
-const summaryTotals = computed(() => {
-  let depMinor = 0;
-  let witMinor = 0;
-  let feesMinor = 0;
-  let salesInMinor = 0;
-  for (const w of visibleWallets.value) {
-    depMinor += w.period.depMinor;
-    witMinor += w.period.witMinor;
-    feesMinor += w.period.feesMinor;
-    salesInMinor += w.period.salesInMinor;
-  }
-  return { depMinor, witMinor, feesMinor, salesInMinor };
-});
+const filteredOps = computed<readonly WalletOp[]>(() =>
+  filterWalletOps(ops.value, logQuery.value)
+);
+
+// Aggregated by the backend over the whole selected period + wallet filter
+// (`wallet_fee_stats`), not over the loaded page of ops. A seller gets [] and
+// a failed load hides the stat — neither may break the screen.
+const topCommissions = ref<readonly WalletFeeStat[]>([]);
+let feeStatsSeq = 0;
+
 
 async function refresh(): Promise<void> {
   loading.value = true;
   try {
-    const bounds = resolveWalletPeriodBounds(period.value);
+    const bounds = resolveWalletPeriodBounds(period.value, new Date(), {
+      fromIso: customFrom.value,
+      toIso: customTo.value,
+    });
     const wid =
       selectedWalletId.value === 'all' ? null : selectedWalletId.value;
     const overview = await walletsOverview(
@@ -139,10 +161,23 @@ async function refresh(): Promise<void> {
       bounds.periodFromMs,
       bounds.periodToMs,
       wid,
-      100
+      opsLimit.value
     );
     wallets.value = overview.wallets;
     ops.value = overview.ops;
+
+    const seq = ++feeStatsSeq;
+    try {
+      const stats = await walletFeeStats(
+        bounds.periodFromMs,
+        bounds.periodToMs,
+        wid,
+        3
+      );
+      if (seq === feeStatsSeq) topCommissions.value = stats;
+    } catch {
+      if (seq === feeStatsSeq) topCommissions.value = [];
+    }
 
     // Same call, the month's window: `usedMinor` is what the ceiling is spent on.
     const month = resolveWalletMonthBounds();
@@ -158,8 +193,21 @@ async function refresh(): Promise<void> {
 }
 
 watch([period, selectedWalletId], () => {
+  opsLimit.value = 100;
   void refresh();
 });
+
+watch([customFrom, customTo], () => {
+  if (period.value === 'custom') {
+    opsLimit.value = 100;
+    void refresh();
+  }
+});
+
+function showOlder(): void {
+  opsLimit.value += 100;
+  void refresh();
+}
 
 function toggleWalletFilter(id: string): void {
   selectedWalletId.value = selectedWalletId.value === id ? 'all' : id;
@@ -224,6 +272,23 @@ const wmInsufficient = computed<boolean>(() => {
   return wmAmtMinor.value > src.balanceMinor;
 });
 
+function currentMoveSnapshot(): WalletOpSnapshot {
+  return walletOpSnapshot({
+    walletId: wmSourceWallet.value?.wallet.id ?? null,
+    toWalletId: wmKind.value === 'move' ? wmToId.value : null,
+    kind: wmKind.value,
+    via: wmKind.value === 'move' ? null : wmVia.value,
+    amountMinor: wmAmtMinor.value,
+    note: wmNoteText.value.trim() || null,
+  });
+}
+const moveChangedAfterFailure = computed<boolean>(
+  () =>
+    moveFailed.value &&
+    moveFrozen.value !== null &&
+    !walletOpSnapshotsEqual(moveFrozen.value.snapshot, currentMoveSnapshot())
+);
+
 async function submitMove(): Promise<void> {
   if (busy.value) return;
   const src = wmSourceWallet.value;
@@ -244,21 +309,43 @@ async function submitMove(): Promise<void> {
     return;
   }
 
+  const bound = bindFrozenOpRequest(moveFrozen.value, currentMoveSnapshot());
+  if (bound.changed && moveFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  moveFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await recordWalletMovement(
-      wmKind.value,
-      src.wallet.id,
-      wmKind.value === 'move' ? wmToId.value : null,
-      wmKind.value === 'move' ? null : wmVia.value,
-      wmAmtMinor.value,
-      wmNoteText.value.trim() || null
+    const op = await recordWalletMovement(
+      snap.kind as 'topup' | 'unload' | 'move',
+      snap.walletId as string,
+      snap.toWalletId,
+      snap.via as WalletVia | null,
+      snap.amountMinor,
+      snap.note,
+      bound.request.requestId
     );
-    toast('اتسجّلت الحركة على المحفظة', 'ok');
+    moveFrozen.value = null;
+    moveFailed.value = false;
+    // Speak about the server op that saved, not the current form.
+    const fromName =
+      walletMap.value.get(op.walletId ?? '')?.wallet.name ?? op.walletId ?? '';
+    const toName = op.toWalletId
+      ? (walletMap.value.get(op.toWalletId)?.wallet.name ?? op.toWalletId)
+      : null;
+    const moveLabel =
+      op.kind === 'topup'
+        ? `اتشحنت محفظة ${fromName}`
+        : op.kind === 'unload'
+          ? `اتفرّغت محفظة ${fromName}`
+          : `اتحوّل من ${fromName} لـ ${toName ?? ''}`;
+    toast(`${moveLabel}: ${money(Math.abs(op.amountMinor))}`, 'ok');
     moveOpen.value = false;
     await refresh();
     emit('changed');
   } catch (err) {
+    moveFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -298,6 +385,22 @@ const wcDiffMinor = computed<number>(() => {
   return real - w.balanceMinor;
 });
 
+function currentCountSnapshot(): WalletOpSnapshot {
+  return walletOpSnapshot({
+    walletId: wcWallet.value?.wallet.id ?? null,
+    kind: 'adjust',
+    realBalanceMinor: wcRealMinor.value,
+    reason: wcReason.value.trim() || null,
+    note: wcNoteText.value.trim() || null,
+  });
+}
+const countChangedAfterFailure = computed<boolean>(
+  () =>
+    countFailed.value &&
+    countFrozen.value !== null &&
+    !walletOpSnapshotsEqual(countFrozen.value.snapshot, currentCountSnapshot())
+);
+
 async function submitCount(): Promise<void> {
   if (busy.value) return;
   const w = wcWallet.value;
@@ -307,7 +410,9 @@ async function submitCount(): Promise<void> {
     toast('اكتب الرصيد الفعلي في التطبيق بشكل صحيح', 'err');
     return;
   }
-  if (wcDiffMinor.value === 0) {
+  // A pending failed attempt must still reach the server (it may have saved),
+  // even if the form now matches the stale local balance.
+  if (wcDiffMinor.value === 0 && !countFailed.value) {
     toast(`يساوي تقدير النظام فقط؛ مصادر ${w.wallet.name} لم تُطابَق`, 'ok');
     countOpen.value = false;
     return;
@@ -318,22 +423,38 @@ async function submitCount(): Promise<void> {
     return;
   }
 
+  const bound = bindFrozenOpRequest(countFrozen.value, currentCountSnapshot());
+  if (bound.changed && countFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  countFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await reconcileWallet(
-      w.wallet.id,
-      realMinor,
-      reason,
-      wcNoteText.value.trim() || null
+    const op = await reconcileWallet(
+      snap.walletId as string,
+      snap.realBalanceMinor as number,
+      snap.reason as string,
+      snap.note,
+      bound.request.requestId
     );
-    toast(
-      `سُجّل تعديل يدوي لـ ${w.wallet.name}؛ المطابقة غير مثبتة`,
-      'ok'
-    );
+    countFrozen.value = null;
+    countFailed.value = false;
+    if (op) {
+      const name =
+        walletMap.value.get(op.walletId ?? '')?.wallet.name ?? op.walletId ?? '';
+      toast(
+        `سُجّل تعديل يدوي لـ ${name} بمبلغ ${money(Math.abs(op.amountMinor))}؛ المطابقة غير مثبتة`,
+        'ok'
+      );
+    } else {
+      toast('الرصيد الفعلي مطابق لتقدير النظام، مفيش تعديل اتسجّل', 'ok');
+    }
     countOpen.value = false;
     await refresh();
     emit('changed');
   } catch (err) {
+    countFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -477,13 +598,16 @@ onBeforeUnmount(() => {
 
 <template>
   <div class="page" data-wallets-screen>
-    <div class="note warn" role="alert" data-wallet-balances-unverified>
-      أرصدة المحافظ المحسوبة تقديرية وغير مُطابَقة؛ بعض مصادر الدفعات القديمة غير مثبتة. المساواة أو التعديل اليدوي لا يثبت صحة المصادر.
-    </div>
+    <details class="note warn" data-wallet-balances-unverified>
+      <summary>الأرصدة دي تقديرية وغير مُطابَقة — دوس للتفاصيل</summary>
+      <p style="margin: 6px 0 0">
+        أرصدة المحافظ المحسوبة تقديرية وغير مُطابَقة؛ بعض مصادر الدفعات القديمة غير مثبتة. المساواة أو التعديل اليدوي لا يثبت صحة المصادر.
+      </p>
+    </details>
     <div class="page-h" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
       <div style="display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap">
         <h2>المحافظ</h2>
-        <span class="sub">
+        <span v-if="isOwner" class="sub">
           إجمالي الأرصدة التقديري غير المُطابَق:
           <b class="num" data-wallets-total-balance>{{
             money(totalBalanceMinor)
@@ -531,6 +655,24 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="isOwner && topCommissions.length > 0" class="sub" data-wallets-top-commissions>
+      أكتر عمولات استخدامًا ({{ currentPeriodLabel }}):
+      <template v-for="(c, i) in topCommissions" :key="c.feeMinor">
+        <b class="num">{{ money(c.feeMinor) }}</b> ×{{ num(c.count) }}<template v-if="i < topCommissions.length - 1"> · </template>
+      </template>
+      <details style="display: inline-block; margin-inline-start: 8px">
+        <summary>التفاصيل</summary>
+        <ul style="margin: 6px 0 0; padding-inline-start: 18px">
+          <li v-for="c in topCommissions" :key="`d-${c.feeMinor}`">
+            عمولة <b class="num">{{ money(c.feeMinor) }}</b>: {{ num(c.count) }} مرة ·
+            إجماليها <b class="num">{{ money(c.totalFeeMinor) }}</b> ·
+            نسبتها الفعلية <b class="num">{{ num(Math.round(c.effectivePct * 100) / 100) }}٪</b>
+            من مبالغ <b class="num">{{ money(c.totalAmountMinor) }}</b>
+          </li>
+        </ul>
+      </details>
+    </div>
+
     <!-- Wallet Cards -->
     <div class="wl-cards" data-wallets-cards>
       <button
@@ -552,7 +694,7 @@ onBeforeUnmount(() => {
           ></span>
           <b><bdi dir="auto">{{ ws.wallet.name }}</bdi></b>
           <span
-            v-if="walletStateBadge(ws.state)"
+            v-if="isOwner && walletStateBadge(ws.state)"
             class="tag"
             :class="walletStateBadge(ws.state)?.cls"
           >
@@ -561,10 +703,10 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="wl-bal num" :data-wal-balance="ws.wallet.id">
-          {{ money(ws.balanceMinor) }}
+          {{ isOwner ? money(ws.balanceMinor) : '—' }}
         </div>
 
-        <div class="wl-meter">
+        <div v-if="isOwner" class="wl-meter">
           <i
             :style="{
               width: `${meterPct(ws)}%`,
@@ -587,7 +729,7 @@ onBeforeUnmount(() => {
         </div>
 
         <!-- الحد الشهري: كم استهلك من الشهر لحد دلوقتي -->
-        <div v-if="monthUsedPct(ws) !== null" class="wl-month" :data-wal-month="ws.wallet.id">
+        <div v-if="isOwner && monthUsedPct(ws) !== null" class="wl-month" :data-wal-month="ws.wallet.id">
           <span>
             الشهر: <b class="num">{{ money(monthUsedOf(ws)) }}</b> من
             <b class="num">{{ money(ws.wallet.monthlyLimitMinor) }}</b> ·
@@ -601,8 +743,14 @@ onBeforeUnmount(() => {
           </div>
         </div>
 
-        <div class="wl-stats">
-          <span>
+        <div v-if="isOwner" class="wl-stats">
+          <span v-if="ws.period.depCount + ws.period.witCount > 0 || ws.period.feesMinor > 0 || ws.period.salesInMinor > 0">
+            {{ currentPeriodLabel }}: إيداع <b class="num">{{ money(ws.period.depMinor) }}</b> ({{ num(ws.period.depCount) }}) ·
+            سحب <b class="num">{{ money(ws.period.witMinor) }}</b> ({{ num(ws.period.witCount) }}) ·
+            عمولة <b class="num">{{ money(ws.period.feesMinor) }}</b> ·
+            بيع <b class="num">{{ money(ws.period.salesInMinor) }}</b>
+          </span>
+          <span v-if="ws.today.opsCount > 0">
             النهارده: <b class="num">{{ num(ws.today.opsCount) }}</b> عملية ·
             عمولة <b class="num">{{ money(ws.today.feesMinor) }}</b>
           </span>
@@ -629,6 +777,16 @@ onBeforeUnmount(() => {
           {{ p.label }}
         </button>
       </div>
+      <div v-if="period === 'custom'" class="row" style="gap: 8px; align-items: end" data-wallets-custom-range>
+        <div class="field">
+          <label class="lbl" for="wal-custom-from">من يوم</label>
+          <input id="wal-custom-from" v-model="customFrom" type="date" class="in sm" data-wal-custom-from />
+        </div>
+        <div class="field">
+          <label class="lbl" for="wal-custom-to">ليوم</label>
+          <input id="wal-custom-to" v-model="customTo" type="date" class="in sm" data-wal-custom-to />
+        </div>
+      </div>
       <div v-if="selectedWalletId !== 'all'" class="row" style="gap: 8px">
         <span class="tag info">
           بتعرض:
@@ -647,115 +805,26 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <!-- Summary table per wallet -->
-    <div
-      class="card"
-      :class="{ 'today-frame': period === 'today' }"
-      :data-wallets-today-frame="period === 'today'"
-      style="padding: 0; overflow: hidden"
-      data-wallets-summary-card
-    >
-      <div class="between" style="padding: 12px 16px">
-        <b>ملخص كل محفظة ({{ currentPeriodLabel }})</b>
-        <span class="muted" style="font-size: 0.82rem">
-          إيداع وسحب وعمولة وفلوس بيع في نفس الجدول
-        </span>
-      </div>
-      <div class="tbl-wrap" style="border: 0; border-top: 1px solid var(--border); border-radius: 0">
-        <table class="tbl wl-summary">
-          <thead>
-            <tr>
-              <th>المحفظة</th>
-              <th>الرصيد دلوقتي</th>
-              <th>إيداع (خارج من المحفظة)</th>
-              <th>سحب (داخل للمحفظة)</th>
-              <th>العمولة</th>
-              <th>فلوس البيع</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr
-              v-for="ws in visibleWallets"
-              :key="ws.wallet.id"
-              :class="{ on: selectedWalletId === ws.wallet.id }"
-              :data-wal-summary-row="ws.wallet.id"
-              @click="toggleWalletFilter(ws.wallet.id)"
-            >
-              <td>
-                <div class="row" style="gap: 8px">
-                  <span
-                    class="wl-dot"
-                    :style="{ background: ws.wallet.color }"
-                  ></span>
-                  <b><bdi dir="auto">{{ ws.wallet.name }}</bdi></b>
-                </div>
-              </td>
-              <td class="num">
-                <b>{{ money(ws.balanceMinor) }}</b>
-              </td>
-              <td class="num">
-                <template v-if="ws.period.depCount > 0">
-                  {{ money(ws.period.depMinor) }}
-                  <small class="muted">({{ num(ws.period.depCount) }})</small>
-                </template>
-                <span v-else class="muted">—</span>
-              </td>
-              <td class="num">
-                <template v-if="ws.period.witCount > 0">
-                  {{ money(ws.period.witMinor) }}
-                  <small class="muted">({{ num(ws.period.witCount) }})</small>
-                </template>
-                <span v-else class="muted">—</span>
-              </td>
-              <td
-                class="num"
-                :style="{
-                  color: ws.period.feesMinor > 0 ? 'var(--ok)' : '',
-                }"
-              >
-                <b v-if="ws.period.feesMinor > 0">
-                  +{{ money(ws.period.feesMinor) }}
-                </b>
-                <span v-else class="muted">—</span>
-              </td>
-              <td class="num">
-                <span v-if="ws.period.salesInMinor > 0">
-                  +{{ money(ws.period.salesInMinor) }}
-                </span>
-                <span v-else class="muted">—</span>
-              </td>
-            </tr>
-          </tbody>
-          <tfoot>
-            <tr>
-              <td><b>الإجمالي</b></td>
-              <td class="num"><b>{{ money(totalBalanceMinor) }}</b></td>
-              <td class="num"><b>{{ money(summaryTotals.depMinor) }}</b></td>
-              <td class="num"><b>{{ money(summaryTotals.witMinor) }}</b></td>
-              <td class="num" style="color: var(--ok)">
-                <b>+{{ money(summaryTotals.feesMinor) }}</b>
-              </td>
-              <td class="num">
-                <b>{{
-                  summaryTotals.salesInMinor > 0
-                    ? `+${money(summaryTotals.salesInMinor)}`
-                    : '—'
-                }}</b>
-              </td>
-            </tr>
-          </tfoot>
-        </table>
-      </div>
-    </div>
-
     <!-- Operations log -->
     <div class="card" style="padding: 0; overflow: hidden" data-wallets-log-card>
-      <div class="between" style="padding: 12px 16px">
+      <div class="between" style="padding: 12px 16px; flex-wrap: wrap; gap: 10px">
         <b>سجل الحركات ({{ currentPeriodLabel }})</b>
-        <span class="muted" style="font-size: 0.82rem">
-          {{ countWord(ops.length, 'حركة', 'حركتين', 'حركات') }}
-        </span>
+        <div class="row" style="gap: 8px; align-items: center">
+          <input
+            v-model="logQuery"
+            class="in sm"
+            placeholder="دوّر برقم العميل أو المبلغ أو ملاحظة"
+            data-wallets-log-search
+            style="min-width: 240px"
+          />
+          <span class="muted" style="font-size: 0.82rem">
+            {{ countWord(filteredOps.length, 'حركة', 'حركتين', 'حركات') }}
+          </span>
+        </div>
       </div>
+      <p v-if="logQuery.trim()" class="muted" style="padding: 0 16px 8px; margin: 0; font-size: 0.82rem">
+        البحث في الحركات اللي اتحمّلت في الفترة دي بس؛ لو ملقيتش، وسّع الفترة أو دوس «عرض أقدم».
+      </p>
       <div class="tbl-wrap" style="border: 0; border-top: 1px solid var(--border); border-radius: 0">
         <table class="tbl wl-log">
           <thead>
@@ -771,7 +840,7 @@ onBeforeUnmount(() => {
             </tr>
           </thead>
           <tbody>
-            <tr v-if="ops.length === 0">
+            <tr v-if="filteredOps.length === 0">
               <td :colspan="isOwner ? 8 : 7">
                 <div class="empty">
                   <Icon name="wallet" />
@@ -780,7 +849,7 @@ onBeforeUnmount(() => {
               </td>
             </tr>
             <tr
-              v-for="op in ops"
+              v-for="op in filteredOps"
               :key="op.id"
               :class="{ void: op.voidedAt !== null }"
               :data-wal-op-row="op.id"
@@ -853,7 +922,7 @@ onBeforeUnmount(() => {
                 <span v-else class="muted">—</span>
               </td>
               <td class="num">
-                <span v-if="op.feeMinor > 0">+{{ money(op.feeMinor) }}</span>
+                <span v-if="isOwner && op.feeMinor > 0">+{{ money(op.feeMinor) }}</span>
                 <span v-else class="muted">—</span>
               </td>
               <td
@@ -881,7 +950,11 @@ onBeforeUnmount(() => {
                 >
                   اتلغت: {{ op.voidReason || 'بدون سبب' }}
                 </span>
-                <span v-else class="muted">{{ op.note || '—' }}</span>
+                <span v-else class="muted">
+                  <span v-if="op.customerNumber" class="mono" dir="ltr" data-wal-op-customer>{{ op.customerNumber }}</span>
+                  <template v-if="op.customerNumber && op.note"> · </template>
+                  {{ op.note || (op.customerNumber ? '' : '—') }}
+                </span>
               </td>
               <td v-if="isOwner" style="text-align: end">
                 <button
@@ -901,15 +974,16 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div v-if="ops.length >= opsLimit" class="row" style="justify-content: center">
+      <button type="button" class="btn ghost" data-wallets-show-older @click="showOlder">
+        عرض أقدم
+      </button>
+    </div>
+
     <!-- Quick Services Modal (F9) -->
-    <!--
-      «سحب» is the default here (owner, 2026-11-05): the customer standing at the
-      counter is far more often handing over cash for a transfer than asking for
-      one, and the screen was opening on «إيداع» every time.
-    -->
     <ServicesModal
       v-if="servicesOpen"
-      initial-wallet-type="withdraw"
+      :is-manager="isOwner"
       :initial-wallet-id="
         selectedWalletId !== 'all' ? selectedWalletId : null
       "
@@ -1077,6 +1151,15 @@ onBeforeUnmount(() => {
         </div>
 
         <div
+          v-if="moveChangedAfterFailure"
+          class="note warn"
+          style="margin-top: 10px"
+          data-wm-changed-warning
+        >
+          <Icon name="triangle-alert" />
+          <span>{{ CHANGED_AFTER_FAILURE_WARNING }}</span>
+        </div>
+        <div
           v-if="wmSourceWallet"
           class="due-box"
           style="margin-top: 12px; justify-content: space-between"
@@ -1221,6 +1304,16 @@ onBeforeUnmount(() => {
                   : `زيادة +${money(wcDiffMinor)}`
             }}
           </b>
+        </div>
+
+        <div
+          v-if="countChangedAfterFailure"
+          class="note warn"
+          style="margin-top: 10px"
+          data-wc-changed-warning
+        >
+          <Icon name="triangle-alert" />
+          <span>{{ CHANGED_AFTER_FAILURE_WARNING }}</span>
         </div>
 
         <template v-if="wcDiffMinor !== 0">
