@@ -11,7 +11,6 @@
 import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 
 import * as api from '../api/backup';
-import { restartApp } from '../api/app';
 import {
   asCommandError,
   describeError,
@@ -30,6 +29,7 @@ import { useReauth } from '../shell/reauth';
 import { toast } from '../ui/toast';
 import Icon from '../ui/Icon.vue';
 import Modal from '../ui/Modal.vue';
+import RestoreRestartModal from './RestoreRestartModal.vue';
 
 const isDemo = import.meta.env.VITE_DEMO === '1';
 const busy = ref(false);
@@ -46,7 +46,6 @@ const fileInfo = ref<api.BackupFileInfo | null>(null);
 const showConfirm = ref(false);
 const needsRestart = ref(false);
 const showRestart = ref(false);
-const restarting = ref(false);
 
 const savePath = computed(() =>
   saveFolder.value ? joinBackupPath(saveFolder.value, backupName.value.trim()) : backupName.value.trim(),
@@ -222,18 +221,6 @@ function confirmRestore(): void {
   void runReauth(restoreBackup, 'استرجاع نسخة احتياطية واستبدال بيانات المحل');
 }
 
-async function onRestartNow(): Promise<void> {
-  if (restarting.value) return;
-  restarting.value = true;
-  try {
-    await restartApp();
-    window.location.reload();
-  } catch (err) {
-    restarting.value = false;
-    toast(describeError(err), 'err');
-  }
-}
-
 const dragging = ref(false);
 let unlistenDrop: (() => void) | null = null;
 onMounted(async () => {
@@ -398,33 +385,11 @@ onBeforeUnmount(() => {
       </template>
     </Modal>
 
-    <Modal
+    <RestoreRestartModal
       v-if="showRestart"
-      title="لازم إعادة تشغيل"
-      sub="البيانات اتغيرت — البرنامج محتاج يقفل ويتفتح عشان يقراها"
-      size="sm"
-      :closable="false"
+      :restored="needsRestart && !error"
       @close="showRestart = false"
-    >
-      <p class="hint" data-restart-body>
-        <template v-if="needsRestart && !error">
-          تم استرجاع النسخة الاحتياطية. قاعدة البيانات القديمة اتقفلت، والجديدة
-          مش هتتقرا غير لما البرنامج يبدأ من جديد.
-        </template>
-        <template v-else>
-          الاسترجاع اتوقف بعد ما قاعدة البيانات اتقفلت، وبياناتك على الجهاز زي ما هي.
-          لازم البرنامج يبدأ من جديد قبل أي شغل تاني.
-        </template>
-      </p>
-      <template #foot>
-        <button type="button" class="btn primary" data-restart-now :disabled="restarting" @click="onRestartNow">
-          <Icon name="refresh-ccw" /> أعد التشغيل الآن
-        </button>
-        <button type="button" class="btn ghost" data-restart-later :disabled="restarting" @click="showRestart = false">
-          هقفله بنفسي
-        </button>
-      </template>
-    </Modal>
+    />
 
     <Modal v-if="reauthOpen" title="تأكيد الهوية" :sub="reauthSub" size="sm" @close="cancelReauth">
       <form class="stack" @submit.prevent="confirmReauth">

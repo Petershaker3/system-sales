@@ -13,7 +13,8 @@ import {
   setBackupFolder,
   type SavedBackupEntry,
 } from '../../api/backup';
-import { describeError } from '../../api/errors';
+import { asCommandError, describeError, noteRestoreClosedTheDatabase } from '../../api/errors';
+import RestoreRestartModal from '../../components/RestoreRestartModal.vue';
 import { withOwnerApproval } from '../../shell/approval';
 import { appearance, setAppearance } from '../../ui/appearance';
 import Icon from '../../ui/Icon.vue';
@@ -24,6 +25,7 @@ import {
   formatBackupSize,
   formatBackupTime,
   formatBackupVerifyBadge,
+  restoreNeedsRestart,
   visibleBackups,
 } from './backup';
 
@@ -61,6 +63,8 @@ const creatingNow = ref(false);
 const copyingUsb = ref(false);
 const restoringId = ref<string | null>(null);
 const expanded = ref(false);
+const showRestart = ref(false);
+const restartRestored = ref(false);
 const shownBackups = computed(() => visibleBackups(savedBackups.value, expanded.value));
 const autoDir = ref('');
 const autoKeyPresent = ref(true);
@@ -183,12 +187,21 @@ async function onRestoreBackup(entry: SavedBackupEntry): Promise<void> {
       `استرجاع نسخة احتياطية (${entry.reason})`,
     );
     if (outcome.status === 'cancelled') return;
-    toast(
-      'تم تحضير استرجاع النسخة وفحص سلامتها — اقفل البرنامج وافتحه تاني لتفعيلها',
-      'ok',
-    );
+    // The pool is closed now, exactly like a manual restore: force the
+    // restart screen, never just a toast.
+    noteRestoreClosedTheDatabase();
+    restartRestored.value = true;
+    showRestart.value = true;
   } catch (err) {
-    toast(describeError(err), 'err');
+    const code = asCommandError(err)?.code ?? null;
+    if (restoreNeedsRestart(code)) {
+      noteRestoreClosedTheDatabase();
+      restartRestored.value = false;
+      showRestart.value = true;
+    } else {
+      // Refused before anything was touched; the app stays usable.
+      toast(describeError(err), 'err');
+    }
   } finally {
     restoringId.value = null;
   }
@@ -267,7 +280,9 @@ onMounted(() => {
       </p>
       <p class="hint">
         مفتاح النسخ التلقائية بيقعد على الجهاز ده بس ومش بيتنسخ مع النسخ على
-        الفلاشة. للنقل لجهاز تاني اعمل نسخة يدوية بكلمة مرور.
+        الفلاشة. للنقل لجهاز تاني اعمل نسخة يدوية بكلمة مرور. التدوير
+        (آخر 30 نسخة) على المجلد الحالي بس — نسخ المجلدات القديمة بتفضل
+        باينة في القائمة ومش بتتمسح.
       </p>
       <details data-backup-more>
         <summary>باقي التفاصيل</summary>
@@ -360,6 +375,11 @@ onMounted(() => {
         {{ expanded ? 'اعرض أول 3 بس' : `اعرض الباقي (${savedBackups.length - 3})` }}
       </button>
     </section>
+    <RestoreRestartModal
+      v-if="showRestart"
+      :restored="restartRestored"
+      @close="showRestart = false"
+    />
   </div>
 </template>
 

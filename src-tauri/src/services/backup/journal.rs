@@ -118,6 +118,79 @@ fn fs_error() -> BackupError {
     BackupError::RestoreFailed
 }
 
+/// Atomically replace `dst` with the fully-written `tmp`, or leave `dst`
+/// exactly as it was. Never deletes `dst` first: on Unix `rename(2)`
+/// replaces atomically, and on Windows `MoveFileExW` with
+/// `MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH` does the same
+/// (plain `std::fs::rename` refuses to replace there, which is what used
+/// to force a delete-before-rename loss window).
+pub fn replace_file_atomic(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        use std::os::windows::ffi::OsStrExt;
+        let tmp_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe {
+            MoveFileExW(
+                tmp_w.as_ptr(),
+                dst_w.as_ptr(),
+                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+            )
+        };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::rename(tmp, dst)
+    }
+}
+
+/// Atomically move `tmp` to `dst` only if `dst` does not exist yet —
+/// no check-then-rename race. Unix: `link(2)` fails with `EEXIST` if the
+/// destination appeared meanwhile. Windows: `MoveFileExW` without the
+/// replace flag fails the same way. On failure `tmp` is left for the
+/// caller to clean up and any pre-existing `dst` is untouched.
+pub fn rename_no_replace(tmp: &Path, dst: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "windows")]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MoveFileExW(
+                lp_existing_file_name: *const u16,
+                lp_new_file_name: *const u16,
+                dw_flags: u32,
+            ) -> i32;
+        }
+        const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+        use std::os::windows::ffi::OsStrExt;
+        let tmp_w: Vec<u16> = tmp.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let ok = unsafe { MoveFileExW(tmp_w.as_ptr(), dst_w.as_ptr(), MOVEFILE_WRITE_THROUGH) };
+        if ok == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        fs::hard_link(tmp, dst)?;
+        fs::remove_file(tmp)
+    }
+}
+
 /// Remove a file or directory if it exists. Absence is not an error.
 pub fn remove_if_exists(path: &Path) -> Result<(), BackupError> {
     match fs::symlink_metadata(path) {
@@ -161,9 +234,9 @@ pub fn is_nonempty_dir(path: &Path) -> bool {
 
 /// Persist a journal phase.
 ///
-/// Written to a temporary file, flushed, then renamed over the previous journal.
-/// On Windows the rename needs the destination gone first; the window where no
-/// journal exists is harmless because recovery keys off the snapshot directory.
+/// Written to a temporary file, flushed, then atomically replaced over the
+/// previous journal (see [`replace_file_atomic`]): the old journal is never
+/// deleted before its replacement is in place.
 pub fn store_journal(work: &WorkSpace, journal: &Journal) -> Result<(), BackupError> {
     fs::create_dir_all(&work.root).map_err(|_| fs_error())?;
     let bytes = serde_json::to_vec(journal).map_err(|_| fs_error())?;
@@ -174,8 +247,7 @@ pub fn store_journal(work: &WorkSpace, journal: &Journal) -> Result<(), BackupEr
         file.write_all(&bytes).map_err(|_| fs_error())?;
         file.sync_all().map_err(|_| fs_error())?;
     }
-    let _ = fs::remove_file(&dst);
-    fs::rename(&tmp, &dst).map_err(|_| fs_error())?;
+    replace_file_atomic(&tmp, &dst).map_err(|_| fs_error())?;
     Ok(())
 }
 

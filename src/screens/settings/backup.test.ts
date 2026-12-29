@@ -111,6 +111,10 @@ test('only a restore that closed the pool asks for a restart', () => {
     'BACKUP_UNSUPPORTED_VERSION',
     'BACKUP_DATABASE_INVALID',
     'BACKUP_SCHEMA_TOO_NEW',
+    'BACKUP_AUTO_KEY_MISSING',
+    // Safety-backup failure aborts before the pool closes.
+    'BACKUP_CREATE_FAILED',
+    'OWNER_APPROVAL_REQUIRED',
   ]) {
     assert.equal(restoreNeedsRestart(code), false, code);
   }

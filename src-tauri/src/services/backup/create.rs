@@ -112,22 +112,31 @@ fn write_output(output: &Path, bytes: &[u8]) -> Result<(), BackupError> {
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or(BackupError::CreateFailed)?;
-    let tmp = parent.join(format!(".{file_name}.partial"));
-    let _ = fs::remove_file(&tmp);
+    let suffix = hex_suffix(&crypto::random_bytes::<6>()?);
+    let tmp = parent.join(format!(".{file_name}.{suffix}.partial"));
     {
         use std::io::Write;
         let mut file = fs::File::create(&tmp).map_err(|_| BackupError::CreateFailed)?;
         file.write_all(bytes).map_err(|_| BackupError::CreateFailed)?;
         file.sync_all().map_err(|_| BackupError::CreateFailed)?;
     }
-    // The destination was refused if it existed; rename onto a fresh name
-    // only. If something appeared meanwhile, fail rather than replace it.
-    if output.exists() {
-        let _ = fs::remove_file(&tmp);
-        return Err(BackupError::OutputExists);
+    // No check-then-rename race: the move itself refuses to replace. If
+    // something appeared at the destination meanwhile, fail and leave it
+    // untouched rather than overwriting it.
+    match journal::rename_no_replace(&tmp, output) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = fs::remove_file(&tmp);
+            // Windows reports an existing destination as 80/183.
+            if err.kind() == std::io::ErrorKind::AlreadyExists
+                || matches!(err.raw_os_error(), Some(80) | Some(183))
+            {
+                Err(BackupError::OutputExists)
+            } else {
+                Err(BackupError::CreateFailed)
+            }
+        }
     }
-    fs::rename(&tmp, output).map_err(|_| BackupError::CreateFailed)?;
-    Ok(())
 }
 
 /// Create an encrypted backup of `data_dir`'s database and images.

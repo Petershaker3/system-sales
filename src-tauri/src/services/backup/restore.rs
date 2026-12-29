@@ -127,6 +127,12 @@ pub fn validate_database_bytes(bytes: &[u8]) -> Result<i64, BackupError> {
         if query_text("PRAGMA integrity_check").as_deref() != Some("ok") {
             return Err(BackupError::DatabaseInvalid);
         }
+        // integrity_check does not verify referential integrity: a package
+        // whose rows point at missing parents is refused here too, before
+        // anything live is touched. Any returned row is a violation.
+        if query_text("PRAGMA foreign_key_check").is_some() {
+            return Err(BackupError::DatabaseInvalid);
+        }
         // The shop shape: a random valid SQLite file is not a shop backup.
         let tables = query_int(
             "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('users','products','app_settings')",

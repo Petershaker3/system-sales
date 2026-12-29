@@ -38,6 +38,12 @@ const INDEX_TMP_FILE: &str = ".index.json.tmp";
 /// The key never lives there: a chosen folder may be a USB stick.
 const LOCATION_FILE: &str = "backup-location.txt";
 
+/// Previously chosen folders, one per line, newest first. Backups left in
+/// them stay listed and restorable; rotation only ever prunes the current
+/// folder.
+const LOCATION_HISTORY_FILE: &str = "backup-location-history.txt";
+const MAX_REMEMBERED_FOLDERS: usize = 10;
+
 fn default_backups_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(BACKUPS_DIR)
 }
@@ -60,10 +66,43 @@ fn key_path(data_dir: &Path) -> PathBuf {
     default_backups_dir(data_dir).join(AUTO_KEY_FILE)
 }
 
+/// The device key is exactly 32 random bytes hex-encoded. Anything else —
+/// truncated, padded, non-hex — is corrupt, and corrupt counts as missing:
+/// accepting a near-key would fail every old backup at decrypt time while
+/// looking present.
+fn valid_auto_key(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed)
+    } else {
+        None
+    }
+}
+
 pub fn auto_key_present(data_dir: &Path) -> bool {
     fs::read_to_string(key_path(data_dir))
-        .map(|k| k.trim().len() >= 16)
+        .map(|k| valid_auto_key(&k).is_some())
         .unwrap_or(false)
+}
+
+/// Folders that may hold saved backups: current, default, and every
+/// previously chosen folder that still exists.
+fn known_backup_dirs(data_dir: &Path) -> Vec<PathBuf> {
+    let mut dirs = vec![backups_dir(data_dir), default_backups_dir(data_dir)];
+    if let Ok(raw) = fs::read_to_string(data_dir.join(LOCATION_HISTORY_FILE)) {
+        for line in raw.lines() {
+            let dir = PathBuf::from(line.trim());
+            if dir.is_absolute() && dir.is_dir() {
+                dirs.push(dir);
+            }
+        }
+    }
+    dirs.sort();
+    dirs.dedup();
+    // Current folder first: it wins when the same file name exists twice.
+    let current = backups_dir(data_dir);
+    dirs.sort_by_key(|d| *d != current);
+    dirs
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -75,19 +114,27 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+/// Write `bytes` over `target` atomically: unique temp file in the same
+/// directory, flushed, then replaced in one operation. The original is
+/// never deleted first, so a failure or power cut at any point leaves
+/// either the whole old file or the whole new one — never neither.
 fn atomic_write(target: &Path, tmp_name: &str, bytes: &[u8]) -> Result<(), BackupError> {
     let parent = target.parent().ok_or(BackupError::CreateFailed)?;
     fs::create_dir_all(parent).map_err(|_| BackupError::CreateFailed)?;
-    let tmp = parent.join(tmp_name);
-    let _ = fs::remove_file(&tmp);
-    {
+    let suffix = hex_encode(&crypto::random_bytes::<6>()?);
+    let tmp = parent.join(format!("{tmp_name}.{suffix}"));
+    let write = (|| -> Result<(), BackupError> {
         let mut file = fs::File::create(&tmp).map_err(|_| BackupError::CreateFailed)?;
         file.write_all(bytes).map_err(|_| BackupError::CreateFailed)?;
         file.sync_all().map_err(|_| BackupError::CreateFailed)?;
+        super::journal::replace_file_atomic(&tmp, target)
+            .map_err(|_| BackupError::CreateFailed)?;
+        Ok(())
+    })();
+    if write.is_err() {
+        let _ = fs::remove_file(&tmp);
     }
-    let _ = fs::remove_file(target);
-    fs::rename(&tmp, target).map_err(|_| BackupError::CreateFailed)?;
-    Ok(())
+    write
 }
 
 /// Detect a connected `MSHOP-BACKUP` USB flash drive (`ADR-027` §3.5).
@@ -198,28 +245,51 @@ fn find_unix_usb_volume(target_label: &str) -> Option<PathBuf> {
 /// with `AutoKeyMissing`: silently regenerating would strand every old
 /// backup undecryptable. A legacy key found on the MSHOP-BACKUP USB (older
 /// builds copied it there) is imported once and never copied back.
+/// Do any automatic backups exist that a new key would strand? The index
+/// can be lost while the `.msb` files remain, so look at the files too.
+fn auto_backups_exist(data_dir: &Path) -> bool {
+    if !list_saved_backups(data_dir).is_empty() {
+        return true;
+    }
+    let mut dirs = known_backup_dirs(data_dir);
+    if let Some(usb) = detect_usb_backup_dir(data_dir) {
+        dirs.push(usb);
+    }
+    dirs.iter().any(|dir| {
+        fs::read_dir(dir)
+            .map(|entries| {
+                entries.flatten().any(|e| {
+                    e.path()
+                        .extension()
+                        .map(|ext| ext.eq_ignore_ascii_case("msb"))
+                        .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
 fn load_or_create_auto_key(data_dir: &Path) -> Result<String, BackupError> {
     let key_file = key_path(data_dir);
     if let Ok(existing) = fs::read_to_string(&key_file) {
-        let trimmed = existing.trim();
-        if trimmed.len() >= 16 {
-            return Ok(trimmed.to_string());
+        if let Some(key) = valid_auto_key(&existing) {
+            return Ok(key.to_string());
         }
-        // Present but corrupt: never overwrite it silently.
-        if !list_saved_backups(data_dir).is_empty() {
+        // Present but corrupt counts as missing, and is never replaced
+        // while backups depend on the original.
+        if auto_backups_exist(data_dir) {
             return Err(BackupError::AutoKeyMissing);
         }
     }
     if let Some(usb_dir) = detect_usb_backup_dir(data_dir) {
         if let Ok(usb_key) = fs::read_to_string(usb_dir.join(AUTO_KEY_FILE)) {
-            let trimmed = usb_key.trim();
-            if trimmed.len() >= 16 {
-                let _ = atomic_write(&key_file, ".auto-key.tmp", trimmed.as_bytes());
-                return Ok(trimmed.to_string());
+            if let Some(key) = valid_auto_key(&usb_key) {
+                let _ = atomic_write(&key_file, ".auto-key.tmp", key.as_bytes());
+                return Ok(key.to_string());
             }
         }
     }
-    if !list_saved_backups(data_dir).is_empty() {
+    if auto_backups_exist(data_dir) {
         return Err(BackupError::AutoKeyMissing);
     }
     let raw = crypto::random_bytes::<32>()?;
@@ -230,19 +300,16 @@ fn load_or_create_auto_key(data_dir: &Path) -> Result<String, BackupError> {
 
 /// Read the saved backups catalog, keeping entries whose `.msb` file exists on disk or USB.
 pub fn list_saved_backups(data_dir: &Path) -> Vec<SavedBackupEntry> {
-    let dir = backups_dir(data_dir);
     let usb_dir = detect_usb_backup_dir(data_dir);
+    // Current folder, default, and every previously chosen folder: moving
+    // A -> B -> C must not lose A's backups from the list.
+    let dirs = known_backup_dirs(data_dir);
 
-    let mut entries: Vec<SavedBackupEntry> = fs::read(dir.join(INDEX_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
-    // Backups made before the owner chose a different folder stay listed.
-    let default_dir = default_backups_dir(data_dir);
-    if default_dir != dir {
-        if let Ok(bytes) = fs::read(default_dir.join(INDEX_FILE)) {
-            if let Ok(old) = serde_json::from_slice::<Vec<SavedBackupEntry>>(&bytes) {
-                for entry in old {
+    let mut entries: Vec<SavedBackupEntry> = Vec::new();
+    for dir in &dirs {
+        if let Ok(bytes) = fs::read(dir.join(INDEX_FILE)) {
+            if let Ok(found) = serde_json::from_slice::<Vec<SavedBackupEntry>>(&bytes) {
+                for entry in found {
                     if !entries.iter().any(|e| e.id == entry.id) {
                         entries.push(entry);
                     }
@@ -264,8 +331,7 @@ pub fn list_saved_backups(data_dir: &Path) -> Vec<SavedBackupEntry> {
         if validate_saved_backup_id(&entry.file_name).is_err() {
             return false;
         }
-        let local_exists = dir.join(&entry.file_name).is_file()
-            || default_backups_dir(data_dir).join(&entry.file_name).is_file();
+        let local_exists = dirs.iter().any(|d| d.join(&entry.file_name).is_file());
         let usb_exists = usb_dir
             .as_ref()
             .map(|u| u.join(&entry.file_name).is_file())
@@ -294,7 +360,11 @@ fn save_index(data_dir: &Path, entries: &[SavedBackupEntry]) -> Result<(), Backu
 }
 
 fn copy_file_to_usb(data_dir: &Path, usb_dir: &Path, file_name: &str) -> Result<(), BackupError> {
-    let src = backups_dir(data_dir).join(file_name);
+    let src = known_backup_dirs(data_dir)
+        .into_iter()
+        .map(|d| d.join(file_name))
+        .find(|p| p.is_file())
+        .ok_or(BackupError::BackupNotFound)?;
     let bytes = fs::read(&src).map_err(|_| BackupError::CreateFailed)?;
     fs::create_dir_all(usb_dir).map_err(|_| BackupError::CreateFailed)?;
 
@@ -375,10 +445,16 @@ pub async fn create_auto_backup_with_limit(
     existing.retain(|e| e.id != entry.id);
     existing.push(entry.clone());
 
-    let (retained, pruned) = partition_retained_backups(existing, max_retained.max(1));
+    // Rotation prunes the CURRENT folder only. Backups in previously
+    // chosen folders stay listed and are never deleted by rotation.
+    let (in_current, elsewhere): (Vec<_>, Vec<_>) = existing
+        .into_iter()
+        .partition(|e| dir.join(&e.file_name).is_file());
+    let (mut retained, pruned) = partition_retained_backups(in_current, max_retained.max(1));
     for old in pruned {
         let _ = fs::remove_file(dir.join(&old.file_name));
     }
+    retained.extend(elsewhere);
     save_index(data_dir, &retained)?;
 
     Ok(entry)
@@ -540,12 +616,12 @@ pub async fn restore_saved_backup_authorized(
     let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
 
     let clean_id = validate_saved_backup_id(backup_id)?;
-    let local_path = backups_dir(data_dir).join(clean_id);
-    let legacy_path = default_backups_dir(data_dir).join(clean_id);
-    let backup_path = if local_path.is_file() {
-        local_path
-    } else if legacy_path.is_file() {
-        legacy_path
+    let known_path = known_backup_dirs(data_dir)
+        .into_iter()
+        .map(|d| d.join(clean_id))
+        .find(|p| p.is_file());
+    let backup_path = if let Some(path) = known_path {
+        path
     } else if let Some(usb_dir) = detect_usb_backup_dir(data_dir) {
         let usb_path = usb_dir.join(clean_id);
         if usb_path.is_file() {
@@ -576,7 +652,15 @@ pub async fn restore_saved_backup_authorized(
         .map_err(|_| DomainError::StorageUnavailable)?;
 
     pool.close().await;
-    let outcome = super::restore_backup(data_dir, &backup_path, &auto_key)?;
+    // Same as the manual restore: the file replacement is blocking work
+    // and must not stall the async runtime. From here the pool stays
+    // closed whatever the outcome; the UI forces the restart screen.
+    let data_dir_owned = data_dir.to_path_buf();
+    let outcome = tokio::task::spawn_blocking(move || {
+        super::restore_backup(&data_dir_owned, &backup_path, &auto_key)
+    })
+    .await
+    .map_err(|_| BackupError::RestoreFailed)??;
     Ok(outcome)
 }
 
@@ -653,6 +737,23 @@ pub async fn set_backup_folder_authorized(
     // (backups beside shop.db invite exactly the overwrite we refuse).
     if chosen == data_dir || chosen.starts_with(data_dir.join("images")) {
         return Err(BackupError::UnsafePath.into());
+    }
+    // Remember where backups were before this move, so A -> B -> C keeps
+    // A's backups listed and restorable. Rotation never touches them.
+    let previous = backups_dir(data_dir);
+    if previous != chosen && previous != default_backups_dir(data_dir) {
+        let mut history: Vec<String> = fs::read_to_string(data_dir.join(LOCATION_HISTORY_FILE))
+            .map(|raw| raw.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+            .unwrap_or_default();
+        let prev = previous.to_string_lossy().into_owned();
+        history.retain(|h| h != &prev);
+        history.insert(0, prev);
+        history.truncate(MAX_REMEMBERED_FOLDERS);
+        let _ = atomic_write(
+            &data_dir.join(LOCATION_HISTORY_FILE),
+            ".backup-location-history.tmp",
+            history.join("\n").as_bytes(),
+        );
     }
     atomic_write(
         &data_dir.join(LOCATION_FILE),

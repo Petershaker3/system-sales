@@ -1166,3 +1166,163 @@ async fn the_auto_key_is_not_copied_to_usb() {
     );
     pool.close().await;
 }
+
+// --- External-review fixes: atomic replace, key format, folder history, FK ---
+
+#[test]
+fn atomic_replace_never_deletes_the_original_before_success() {
+    let dir = TempDir::new().expect("temp dir");
+    let dst = dir.path().join("index.json");
+    fs::write(&dst, b"old").expect("old");
+    let tmp = dir.path().join(".index.json.tmp.x");
+    fs::write(&tmp, b"new").expect("new");
+    journal::replace_file_atomic(&tmp, &dst).expect("replace");
+    assert_eq!(fs::read(&dst).expect("read"), b"new");
+
+    // Failure simulation: destination is a directory, replacement must
+    // fail and leave the original exactly as it was.
+    let dst_dir = dir.path().join("blocked");
+    fs::create_dir_all(&dst_dir).expect("dst dir");
+    fs::write(dst_dir.join("keep.txt"), b"keep").expect("keep");
+    let tmp2 = dir.path().join(".blocked.tmp.x");
+    fs::write(&tmp2, b"new").expect("new2");
+    assert!(journal::replace_file_atomic(&tmp2, &dst_dir).is_err());
+    assert_eq!(
+        fs::read(dst_dir.join("keep.txt")).expect("original intact"),
+        b"keep"
+    );
+}
+
+#[test]
+fn rename_no_replace_refuses_an_existing_destination() {
+    let dir = TempDir::new().expect("temp dir");
+    let dst = dir.path().join("chosen.msb1");
+    fs::write(&dst, b"appeared-meanwhile").expect("dst");
+    let tmp = dir.path().join(".chosen.partial");
+    fs::write(&tmp, b"backup-bytes").expect("tmp");
+    assert!(journal::rename_no_replace(&tmp, &dst).is_err());
+    assert_eq!(fs::read(&dst).expect("untouched"), b"appeared-meanwhile");
+
+    let fresh = dir.path().join("fresh.msb1");
+    journal::rename_no_replace(&tmp, &fresh).expect("fresh move");
+    assert_eq!(fs::read(&fresh).expect("moved"), b"backup-bytes");
+    assert!(!tmp.exists());
+}
+
+#[tokio::test]
+async fn a_corrupt_auto_key_counts_as_missing_and_is_never_replaced() {
+    use mobile_shop_system_lib::domain::backup::policy::BackupTriggerKind;
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    backup::auto::create_auto_backup(&pool, dir.path(), BackupTriggerKind::Manual, None)
+        .await
+        .expect("first auto backup");
+    let key = dir.path().join("backups").join(".auto-key");
+    assert!(backup::auto::auto_key_present(dir.path()));
+    // 63 hex chars: near-key, corrupt.
+    fs::write(&key, "a".repeat(63)).expect("corrupt key");
+    assert!(!backup::auto::auto_key_present(dir.path()));
+    let error = backup::auto::create_auto_backup(
+        &pool,
+        dir.path(),
+        BackupTriggerKind::Manual,
+        None,
+    )
+    .await
+    .expect_err("corrupt key fails closed");
+    assert_eq!(error, BackupError::AutoKeyMissing);
+    assert_eq!(
+        fs::read_to_string(&key).expect("key untouched"),
+        "a".repeat(63),
+        "corrupt key is not silently replaced while backups depend on it"
+    );
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn moving_backup_folder_twice_keeps_every_folder_listed() {
+    use mobile_shop_system_lib::domain::backup::policy::BackupTriggerKind;
+    use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
+    use mobile_shop_system_lib::services::identity::auth;
+
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    let tokens = InMemoryTokenStore::new();
+    // shop_with_data already created the manager; log in as them.
+    let user_id: String = sqlx::query_scalar("SELECT id FROM users LIMIT 1")
+        .fetch_one(&pool)
+        .await
+        .expect("manager id");
+    let user_id = mobile_shop_system_lib::domain::identity::UserId::from_uuid(
+        user_id.parse().expect("uuid"),
+    );
+    auth::login(&pool, &tokens, user_id, "correct horse battery")
+        .await
+        .expect("login");
+
+    let folder_a = dir.path().join("folder-a");
+    let folder_b = dir.path().join("folder-b");
+    let folder_c = dir.path().join("folder-c");
+    for f in [&folder_a, &folder_b, &folder_c] {
+        fs::create_dir_all(f).expect("folder");
+    }
+    let mut ids = Vec::new();
+    for folder in [&folder_a, &folder_b, &folder_c] {
+        backup::auto::set_backup_folder_authorized(
+            &pool,
+            &tokens,
+            dir.path(),
+            &folder.to_string_lossy(),
+        )
+        .await
+        .expect("choose folder");
+        let entry = backup::auto::create_auto_backup(
+            &pool,
+            dir.path(),
+            BackupTriggerKind::Manual,
+            None,
+        )
+        .await
+        .expect("backup in folder");
+        assert!(folder.join(&entry.file_name).is_file());
+        ids.push(entry.id);
+    }
+    let listed: Vec<String> = backup::auto::list_saved_backups(dir.path())
+        .into_iter()
+        .map(|e| e.id)
+        .collect();
+    for id in &ids {
+        assert!(listed.contains(id), "backup {id} still listed after A->B->C");
+    }
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn a_database_with_foreign_key_violations_is_refused() {
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    // One connection: PRAGMA foreign_keys is per-connection, and the pool
+    // would happily run the insert on a different, enforcing connection.
+    let mut conn = pool.acquire().await.expect("conn");
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .expect("fk off");
+    sqlx::query(
+        "CREATE TABLE fk_parent (id INTEGER PRIMARY KEY);
+         CREATE TABLE fk_child (id INTEGER PRIMARY KEY, parent_id INTEGER REFERENCES fk_parent(id));
+         INSERT INTO fk_child (id, parent_id) VALUES (1, 999);",
+    )
+    .execute(&mut *conn)
+    .await
+    .expect("orphan row");
+    drop(conn);
+    let path = dir.path().join("orphan.msb1");
+    backup::create_backup(&pool, dir.path(), &path, BACKUP_PASSWORD)
+        .await
+        .expect("create");
+    pool.close().await;
+    let error = backup::restore_backup(dir.path(), &path, BACKUP_PASSWORD)
+        .expect_err("fk violation refused");
+    assert_eq!(error, BackupError::DatabaseInvalid);
+}
