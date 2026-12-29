@@ -3318,9 +3318,9 @@ fn used_phones_and_labels_slices_preserve_layer_and_schema_invariants() {
     }
 
     for marker in [
-        "شراء مستعمل من عميل",
-        "طباعة ملصقات",
-        "فحص الـ IMEI",
+        "شراء مستعمل",
+        "ملصقات",
+        "فحص IMEI",
     ] {
         assert!(
             STORE_SCREEN_VUE.contains(marker),
@@ -3731,7 +3731,7 @@ fn the_companion_link_reports_the_wire_and_never_invents_state() {
         "fn accept_intake",
         "fn reject_intake",
         "fn rotate_pair_code",
-        "receive_with_units(",
+        "receive_document(",
     ] {
         assert!(
             service.contains(required),

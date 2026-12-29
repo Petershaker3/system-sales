@@ -221,6 +221,7 @@ export const ErrorCode = {
   SUPPLIER_CONFLICT: 'SUPPLIER_CONFLICT',
   SUPPLIER_CONTACT_INVALID: 'SUPPLIER_CONTACT_INVALID',
   PURCHASE_PAID_INVALID: 'PURCHASE_PAID_INVALID',
+  PURCHASE_INVOICE_NOT_FOUND: 'PURCHASE_INVOICE_NOT_FOUND',
   CUSTOMER_CONTACT_INVALID: 'CUSTOMER_CONTACT_INVALID',
   CUSTOMER_NOT_FOUND: 'CUSTOMER_NOT_FOUND',
   CUSTOMER_IS_ARCHIVED: 'CUSTOMER_IS_ARCHIVED',
@@ -325,6 +326,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'رقم تليفون التاجر أو ملاحظته طويل زيادة عن اللزوم.',
   [ErrorCode.PURCHASE_PAID_INVALID]:
     'المدفوع من فاتورة الشراء لازم يكون من صفر لحد إجمالي الفاتورة، ورصيد أول المدة مفيهوش مدفوع.',
+  [ErrorCode.PURCHASE_INVOICE_NOT_FOUND]:
+    'فاتورة الشراء دي مش موجودة. حدّث القائمة وحاول تاني.',
   [ErrorCode.INVALID_CREDENTIALS]: 'بيانات الدخول غير صحيحة',
   [ErrorCode.ACCOUNT_TEMPORARILY_LOCKED]:
     'الحساب مقفل مؤقتًا بسبب محاولات دخول فاشلة. حاول مرة أخرى بعد قليل.',

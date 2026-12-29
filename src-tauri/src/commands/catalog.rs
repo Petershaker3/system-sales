@@ -201,6 +201,9 @@ pub async fn update_product(
     disposition: Option<String>,
     barcode: Option<Option<String>>,
     sale_price_minor: Option<Option<i64>>,
+    category_id: Option<String>,
+    clear_category: Option<bool>,
+    clear_barcode: Option<bool>,
 ) -> Result<ProductDto, CatalogCommandError> {
     let session = require_session(&ctx)
         .await
@@ -214,9 +217,17 @@ pub async fn update_product(
             ))?),
             None => None,
         },
-        barcode,
+        barcode: if clear_barcode.unwrap_or(false) {
+            Some(None)
+        } else {
+            barcode
+        },
         sale_price_minor,
-        category: None,
+        category: if clear_category.unwrap_or(false) {
+            Some(None)
+        } else {
+            category_id.map(|raw| parse_category(Some(raw))).transpose()?
+        },
     };
 
     let updated = use_cases::update(&ctx, &session, parse_id(&id)?, patch).await?;

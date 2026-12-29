@@ -5,7 +5,7 @@
 //
 // Shared by the receiving wizard and the item edit, so «مين التاجر؟» is asked
 // the same way in both places. It owns the list; the parent owns the choice.
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 
 import { describeError } from '../../api/errors';
 import { createSupplier, listSuppliers, type Supplier } from '../../api/inventory';
@@ -80,6 +80,13 @@ async function add(): Promise<void> {
   }
 }
 
+// A parent that clears the choice (مسح المسودة) must clear it here too:
+// the cached merchant is reported again as nobody, never left stale.
+watch(
+  () => props.modelValue,
+  () => emit('change', chosen.value)
+);
+
 onMounted(() => void load());
 </script>
 
@@ -108,13 +115,16 @@ onMounted(() => void load());
         :title="
           supplier.balanceMinor > 0
             ? `عليك له ${money(supplier.balanceMinor)} من فواتير قبل كده`
-            : 'مفيش عليه باقي'
+            : 'مفيش عليك له باقي'
         "
         @click="pick(supplier)"
       >
         <bdi dir="auto">{{ supplier.name }}</bdi>
         <small v-if="supplier.balanceMinor > 0" class="owed">
-          عليه {{ money(supplier.balanceMinor) }}
+          عليك له {{ money(supplier.balanceMinor) }}
+        </small>
+        <small v-else-if="supplier.invoiceCount === 0" class="owed">
+          من استلامات قديمة، لسه من غير فواتير
         </small>
       </button>
       <button

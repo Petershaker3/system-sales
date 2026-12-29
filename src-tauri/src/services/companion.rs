@@ -25,7 +25,7 @@ use uuid::Uuid;
 use crate::data::repositories::settings::app_settings as repo;
 use crate::domain::catalog::Disposition;
 use crate::domain::catalog::ProductId;
-use crate::domain::identity::{DomainError, Permission, Sensitivity, Session, Timestamp};
+use crate::domain::identity::{DomainError, Permission, Session, Timestamp};
 use crate::data::repositories::inventory::unit as unit_repo;
 use crate::domain::unit::{ReceiptKind, TrackingMode};
 use crate::services::catalog::images as image_use_cases;
@@ -1608,16 +1608,34 @@ pub async fn accept_intake(
         }
     }
 
-    inventory_stock::receive_with_units(
+    // Through the same purchase-invoice door as the desk (`0060`/`0061`):
+    // one line, no merchant named by the phone, paid in full so no balance
+    // is invented, and the draft's own id as the request identity — if the
+    // desk accepts twice after a crash, the carton still lands once.
+    let total_minor = draft
+        .quantity
+        .checked_mul(draft.unit_cost_minor)
+        .ok_or(CompanionLinkError::IntakeNotReceivable)?;
+    inventory_stock::receive_document(
         pool,
         tokens,
-        &product_id,
-        draft.quantity,
-        draft.unit_cost_minor,
         ReceiptKind::Supplier,
-        Sensitivity::Routine,
         None,
-        &draft.imeis,
+        None,
+        Some(total_minor),
+        &inventory_stock::ReceiptPaperwork {
+            request_id: Some(draft.id.clone()),
+            note: Some("من الموبايل".to_string()),
+            ..Default::default()
+        },
+        &[inventory_stock::DocumentLine {
+            product_id: Some(product_id.clone()),
+            new_item: None,
+            new_phone: None,
+            quantity: draft.quantity,
+            unit_cost_minor: draft.unit_cost_minor,
+            imeis: draft.imeis.clone(),
+        }],
     )
     .await
     .map_err(|error| CompanionLinkError::Carried(error.code()))?;

@@ -126,6 +126,7 @@ pub fn run() {
             commands::inventory::list_suppliers,
             commands::inventory::create_supplier,
             commands::inventory::list_purchase_invoices,
+            commands::inventory::record_supplier_payment,
             commands::inventory::owner_edit_stock,
             commands::pos::pos_catalog,
             commands::sales::record_sale,

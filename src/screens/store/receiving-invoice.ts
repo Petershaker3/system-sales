@@ -39,6 +39,13 @@ export type PayMode = 'full' | 'partial';
 /** The half-typed invoice, as it is kept between wizard openings. */
 export interface InvoiceDraft {
   readonly version: 1;
+  /**
+   * The draft's own identity (`0061`), generated once and kept with the
+   * draft: if the program dies after the save landed but before the draft
+   * was cleared, saving again returns that document instead of receiving
+   * the carton twice. Empty only on a draft written before this existed.
+   */
+  readonly requestId: string;
   readonly mode: 'supplier' | 'opening';
   readonly supplierId: string | null;
   readonly documentRef: string;
@@ -52,6 +59,7 @@ export interface InvoiceDraft {
 
 export const EMPTY_DRAFT: InvoiceDraft = {
   version: 1,
+  requestId: '',
   mode: 'supplier',
   supplierId: null,
   documentRef: '',
@@ -77,10 +85,37 @@ export function invoicePieces(lines: readonly InvoiceLine[]): number {
   return lines.reduce((sum, line) => sum + line.quantity, 0);
 }
 
+const normalizeIdentity = (raw: string): string =>
+  raw.trim().split(/\s+/).join(' ').toLocaleLowerCase('ar');
+
 /**
- * Add a line, merging a duplicate of the same existing product at the same
- * wholesale cost into one line with the quantities (and IMEIs) added — the
- * same item typed twice on one invoice is one line on the merchant's paper.
+ * What makes two lines the same product before either exists in the
+ * catalogue: an existing product by id, a new accessory by name+category, a
+ * new phone by brand+model+type+storage+ram. Two lines with one identity
+ * are one product arriving in two rows of the merchant's paper.
+ */
+export function invoiceLineIdentity(line: InvoiceLine): string {
+  if (line.productId !== null) return `existing|${line.productId}`;
+  if (line.source === 'new-phone') {
+    return [
+      'phone',
+      line.categoryId ?? '',
+      line.brandId ?? '',
+      normalizeIdentity(line.model ?? line.name),
+      line.deviceType ?? '',
+      line.storageGb ?? '',
+      line.ramGb ?? '',
+    ].join('|');
+  }
+  return ['item', line.categoryId ?? '', normalizeIdentity(line.name)].join('|');
+}
+
+/**
+ * Add a line, merging a duplicate of the same product — existing, or the
+ * same brand-new item/phone typed twice — at the same wholesale cost into
+ * one line with the quantities (and IMEIs) added: the same item typed twice
+ * on one invoice is one line on the merchant's paper, and it must never
+ * create two catalogue products or fail the whole save.
  *
  * The same product at a *different* cost stays its own line: merging it would
  * invent a unit cost neither delivery had. `duplicate` still reports it so the
@@ -90,8 +125,9 @@ export function addInvoiceLine(
   lines: readonly InvoiceLine[],
   incoming: InvoiceLine
 ): { lines: InvoiceLine[]; merged: boolean; duplicate: boolean } {
+  const identity = invoiceLineIdentity(incoming);
   const sameProduct = (line: InvoiceLine): boolean =>
-    incoming.productId !== null && line.productId === incoming.productId;
+    invoiceLineIdentity(line) === identity;
   const duplicate = lines.some(sameProduct);
   const index = lines.findIndex(
     (line) => sameProduct(line) && line.unitCostMinor === incoming.unitCostMinor
@@ -124,7 +160,7 @@ export function balanceMinor(totalMinor: number, paidMinor: number): number {
 export function paidProblem(totalMinor: number, payMode: PayMode, paidMinor: number | null): string {
   if (payMode === 'full') return '';
   if (paidMinor === null) return 'اكتب المدفوع، أو اختار «مدفوعة بالكامل».';
-  if (!Number.isInteger(paidMinor) || paidMinor < 0) return 'المدفوع لازم يكون مبلغ صحيح.';
+  if (!Number.isSafeInteger(paidMinor) || paidMinor < 0) return 'المدفوع لازم يكون مبلغ صحيح.';
   if (paidMinor > totalMinor) return 'المدفوع أكبر من إجمالي الفاتورة.';
   return '';
 }
@@ -134,26 +170,63 @@ export function paidProblem(totalMinor: number, payMode: PayMode, paidMinor: num
  * Arabic-Indic digits are read as Latin; anything else is dropped here and
  * the count/validity refusal stays with the form and Rust.
  */
-export function parseImeiList(raw: string): string[] {
+function imeiTokens(raw: string): string[] {
   const latin = raw
     .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
     .replace(/[۰-۹]/g, (d) => String(d.charCodeAt(0) - 0x06f0));
-  return [...new Set(latin.split(/[\s,،;]+/).map((part) => part.replace(/\D/g, '')).filter((part) => part !== ''))];
+  return latin
+    .split(/[\s,،;]+/)
+    .map((part) => part.replace(/\D/g, ''))
+    .filter((part) => part !== '');
+}
+
+export function parseImeiList(raw: string): string[] {
+  return [...new Set(imeiTokens(raw))];
+}
+
+/**
+ * IMEIs typed more than once in one list. A duplicate is never silently
+ * dropped: the operator typed a device twice, or mistyped one digit of
+ * another, and only he can say which — the form refuses and names it.
+ */
+export function duplicateImeis(raw: string): string[] {
+  const seen = new Set<string>();
+  const duplicates: string[] = [];
+  for (const imei of imeiTokens(raw)) {
+    if (seen.has(imei) && !duplicates.includes(imei)) duplicates.push(imei);
+    seen.add(imei);
+  }
+  return duplicates;
 }
 
 /** The first thing wrong with the whole invoice, in reading order, or `''`. */
 export function invoiceProblem(draft: InvoiceDraft): string {
   if (draft.lines.length === 0) return 'ضيف صنف واحد على الأقل للفاتورة.';
+  const seenImeis = new Set<string>();
   for (const line of draft.lines) {
-    if (!Number.isInteger(line.quantity) || line.quantity < 1) {
+    if (!Number.isSafeInteger(line.quantity) || line.quantity < 1) {
       return `كمية «${line.name}» لازم تكون قطعة واحدة على الأقل.`;
     }
-    if (!Number.isInteger(line.unitCostMinor) || line.unitCostMinor < 0) {
+    if (!Number.isSafeInteger(line.unitCostMinor) || line.unitCostMinor < 0) {
       return `سعر جملة «${line.name}» مش صحيح.`;
+    }
+    // Money the screen totals must be exact: past the safe-integer edge the
+    // displayed total could differ from what Rust stores.
+    if (!Number.isSafeInteger(lineTotalMinor(line))) {
+      return `إجمالي سطر «${line.name}» أكبر من اللي يتحسب بدقة. قسّم الفاتورة.`;
     }
     if (line.imeis.length > line.quantity) {
       return `أرقام IMEI «${line.name}» أكتر من الكمية.`;
     }
+    for (const imei of line.imeis) {
+      if (seenImeis.has(imei)) {
+        return `رقم IMEI مكرر في الفاتورة: ${imei} — راجع الأرقام المدخلة.`;
+      }
+      seenImeis.add(imei);
+    }
+  }
+  if (!Number.isSafeInteger(invoiceTotalMinor(draft.lines))) {
+    return 'إجمالي الفاتورة أكبر من اللي يتحسب بدقة. قسّم الفاتورة.';
   }
   if (draft.mode === 'supplier') {
     return paidProblem(invoiceTotalMinor(draft.lines), draft.payMode, draft.paidMinor);
@@ -236,6 +309,7 @@ export function parseDraft(raw: string | null): InvoiceDraft | null {
   if (lines.length === 0 && supplierId === null) return null;
   return {
     version: 1,
+    requestId: typeof parsed['requestId'] === 'string' ? parsed['requestId'] : '',
     mode: parsed['mode'] === 'opening' ? 'opening' : 'supplier',
     supplierId,
     documentRef: typeof parsed['documentRef'] === 'string' ? parsed['documentRef'] : '',

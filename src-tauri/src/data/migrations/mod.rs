@@ -268,3 +268,10 @@ pub const REPAIR_HISTORICAL_PART_COST_REVIEW: &str =
 /// excluded — and no historical figure moves.
 pub const SUPPLIERS_PURCHASE_INVOICES: &str =
     include_str!("0060_suppliers_purchase_invoices.sql");
+
+/// `0061`: later supplier payments (`supplier_payments`, append-only) and
+/// the receiving draft's idempotent identity (`receiving_requests`), so a
+/// merchant can be settled after the delivery and a crashed save can be
+/// retried without receiving the carton twice. Additive only.
+pub const SUPPLIER_PAYMENTS_RECEIVING_REQUESTS: &str =
+    include_str!("0061_supplier_payments_receiving_requests.sql");

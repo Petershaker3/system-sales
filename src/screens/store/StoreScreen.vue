@@ -12,9 +12,10 @@ import { type DamagedStockRow, listDamagedStock } from '../../api/sales';
 import { posCatalog } from '../../api/pos';
 import { shortagesOverview } from '../../api/shortages';
 import CatalogPanel from '../../components/CatalogPanel.vue';
-import { fmtDate, fmtTime, money, num } from '../../ui/format';
+import { fmtDate, fmtTime, money, moneyInputValue, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import { toast } from '../../ui/toast';
+import { describeError } from '../../api/errors';
 import NewItemKindModal from './NewItemKindModal.vue';
 import NewItemModal from './NewItemModal.vue';
 import NewPhoneModal from './NewPhoneModal.vue';
@@ -28,6 +29,8 @@ import {
   listPurchaseInvoices,
   listReceipts,
   listSuppliers,
+  recordSupplierPayment,
+  type SupplierPaymentMethod,
   stockValue,
   type PurchaseInvoice,
   type ReceiptRow,
@@ -101,6 +104,78 @@ const purchaseInvoices = ref<readonly PurchaseInvoice[]>([]);
 const suppliers = ref<readonly Supplier[]>([]);
 /** The invoice whose lines are open, or null. */
 const expandedInvoice = ref<string | null>(null);
+/** How many purchase invoices are loaded; «عرض المزيد» widens the window. */
+const invoiceLimit = ref(100);
+const invoiceSearch = ref('');
+const shownInvoices = computed(() => {
+  const needle = invoiceSearch.value.trim().toLocaleLowerCase('ar');
+  if (needle === '') return purchaseInvoices.value;
+  return purchaseInvoices.value.filter(
+    (invoice) =>
+      (invoice.supplierName ?? '').toLocaleLowerCase('ar').includes(needle) ||
+      (invoice.documentRef ?? '').toLowerCase().includes(needle)
+  );
+});
+/** The later-payment form, one invoice at a time (`0061`). */
+const payingInvoice = ref<string | null>(null);
+const payAmount = ref('');
+const payMethod = ref<SupplierPaymentMethod | ''>('');
+const payNote = ref('');
+const payBusy = ref(false);
+
+function openPayment(invoice: PurchaseInvoice): void {
+  payingInvoice.value = invoice.id;
+  expandedInvoice.value = invoice.id;
+  payAmount.value = moneyInputValue(invoice.balanceMinor);
+  payMethod.value = '';
+  payNote.value = '';
+}
+
+async function savePayment(invoice: PurchaseInvoice): Promise<void> {
+  const amountMinor = parseMoney(payAmount.value);
+  if (amountMinor === null || amountMinor <= 0) {
+    toast('اكتب مبلغ السداد، أكبر من صفر.', 'err');
+    return;
+  }
+  if (amountMinor > invoice.balanceMinor) {
+    toast('السداد أكبر من الباقي على الفاتورة دي.', 'err');
+    return;
+  }
+  payBusy.value = true;
+  try {
+    const updated = await recordSupplierPayment(
+      invoice.id,
+      amountMinor,
+      payMethod.value === '' ? null : payMethod.value,
+      payNote.value.trim() || null
+    );
+    purchaseInvoices.value = purchaseInvoices.value.map((each) =>
+      each.id === updated.id ? updated : each
+    );
+    payingInvoice.value = null;
+    toast(
+      updated.balanceMinor > 0
+        ? `اتسجّل السداد: باقي على الفاتورة ${money(updated.balanceMinor)}`
+        : 'اتسجّل السداد والفاتورة بقت خالصة',
+      'ok'
+    );
+    suppliers.value = await listSuppliers().catch(() => suppliers.value);
+  } catch (err) {
+    toast(describeError(err), 'err');
+  } finally {
+    payBusy.value = false;
+  }
+}
+
+const paymentMethodLabel = (method: string | null): string =>
+  ({
+    cash: 'كاش',
+    vodafone_cash: 'فودافون كاش',
+    instapay: 'إنستاباي',
+    card: 'كارت',
+    bank: 'تحويل بنكي',
+    other: 'طريقة تانية',
+  })[method ?? ''] ?? 'من غير طريقة مكتوبة';
 const owedToSuppliers = computed(() =>
   suppliers.value.filter((supplier) => supplier.balanceMinor > 0)
 );
@@ -223,7 +298,7 @@ async function loadReceipts(): Promise<void> {
     receipts.value = [];
   }
   try {
-    purchaseInvoices.value = await listPurchaseInvoices(100);
+    purchaseInvoices.value = await listPurchaseInvoices(invoiceLimit.value);
   } catch {
     purchaseInvoices.value = [];
   }
@@ -512,6 +587,15 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
             <b class="num">{{ money(supplier.balanceMinor) }}</b>
           </span>
         </p>
+        <label class="field" style="max-width: 320px">
+          <span class="label">ابحث بالتاجر أو رقم الفاتورة</span>
+          <input
+            v-model="invoiceSearch"
+            autocomplete="off"
+            placeholder="مثال: النور أو 442"
+            data-invoices-search
+          />
+        </label>
         <div v-if="purchaseInvoices.length === 0" class="muted" data-invoices-empty>
           لسه مفيش فواتير شراء متسجلة. أول فاتورة من «استلام فاتورة» فوق.
         </div>
@@ -530,7 +614,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
               </tr>
             </thead>
             <tbody>
-              <template v-for="invoice in purchaseInvoices" :key="invoice.id">
+              <template v-for="invoice in shownInvoices" :key="invoice.id">
                 <tr :data-invoice-row="invoice.id">
                   <td><b><bdi dir="auto">{{ invoice.supplierName ?? 'من غير تاجر' }}</bdi></b></td>
                   <td><bdi dir="ltr" class="mono">{{ invoice.documentRef ?? '—' }}</bdi></td>
@@ -548,6 +632,15 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
                   </td>
                   <td>
                     <button
+                      v-if="invoice.balanceMinor > 0"
+                      type="button"
+                      class="btn sm soft"
+                      :data-invoice-pay="invoice.id"
+                      @click="openPayment(invoice)"
+                    >
+                      سدّد للتاجر
+                    </button>
+                    <button
                       type="button"
                       class="btn sm ghost"
                       :data-invoice-expand="invoice.id"
@@ -563,7 +656,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
                   <td colspan="8">
                     <table class="t invoice-lines">
                       <tbody>
-                        <tr v-for="line in invoice.lines" :key="line.productId + line.unitCostMinor">
+                        <tr v-for="(line, lineIndex) in invoice.lines" :key="lineIndex">
                           <td><bdi dir="auto">{{ line.productName }}</bdi></td>
                           <td class="ta-n num">{{ num(line.quantity) }} × {{ money(line.unitCostMinor) }}</td>
                           <td class="ta-n num"><b>{{ money(line.lineTotalMinor) }}</b></td>
@@ -571,12 +664,70 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
                       </tbody>
                     </table>
                     <small v-if="invoice.note" class="muted"><bdi dir="auto">{{ invoice.note }}</bdi></small>
+                    <div v-if="invoice.payments.length > 0" :data-invoice-payments="invoice.id">
+                      <p class="sub">دفعات بعد الاستلام:</p>
+                      <ul class="pay-list">
+                        <li v-for="payment in invoice.payments" :key="payment.id">
+                          <b class="num">{{ money(payment.amountMinor) }}</b>
+                          · {{ paymentMethodLabel(payment.method) }}
+                          · {{ fmtDate(new Date(payment.createdAt)) }}
+                          <template v-if="payment.note"> · <bdi dir="auto">{{ payment.note }}</bdi></template>
+                        </li>
+                      </ul>
+                    </div>
+                    <form
+                      v-if="payingInvoice === invoice.id"
+                      class="pay-form"
+                      :data-invoice-pay-form="invoice.id"
+                      @submit.prevent="savePayment(invoice)"
+                    >
+                      <label class="field">
+                        <span class="label">مبلغ السداد</span>
+                        <input
+                          v-model="payAmount"
+                          inputmode="decimal"
+                          autocomplete="off"
+                          data-pay-amount
+                        />
+                      </label>
+                      <label class="field">
+                        <span class="label">طريقة الدفع (اختياري)</span>
+                        <select v-model="payMethod" data-pay-method>
+                          <option value="">من غير طريقة مكتوبة</option>
+                          <option value="cash">كاش</option>
+                          <option value="vodafone_cash">فودافون كاش</option>
+                          <option value="instapay">إنستاباي</option>
+                          <option value="card">كارت</option>
+                          <option value="bank">تحويل بنكي</option>
+                          <option value="other">طريقة تانية</option>
+                        </select>
+                      </label>
+                      <label class="field grow">
+                        <span class="label">ملاحظة (اختياري)</span>
+                        <input v-model="payNote" autocomplete="off" data-pay-note />
+                      </label>
+                      <button type="submit" class="btn sm primary" :disabled="payBusy" data-pay-save>
+                        سجّل السداد
+                      </button>
+                      <button type="button" class="btn sm ghost" @click="payingInvoice = null">
+                        إلغاء
+                      </button>
+                    </form>
                   </td>
                 </tr>
               </template>
             </tbody>
           </table>
         </div>
+        <button
+          v-if="purchaseInvoices.length >= invoiceLimit"
+          type="button"
+          class="btn sm ghost"
+          data-invoices-more
+          @click="invoiceLimit += 100; void loadReceipts()"
+        >
+          عرض فواتير أقدم
+        </button>
       </section>
 
       <!-- سجل التوريدات: اللي دخل المحل فعلاً، من مين، بكام -->
@@ -869,6 +1020,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       :key="wizardNonce"
       :initial-product-id="wizardProduct"
       :initial-step="wizardStep"
+      :user-id="session?.userId ?? null"
       @close="wizardOpen = false"
       @saved="onWizardSaved"
       @open-used="
@@ -964,6 +1116,23 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
 }
 .invoice-lines td:last-child {
   width: 18%;
+}
+.pay-list {
+  margin: 4px 0 8px;
+  padding-inline-start: 18px;
+  display: grid;
+  gap: 2px;
+  font-size: 0.88rem;
+}
+.pay-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+  margin-top: 8px;
+}
+.pay-form .grow {
+  flex: 1 1 180px;
 }
 .registered-line {
   display: block;

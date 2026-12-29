@@ -308,6 +308,11 @@ export interface ReceiptPaperwork {
   /** The day the goods were bought, `YYYY-MM-DD`. */
   readonly purchaseDate?: string | null;
   readonly note?: string | null;
+  /**
+   * The draft's own identity (`0061`): saving the same draft twice returns
+   * the document that already landed instead of receiving it again.
+   */
+  readonly requestId?: string | null;
 }
 
 /** One saved line: where it landed, and the balance afterwards. */
@@ -353,6 +358,7 @@ export async function receiveDocument(
     documentRef: paperwork.documentRef ?? null,
     purchaseDate: paperwork.purchaseDate ?? null,
     note: paperwork.note ?? null,
+    requestId: paperwork.requestId ?? null,
     lines: lines.map((line) => ({
       productId: line.productId ?? null,
       newItem: line.newItem ?? null,
@@ -429,14 +435,56 @@ export interface PurchaseInvoice {
   readonly lineCount: number;
   readonly totalQuantity: number;
   readonly lines: readonly PurchaseInvoiceLine[];
+  /** Later payments against this invoice (`0061`), oldest first. */
+  readonly payments: readonly SupplierPayment[];
 }
+
+/** One later payment against a purchase invoice (`0061`). */
+export interface SupplierPayment {
+  readonly id: string;
+  readonly amountMinor: number;
+  readonly method: string | null;
+  readonly note: string | null;
+  readonly createdAt: number;
+}
+
+/** How a later supplier payment was made; absent means «not written down». */
+export type SupplierPaymentMethod =
+  | 'cash'
+  | 'vodafone_cash'
+  | 'instapay'
+  | 'card'
+  | 'bank'
+  | 'other';
 
 /**
  * Purchase invoices, newest first, each with its lines (`0060`).
  * Money figures come back zeroed for an operator who may not see cost.
  */
-export async function listPurchaseInvoices(limit = 100): Promise<PurchaseInvoice[]> {
-  return invoke<PurchaseInvoice[]>('list_purchase_invoices', { limit });
+export async function listPurchaseInvoices(
+  limit = 100,
+  offset = 0
+): Promise<PurchaseInvoice[]> {
+  return invoke<PurchaseInvoice[]>('list_purchase_invoices', { limit, offset });
+}
+
+/**
+ * Record a later payment against a purchase invoice (`0061`): the balance
+ * drops by exactly this amount, overpayment is refused, and no drawer or
+ * shift is involved. Returns the invoice as the list now shows it.
+ */
+export async function recordSupplierPayment(
+  purchaseInvoiceId: string,
+  amountMinor: number,
+  method?: SupplierPaymentMethod | null,
+  note?: string | null
+): Promise<PurchaseInvoice> {
+  return invoke<PurchaseInvoice>('record_supplier_payment', {
+    purchaseInvoiceId,
+    amountMinor,
+    method: method ?? null,
+    note: note ?? null,
+  });
 }
 
 /**
@@ -456,11 +504,24 @@ export interface OwnerEditStockInput {
   readonly supplierId?: string | null;
   readonly clearSupplier?: boolean;
   readonly reason: string;
+  /**
+   * The descriptive half of the same form — saved in the SAME commit as
+   * quantity, cost, price and merchant, never as a second save behind it.
+   * Absent means «leave it»; `barcode: null` with `clearBarcode` clears it.
+   */
+  readonly name?: string | null;
+  readonly disposition?: string | null;
+  readonly barcode?: string | null;
+  readonly clearBarcode?: boolean;
+  readonly categoryId?: string | null;
+  readonly clearCategory?: boolean;
 }
 
 /** The item's position after an owner edit (`0060`). */
 export interface OwnerEditStockOutcome {
   readonly productId: string;
+  /** The name after the edit. */
+  readonly name: string;
   readonly quantity: number;
   readonly totalCostMinor: number | null;
   readonly effectiveCostMinor: number;
@@ -489,6 +550,12 @@ export async function ownerEditStock(
       supplierId: edit.supplierId ?? null,
       clearSupplier: edit.clearSupplier ?? false,
       reason: edit.reason,
+      name: edit.name ?? null,
+      disposition: edit.disposition ?? null,
+      barcode: edit.barcode ?? null,
+      clearBarcode: edit.clearBarcode ?? false,
+      categoryId: edit.categoryId ?? null,
+      clearCategory: edit.clearCategory ?? false,
     },
   });
 }

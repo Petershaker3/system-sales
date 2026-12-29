@@ -34,6 +34,7 @@ import { purchaseDateProblem, referenceProblem } from './receiving';
 import {
   addInvoiceLine,
   balanceMinor,
+  duplicateImeis,
   EMPTY_DRAFT,
   invoicePieces,
   invoiceProblem,
@@ -53,6 +54,9 @@ const props = defineProps<{
   initialProductId?: string | null;
   /** Open straight on a step instead of the menu (a row already said what). */
   initialStep?: 'menu' | 'invoice' | 'adjust';
+  /** Whose draft this is: one operator's half-typed invoice, with its costs
+   * and IMEIs, never surfaces for the next operator on a shared computer. */
+  userId?: string | null;
 }>();
 
 const emit = defineEmits<{
@@ -63,7 +67,12 @@ const emit = defineEmits<{
   'open-used': [];
 }>();
 
-const DRAFT_KEY = 'mshop.receiving-invoice-draft.v1';
+const DRAFT_KEY = `mshop.receiving-invoice-draft.v1.${props.userId ?? 'shared'}`;
+
+/** One identity per draft, kept until its save is known to have landed. */
+function newRequestId(): string {
+  return globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random()}`;
+}
 
 type Step = 'menu' | 'invoice' | 'adjust';
 const step = ref<Step>(props.initialStep ?? 'menu');
@@ -99,7 +108,10 @@ function keepDraft(): void {
 watch(draft, keepDraft, { deep: true });
 
 function clearDraft(): void {
-  draft.value = { ...EMPTY_DRAFT, lines: [] };
+  draft.value = { ...EMPTY_DRAFT, requestId: newRequestId(), lines: [] };
+  // The merchant goes with the draft: keeping the picked one cached here
+  // once attributed a «من غير تاجر» invoice to the cleared merchant.
+  chosenSupplier.value = null;
   restoredDraft.value = false;
   try {
     window.localStorage.removeItem(DRAFT_KEY);
@@ -178,6 +190,11 @@ function readAddForm(): InvoiceLine | null {
   const salePriceMinor = priceText.value.trim() === '' ? null : parseMoney(priceText.value);
   if (priceText.value.trim() !== '' && salePriceMinor === null) {
     error.value = 'سعر البيع مش رقم صحيح، أو سيبه فاضي.';
+    return null;
+  }
+  const duplicates = addIsPhone.value ? duplicateImeis(imeiText.value) : [];
+  if (duplicates.length > 0) {
+    error.value = `رقم IMEI مكرر: ${duplicates.join('، ')} — راجع الأرقام المدخلة.`;
     return null;
   }
   const imeis = addIsPhone.value ? parseImeiList(imeiText.value) : [];
@@ -350,16 +367,26 @@ async function saveInvoice(): Promise<void> {
       return;
     }
   }
+  if (draft.value.requestId === '') {
+    draft.value = { ...draft.value, requestId: newRequestId() };
+  }
   busy.value = true;
   error.value = '';
   try {
     const lines = draft.value.lines.map(toReceiveLine);
     const paperwork =
       draft.value.mode === 'opening'
-        ? { note: draft.value.note.trim() || null }
+        ? { note: draft.value.note.trim() || null, requestId: draft.value.requestId }
         : {
             supplierId: draft.value.supplierId,
-            supplierName: chosenSupplier.value?.name ?? null,
+            // The name only ever travels with its own id: a cleared or
+            // changed merchant can never be named by a stale cache.
+            supplierName:
+              draft.value.supplierId !== null &&
+              chosenSupplier.value?.id === draft.value.supplierId
+                ? chosenSupplier.value.name
+                : null,
+            requestId: draft.value.requestId,
             paidMinor: paidMinor.value,
             documentRef: draft.value.documentRef.trim() || null,
             purchaseDate: draft.value.purchaseDate.trim() || null,
@@ -479,7 +506,8 @@ onMounted(async () => {
   try {
     const stored = parseDraft(window.localStorage.getItem(DRAFT_KEY));
     if (stored !== null) {
-      draft.value = stored;
+      draft.value =
+        stored.requestId === '' ? { ...stored, requestId: newRequestId() } : stored;
       restoredDraft.value = stored.lines.length > 0;
     }
   } catch {

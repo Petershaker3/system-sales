@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 
-import { digitsOf, filterProducts, productMatches } from './catalog-search.ts';
+import {
+  digitsOf,
+  filterByCategory,
+  filterProducts,
+  productMatches,
+  sortProducts,
+} from './catalog-search.ts';
 import { normalizeShortageSearch } from './shortages.ts';
 
 const charger = { id: 'p1', name: 'شاحن 7210 تخين', barcode: '2000000000017' };
@@ -37,4 +43,39 @@ test('an empty search keeps every row, and the filter keeps the loaded order', (
 test('Arabic letter shapes and Arabic-Indic digits read the same', () => {
   assert.equal(normalizeShortageSearch('شاحن'), normalizeShortageSearch('شاحن'));
   assert.equal(digitsOf('٠١٠٦-١٢٣'), '0106123');
+});
+
+const shelf = [
+  { id: 'a', name: 'شاحن', barcode: null, salePriceMinor: 25_000, categoryId: 'acc', createdAt: 100 },
+  { id: 'b', name: 'موبايل', barcode: null, salePriceMinor: 900_000, categoryId: 'phones', createdAt: 300 },
+  { id: 'c', name: 'جراب', barcode: null, salePriceMinor: null, categoryId: 'cases', createdAt: 200 },
+  { id: 'd', name: 'كابل', barcode: null, salePriceMinor: 5_000, categoryId: null, createdAt: 400 },
+];
+const onHand = new Map([['a', 10], ['b', 2], ['c', 0], ['d', 2]]);
+const label = (p: (typeof shelf)[number]) =>
+  ({ acc: 'إكسسوارات', phones: 'موبايلات', cases: 'جرابات (إكسسوارات)' })[p.categoryId ?? ''] ??
+  'من غير تصنيف';
+const ids = (rows: readonly { id: string }[]) => rows.map((r) => r.id);
+
+test('the shelf sorts the ways the owner asked: newest, dearest, emptiest, by category', () => {
+  assert.deepEqual(ids(sortProducts(shelf, 'newest', onHand, label)), ['d', 'b', 'c', 'a']);
+  // An unset price is not free: it goes last, after the cheapest real price.
+  assert.deepEqual(ids(sortProducts(shelf, 'price', onHand, label)), ['b', 'a', 'd', 'c']);
+  // Shortages first: zero, then the tied twos by name, then the full shelf.
+  assert.deepEqual(ids(sortProducts(shelf, 'shortage', onHand, label)), ['c', 'd', 'b', 'a']);
+  // His categories group together; unclassified waits at the end.
+  assert.deepEqual(ids(sortProducts(shelf, 'category', onHand, label)), ['a', 'c', 'b', 'd']);
+  assert.deepEqual(ids(sortProducts(shelf, 'name', onHand, label)), ['c', 'a', 'd', 'b']);
+});
+
+test('the category filter keeps a main category with its sub-categories', () => {
+  const categories = [
+    { id: 'acc', parentId: null },
+    { id: 'cases', parentId: 'acc' },
+    { id: 'phones', parentId: null },
+  ];
+  assert.deepEqual(ids(filterByCategory(shelf, '', categories)), ['a', 'b', 'c', 'd']);
+  assert.deepEqual(ids(filterByCategory(shelf, 'acc', categories)), ['a', 'c']);
+  assert.deepEqual(ids(filterByCategory(shelf, 'cases', categories)), ['c']);
+  assert.deepEqual(ids(filterByCategory(shelf, 'none', categories)), ['d']);
 });

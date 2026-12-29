@@ -128,6 +128,8 @@ pub enum StockError {
     /// What was paid against a purchase invoice is negative, more than the
     /// invoice total, or anything at all on opening stock (`0060`).
     PurchasePaidInvalid,
+    /// No purchase invoice carries this id (`0061`).
+    PurchaseInvoiceNotFound,
 }
 
 impl StockError {
@@ -149,6 +151,7 @@ impl StockError {
             Self::SupplierConflict => "SUPPLIER_CONFLICT",
             Self::SupplierContactInvalid => "SUPPLIER_CONTACT_INVALID",
             Self::PurchasePaidInvalid => "PURCHASE_PAID_INVALID",
+            Self::PurchaseInvoiceNotFound => "PURCHASE_INVOICE_NOT_FOUND",
         }
     }
 }
@@ -188,6 +191,9 @@ impl fmt::Display for StockError {
             }
             Self::PurchasePaidInvalid => {
                 write!(f, "the amount paid against the purchase invoice is not valid")
+            }
+            Self::PurchaseInvoiceNotFound => {
+                write!(f, "no purchase invoice with this id")
             }
         }
     }
@@ -1043,11 +1049,22 @@ impl ReceivedDocument {
     }
 }
 
-/// The identity of a merchant on the quick list: trimmed and lower-cased, so
-/// the same merchant typed with different spacing or case is one row (`0060`).
-/// The migration's backfill normalises the same way (`lower(trim(...))`).
+/// The identity of a merchant on the quick list: trimmed, inner whitespace
+/// collapsed and lower-cased, so the same merchant typed with different
+/// spacing or case is one row (`0060`, spacing tightened in the pre-merge
+/// fixes). Historical rows keep the key `0060` backfilled; a name typed with
+/// double spaces from now on finds the merchant instead of splitting him.
 fn supplier_name_key(name: &str) -> String {
-    name.trim().to_lowercase()
+    name.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+/// The spelling stored for a merchant first typed with ragged spacing: the
+/// operator's words, one space between them.
+fn supplier_display_name(name: &str) -> String {
+    name.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Resolve the merchant a delivery names, inside its transaction.
@@ -1089,7 +1106,7 @@ async fn resolve_supplier_in_tx(
     }
     let record = supplier_repo::SupplierRecord {
         id: uuid::Uuid::now_v7().to_string(),
-        name: typed.as_str().to_owned(),
+        name: supplier_display_name(typed.as_str()),
         name_key,
         phone: None,
         note: None,
@@ -1191,6 +1208,34 @@ pub async fn receive_document(
     let actor = session.user_id();
 
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
+
+    // Idempotent retry (`0061`): this draft already landed — the program
+    // died after the commit, before the draft was cleared. Answer with the
+    // document that exists; receive nothing twice. Checked before the
+    // approval is spent, so a replay never costs the owner a second PIN.
+    if let Some(request_id) = paperwork.request_id.as_deref() {
+        if let Some(saved) = supplier_repo::find_receiving_request(&mut tx, request_id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+        {
+            return Ok(ReceivedDocument {
+                document_id: saved.document_id,
+                lines: saved
+                    .lines
+                    .into_iter()
+                    .map(|(product_id, quantity)| {
+                        (product_id, StockOutcome { quantity, cost_minor: 0 })
+                    })
+                    .collect(),
+                purchase_invoice_id: saved.purchase_invoice_id,
+                total_minor: saved.total_minor,
+                paid_minor: saved.paid_minor,
+                balance_minor: saved.balance_minor,
+                supplier_id: saved.supplier_id,
+            });
+        }
+    }
+
     // One approval for the whole document, spent inside its transaction.
     let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval).await?;
 
@@ -1238,8 +1283,37 @@ pub async fn receive_document(
     };
 
     let mut written: Vec<(String, StockOutcome)> = Vec::with_capacity(lines.len());
+    // A brand-new product named twice on one invoice is one product: the
+    // second line reuses the row the first line just created in this same
+    // transaction, instead of failing the whole save (phone) or splitting
+    // the shelf into two identical items (accessory).
+    let mut created_in_document: std::collections::HashMap<String, String> =
+        std::collections::HashMap::new();
     for (index, line) in lines.iter().enumerate() {
-        let product_id = match (&line.new_item, &line.new_phone) {
+        let new_identity = match (&line.new_item, &line.new_phone) {
+            (Some(item), None) => Some(format!(
+                "item|{}|{}",
+                item.category_id.as_deref().unwrap_or(""),
+                supplier_name_key(&item.name)
+            )),
+            (None, Some(phone)) => Some(format!(
+                "phone|{}|{}|{}|{}|{}|{}",
+                phone.category_id,
+                phone.brand_id,
+                supplier_name_key(&phone.model),
+                phone.device_type,
+                phone.storage_gb.map(|v| v.to_string()).unwrap_or_default(),
+                phone.ram_gb.map(|v| v.to_string()).unwrap_or_default()
+            )),
+            _ => None,
+        };
+        let reused = new_identity
+            .as_ref()
+            .and_then(|identity| created_in_document.get(identity).cloned());
+        let product_id = if let Some(existing) = reused {
+            existing
+        } else {
+            match (&line.new_item, &line.new_phone) {
             (Some(item), None) => {
                 let product = catalog_product::create_in_tx(
                     &mut tx,
@@ -1283,7 +1357,13 @@ pub async fn receive_document(
                 None => return Err(StockError::ReceiptLineEmpty.into()),
             },
             (Some(_), Some(_)) => return Err(StockError::ReceiptLineEmpty.into()),
+            }
         };
+        if let Some(identity) = new_identity {
+            created_in_document
+                .entry(identity)
+                .or_insert_with(|| product_id.clone());
+        }
 
         let outcome = receive_in_tx(
             &mut tx,
@@ -1316,6 +1396,41 @@ pub async fn receive_document(
         written.push((product_id, outcome));
     }
 
+    let balance_minor = match receipt_kind {
+        ReceiptKind::Supplier => total_minor - paid_minor,
+        ReceiptKind::Opening => 0,
+    };
+    let paid_recorded = match receipt_kind {
+        ReceiptKind::Supplier => paid_minor,
+        ReceiptKind::Opening => 0,
+    };
+    // The draft's identity lands in the same commit as the stock (`0061`):
+    // either both exist and a retry replays, or neither does and a retry
+    // is simply the first save.
+    if let Some(request_id) = paperwork.request_id.as_deref() {
+        supplier_repo::insert_receiving_request(
+            &mut tx,
+            &supplier_repo::ReceivingRequestRecord {
+                request_id: request_id.to_owned(),
+                receipt_kind: receipt_kind.as_str().to_owned(),
+                document_id: document_id.clone(),
+                purchase_invoice_id: purchase_invoice_id.clone(),
+                supplier_id: merchant.as_ref().map(|record| record.id.clone()),
+                total_minor,
+                paid_minor: paid_recorded,
+                balance_minor,
+                lines: written
+                    .iter()
+                    .map(|(product_id, outcome)| (product_id.clone(), outcome.quantity))
+                    .collect(),
+            },
+            &actor.as_str(),
+            now.as_millis(),
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+
     tx.commit()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
@@ -1323,16 +1438,10 @@ pub async fn receive_document(
         document_id,
         lines: written,
         supplier_id: merchant.map(|record| record.id),
-        balance_minor: match receipt_kind {
-            ReceiptKind::Supplier => total_minor - paid_minor,
-            ReceiptKind::Opening => 0,
-        },
+        balance_minor,
         purchase_invoice_id,
         total_minor,
-        paid_minor: match receipt_kind {
-            ReceiptKind::Supplier => paid_minor,
-            ReceiptKind::Opening => 0,
-        },
+        paid_minor: paid_recorded,
     })
 }
 
@@ -1460,6 +1569,11 @@ pub struct ReceiptPaperwork {
     /// the only writer of a multi-line receipt; a one-line receipt from
     /// `receive_with_paperwork` gets its own id when the caller supplies none.
     pub document_id: Option<String>,
+    /// The receiving draft's own identity (`0061`). When present, saving the
+    /// same draft twice returns the document that already landed instead of
+    /// receiving it again. `None` keeps the old behaviour for callers with
+    /// no draft to retry.
+    pub request_id: Option<String>,
     /// The supplier's own invoice/reference number.
     pub document_ref: Option<String>,
     /// The day the goods were bought, `YYYY-MM-DD`.
@@ -1503,6 +1617,12 @@ impl ReceiptPaperwork {
     fn trimmed(&self) -> ReceiptPaperwork {
         ReceiptPaperwork {
             document_id: self.document_id.clone(),
+            request_id: self
+                .request_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned),
             document_ref: self
                 .document_ref
                 .as_deref()
@@ -2551,7 +2671,7 @@ pub async fn create_supplier(
             supplier_repo::insert_supplier(
                 &mut tx,
                 &id,
-                name.as_str(),
+                &supplier_display_name(name.as_str()),
                 &name_key,
                 phone.as_deref(),
                 note.as_deref(),
@@ -2624,6 +2744,19 @@ pub struct PurchaseInvoiceView {
     pub line_count: i64,
     pub total_quantity: i64,
     pub lines: Vec<PurchaseInvoiceLineView>,
+    /// Later payments against this invoice (`0061`), oldest first.
+    /// `paid_minor` above already includes them.
+    pub payments: Vec<SupplierPaymentView>,
+}
+
+/// One later payment against a purchase invoice (`0061`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupplierPaymentView {
+    pub id: String,
+    pub amount_minor: i64,
+    pub method: Option<String>,
+    pub note: Option<String>,
+    pub created_at: i64,
 }
 
 /// One line of a purchase invoice.
@@ -2645,17 +2778,22 @@ pub async fn list_purchase_invoices(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     limit: i64,
+    offset: i64,
 ) -> Result<Vec<PurchaseInvoiceView>, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
     let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
     let limit = limit.clamp(1, 500);
+    let offset = offset.clamp(0, 1_000_000);
 
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
-    let invoices = supplier_repo::list_purchase_invoices(&mut conn, limit)
+    let invoices = supplier_repo::list_purchase_invoices(&mut conn, limit, offset)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let lines = supplier_repo::list_purchase_invoice_lines(&mut conn, limit)
+    let lines = supplier_repo::list_purchase_invoice_lines(&mut conn, limit, offset)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let payments = supplier_repo::list_supplier_payments(&mut conn, limit, offset)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
@@ -2675,6 +2813,7 @@ pub async fn list_purchase_invoices(
             line_count: 0,
             total_quantity: 0,
             lines: Vec::new(),
+            payments: Vec::new(),
         })
         .collect();
     for line in lines {
@@ -2690,6 +2829,20 @@ pub async fn list_purchase_invoices(
             });
         }
     }
+    for payment in payments {
+        if let Some(invoice) = out
+            .iter_mut()
+            .find(|view| view.id == payment.purchase_invoice_id)
+        {
+            invoice.payments.push(SupplierPaymentView {
+                id: payment.id,
+                amount_minor: payment.amount_minor,
+                method: payment.method,
+                note: payment.note,
+                created_at: payment.created_at,
+            });
+        }
+    }
     if !can_view_cost {
         for invoice in &mut out {
             invoice.total_minor = 0;
@@ -2699,9 +2852,134 @@ pub async fn list_purchase_invoices(
                 line.unit_cost_minor = 0;
                 line.line_total_minor = 0;
             }
+            for payment in &mut invoice.payments {
+                payment.amount_minor = 0;
+            }
         }
     }
     Ok(out)
+}
+
+/// Record a later payment against a purchase invoice (`0061`): the merchant
+/// was owed, now he is owed less. Append-only, overpayment refused, and no
+/// drawer or shift is asked for — settling a merchant is a fact about the
+/// invoice, not about whether the till was counted. `Routine` like receiving:
+/// `ManageInventory` only, a seller is refused by permission.
+pub async fn record_supplier_payment(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    purchase_invoice_id: &str,
+    amount_minor: i64,
+    method: Option<&str>,
+    note: Option<&str>,
+) -> Result<PurchaseInvoiceView, StockServiceError> {
+    if amount_minor <= 0 {
+        return Err(StockError::PurchasePaidInvalid.into());
+    }
+    let method = match method.map(str::trim).filter(|raw| !raw.is_empty()) {
+        None => None,
+        Some(raw @ ("cash" | "vodafone_cash" | "instapay" | "card" | "bank" | "other")) => {
+            Some(raw.to_owned())
+        }
+        Some(_) => return Err(StockError::PurchasePaidInvalid.into()),
+    };
+    let note = clean_supplier_text(note, RECEIPT_NOTE_MAX_CHARS)?;
+
+    let (session, _) = authorize(pool, tokens, Sensitivity::Routine).await?;
+    let now = Timestamp::now();
+    let actor = session.user_id();
+
+    let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let invoice = supplier_repo::find_purchase_invoice(&mut tx, purchase_invoice_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(StockError::PurchaseInvoiceNotFound)?;
+    let balance_before = invoice.total_minor - invoice.paid_minor;
+    if amount_minor > balance_before {
+        return Err(StockError::PurchasePaidInvalid.into());
+    }
+    let payment = supplier_repo::SupplierPaymentRecord {
+        id: uuid::Uuid::now_v7().to_string(),
+        purchase_invoice_id: invoice.id.clone(),
+        amount_minor,
+        method,
+        note,
+        created_at: now.as_millis(),
+    };
+    supplier_repo::insert_supplier_payment(&mut tx, &payment, &actor.as_str())
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    audit::append(
+        &mut tx,
+        actor.clone(),
+        audit::event::SUPPLIER_PAYMENT_RECORDED,
+        now,
+        Some(
+            serde_json::json!({
+                "purchase_invoice": invoice.id,
+                "supplier": invoice.supplier_id,
+                "amount_minor": amount_minor,
+                "method": payment.method,
+                "balance_minor": balance_before - amount_minor,
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    tx.commit()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+
+    // Read back through the list's own window shape: the caller gets the
+    // invoice exactly as «فواتير الشراء» will show it, payments included.
+    let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let updated = supplier_repo::find_purchase_invoice(&mut conn, purchase_invoice_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(StockError::PurchaseInvoiceNotFound)?;
+    let payments = supplier_repo::list_supplier_payments(&mut conn, 500, 0)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .into_iter()
+        .filter(|row| row.purchase_invoice_id == purchase_invoice_id)
+        .map(|row| SupplierPaymentView {
+            id: row.id,
+            amount_minor: row.amount_minor,
+            method: row.method,
+            note: row.note,
+            created_at: row.created_at,
+        })
+        .collect();
+    let lines = supplier_repo::list_purchase_invoice_lines(&mut conn, 500, 0)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .into_iter()
+        .filter(|row| row.purchase_invoice_id == purchase_invoice_id)
+        .map(|row| PurchaseInvoiceLineView {
+            product_id: row.product_id,
+            product_name: row.product_name,
+            quantity: row.quantity,
+            unit_cost_minor: row.unit_cost_minor,
+            line_total_minor: row.line_total_minor,
+        })
+        .collect::<Vec<_>>();
+    Ok(PurchaseInvoiceView {
+        balance_minor: updated.total_minor - updated.paid_minor,
+        line_count: lines.len() as i64,
+        total_quantity: lines.iter().map(|line| line.quantity).sum(),
+        id: updated.id,
+        supplier_id: updated.supplier_id,
+        supplier_name: updated.supplier_name,
+        document_ref: updated.document_ref,
+        purchase_date: updated.purchase_date,
+        total_minor: updated.total_minor,
+        paid_minor: updated.paid_minor,
+        note: updated.note,
+        created_at: updated.created_at,
+        lines,
+        payments,
+    })
 }
 
 /// What the owner is changing about one item's stock (`0060`).
@@ -2726,12 +3004,23 @@ pub struct OwnerEditInput {
     /// Why, in the owner's words. Required: a figure changed by hand without
     /// a delivery or a sale must say why, in the audit trail.
     pub reason: String,
+    /// The descriptive half of the same form — name, disposition, barcode,
+    /// category — applied in this same transaction, so one save is one
+    /// commit. Absent means «leave it»; `barcode: Some(None)` clears it and
+    /// `category_id: Some(None)` takes the item out of its category.
+    pub name: Option<String>,
+    pub disposition: Option<Disposition>,
+    pub barcode: Option<Option<String>>,
+    pub category_id: Option<Option<String>>,
 }
 
 /// The item's position after an owner edit (`0060`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerEditOutcome {
     pub product_id: String,
+    /// The name after the edit, so the screen's confirmation names the item
+    /// as it now reads.
+    pub name: String,
     pub quantity: i64,
     pub total_cost_minor: Option<i64>,
     pub effective_cost_minor: i64,
@@ -2796,6 +3085,40 @@ pub async fn owner_edit_stock(
     let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval).await?;
 
     ensure_product(&mut tx, product_id).await?;
+    // The descriptive half first, in this transaction: a barcode that
+    // belongs to another item refuses the whole edit — quantity, cost,
+    // price, merchant and the PIN approval all roll back with it, instead
+    // of the money moving and the name failing behind it.
+    let edited_name = if input.name.is_some()
+        || input.disposition.is_some()
+        || input.barcode.is_some()
+        || input.category_id.is_some()
+    {
+        let product_uuid =
+            uuid::Uuid::parse_str(product_id).map_err(|_| StockError::ProductNotFound)?;
+        let updated = catalog_product::update_in_tx(
+            &mut tx,
+            &session,
+            ProductId::from_uuid(product_uuid),
+            catalog_product::ProductPatch {
+                name: input.name.clone(),
+                disposition: input.disposition,
+                barcode: input.barcode.clone(),
+                // The price is this edit's own field, with its history row
+                // below; the catalogue patch must not write it twice.
+                sale_price_minor: None,
+                category: match &input.category_id {
+                    None => None,
+                    Some(None) => Some(None),
+                    Some(Some(raw)) => Some(Some(parse_department(raw)?)),
+                },
+            },
+        )
+        .await?;
+        Some(updated.name.as_str().to_owned())
+    } else {
+        None
+    };
     collapse_legacy_in_tx(&mut tx, &actor, product_id, now).await?;
     let stored = load_position(&mut tx, product_id).await?;
     let row_existed = stored.is_some();
@@ -3082,8 +3405,19 @@ pub async fn owner_edit_stock(
     tx.commit()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+    let final_name = match edited_name {
+        Some(name) => name,
+        None => {
+            let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+            supplier_repo::product_name(&mut conn, product_id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?
+                .ok_or(StockError::ProductNotFound)?
+        }
+    };
     Ok(OwnerEditOutcome {
         product_id: product_id.to_owned(),
+        name: final_name,
         quantity: target_quantity,
         effective_cost_minor: total_cost_minor.unwrap_or(0),
         total_cost_minor,

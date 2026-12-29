@@ -22,6 +22,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::domain::catalog::Disposition;
 use crate::domain::identity::Sensitivity;
 use crate::domain::supplier::SupplierName;
 use crate::domain::unit::ReceiptKind;
@@ -519,6 +520,7 @@ pub async fn receive_document(
     document_ref: Option<String>,
     purchase_date: Option<String>,
     note: Option<String>,
+    request_id: Option<String>,
     lines: Vec<ReceiveLineInputDto>,
 ) -> Result<ReceivedDocumentDto, InventoryCommandError> {
     let kind = ReceiptKind::parse(&receipt_kind)
@@ -527,6 +529,7 @@ pub async fn receive_document(
         .map_err(|error| InventoryCommandError { code: error.code() })?;
     let paperwork = ReceiptPaperwork {
         document_id: None,
+        request_id,
         document_ref,
         purchase_date,
         note,
@@ -749,23 +752,24 @@ pub struct PurchaseInvoiceDto {
     pub line_count: i64,
     pub total_quantity: i64,
     pub lines: Vec<PurchaseInvoiceLineDto>,
+    /// Later payments against this invoice (`0061`), oldest first.
+    pub payments: Vec<SupplierPaymentDto>,
 }
 
-/// Purchase invoices, newest first, each with its lines (`0060`).
-#[tauri::command]
-pub async fn list_purchase_invoices(
-    ctx: Ctx<'_>,
-    limit: Option<i64>,
-) -> Result<Vec<PurchaseInvoiceDto>, InventoryCommandError> {
-    let invoices = use_cases::list_purchase_invoices(
-        &ctx.pool,
-        ctx.tokens.as_ref(),
-        limit.unwrap_or(100),
-    )
-    .await?;
-    Ok(invoices
-        .into_iter()
-        .map(|invoice| PurchaseInvoiceDto {
+/// One later payment against a purchase invoice (`0061`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierPaymentDto {
+    pub id: String,
+    pub amount_minor: i64,
+    pub method: Option<String>,
+    pub note: Option<String>,
+    pub created_at: i64,
+}
+
+impl From<use_cases::PurchaseInvoiceView> for PurchaseInvoiceDto {
+    fn from(invoice: use_cases::PurchaseInvoiceView) -> Self {
+        Self {
             id: invoice.id,
             supplier_id: invoice.supplier_id,
             supplier_name: invoice.supplier_name,
@@ -789,8 +793,59 @@ pub async fn list_purchase_invoices(
                     line_total_minor: line.line_total_minor,
                 })
                 .collect(),
-        })
-        .collect())
+            payments: invoice
+                .payments
+                .into_iter()
+                .map(|payment| SupplierPaymentDto {
+                    id: payment.id,
+                    amount_minor: payment.amount_minor,
+                    method: payment.method,
+                    note: payment.note,
+                    created_at: payment.created_at,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Purchase invoices, newest first, each with its lines (`0060`).
+#[tauri::command]
+pub async fn list_purchase_invoices(
+    ctx: Ctx<'_>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<PurchaseInvoiceDto>, InventoryCommandError> {
+    let invoices = use_cases::list_purchase_invoices(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        limit.unwrap_or(100),
+        offset.unwrap_or(0),
+    )
+    .await?;
+    Ok(invoices.into_iter().map(PurchaseInvoiceDto::from).collect())
+}
+
+/// Record a later payment against a purchase invoice (`0061`): the merchant
+/// is owed less from this moment, append-only, overpayment refused. No
+/// drawer and no shift are asked for.
+#[tauri::command]
+pub async fn record_supplier_payment(
+    ctx: Ctx<'_>,
+    purchase_invoice_id: String,
+    amount_minor: i64,
+    method: Option<String>,
+    note: Option<String>,
+) -> Result<PurchaseInvoiceDto, InventoryCommandError> {
+    let invoice = use_cases::record_supplier_payment(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &purchase_invoice_id,
+        amount_minor,
+        method.as_deref(),
+        note.as_deref(),
+    )
+    .await?;
+    Ok(PurchaseInvoiceDto::from(invoice))
 }
 
 /// What the owner is changing about one item (`0060`).
@@ -808,6 +863,14 @@ pub struct OwnerEditStockInputDto {
     pub supplier_id: Option<String>,
     pub clear_supplier: Option<bool>,
     pub reason: String,
+    /// The descriptive half of the same form, saved in the same commit.
+    pub name: Option<String>,
+    pub disposition: Option<String>,
+    /// `clear_barcode` says «take it off»; absent barcode alone is «leave».
+    pub barcode: Option<String>,
+    pub clear_barcode: Option<bool>,
+    pub category_id: Option<String>,
+    pub clear_category: Option<bool>,
 }
 
 /// The item's position after an owner edit (`0060`).
@@ -815,6 +878,7 @@ pub struct OwnerEditStockInputDto {
 #[serde(rename_all = "camelCase")]
 pub struct OwnerEditStockDto {
     pub product_id: String,
+    pub name: String,
     pub quantity: i64,
     pub total_cost_minor: Option<i64>,
     pub effective_cost_minor: i64,
@@ -846,11 +910,29 @@ pub async fn owner_edit_stock(
             supplier_id: edit.supplier_id,
             clear_supplier: edit.clear_supplier.unwrap_or(false),
             reason: edit.reason,
+            name: edit.name,
+            disposition: match edit.disposition.as_deref() {
+                Some(raw) => Some(Disposition::parse(raw).ok_or(InventoryCommandError {
+                    code: crate::domain::catalog::CatalogError::PermissionDenied.code(),
+                })?),
+                None => None,
+            },
+            barcode: if edit.clear_barcode.unwrap_or(false) {
+                Some(None)
+            } else {
+                edit.barcode.map(Some)
+            },
+            category_id: if edit.clear_category.unwrap_or(false) {
+                Some(None)
+            } else {
+                edit.category_id.map(Some)
+            },
         },
     )
     .await?;
     Ok(OwnerEditStockDto {
         product_id: outcome.product_id,
+        name: outcome.name,
         quantity: outcome.quantity,
         total_cost_minor: outcome.total_cost_minor,
         effective_cost_minor: outcome.effective_cost_minor,

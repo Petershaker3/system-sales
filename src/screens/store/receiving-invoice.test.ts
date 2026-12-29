@@ -12,6 +12,7 @@ import {
   invoiceTotalMinor,
   lineTotalMinor,
   paidProblem,
+  duplicateImeis,
   parseDraft,
   parseImeiList,
   resolvePaidMinor,
@@ -65,12 +66,63 @@ test('the same product at a different cost stays its own line, but is flagged', 
   assert.equal(result.lines.length, 2);
 });
 
-test('a new item never merges, even under the same name', () => {
-  const fresh = line({ source: 'new-item', productId: null });
-  const result = addInvoiceLine([fresh], line({ key: 'k2', source: 'new-item', productId: null }));
-  assert.equal(result.merged, false);
-  assert.equal(result.duplicate, false);
-  assert.equal(result.lines.length, 2);
+test('the same brand-new item typed twice merges into one line', () => {
+  const fresh = line({ source: 'new-item', productId: null, name: 'جراب سيليكون', quantity: 5 });
+  const again = line({
+    key: 'k2',
+    source: 'new-item',
+    productId: null,
+    name: '  جراب   سيليكون ',
+    quantity: 10,
+  });
+  const result = addInvoiceLine([fresh], again);
+  assert.equal(result.merged, true);
+  assert.equal(result.duplicate, true);
+  assert.equal(result.lines.length, 1);
+  assert.equal(result.lines[0]!.quantity, 15);
+});
+
+test('the same brand-new phone typed twice merges; a different storage does not', () => {
+  const phone = line({
+    source: 'new-phone',
+    productId: null,
+    isPhone: true,
+    brandId: 'b-1',
+    model: 'Galaxy A16',
+    deviceType: 'touch',
+    storageGb: 128,
+    ramGb: 6,
+    quantity: 2,
+  });
+  const again = { ...phone, key: 'k2', quantity: 3 };
+  const merged = addInvoiceLine([phone], again);
+  assert.equal(merged.merged, true);
+  assert.equal(merged.lines[0]!.quantity, 5);
+  const other = addInvoiceLine([phone], { ...phone, key: 'k3', storageGb: 256 });
+  assert.equal(other.merged, false);
+  assert.equal(other.lines.length, 2);
+});
+
+test('a duplicate IMEI is named, never silently dropped', () => {
+  assert.deepEqual(duplicateImeis('357111111111112, 357111111111112'), ['357111111111112']);
+  assert.deepEqual(duplicateImeis('357111111111112 357222222222225'), []);
+  const draft: InvoiceDraft = {
+    ...EMPTY_DRAFT,
+    lines: [
+      line({ quantity: 2, imeis: ['357111111111112'] }),
+      line({ key: 'k2', productId: 'p-2', quantity: 1, imeis: ['357111111111112'] }),
+    ],
+  };
+  assert.match(invoiceProblem(draft), /مكرر/);
+});
+
+test('money past the safe-integer edge is refused before it can mis-total', () => {
+  const draft: InvoiceDraft = {
+    ...EMPTY_DRAFT,
+    lines: [line({ quantity: Number.MAX_SAFE_INTEGER, unitCostMinor: 100 })],
+  };
+  assert.notEqual(invoiceProblem(draft), '');
+  assert.notEqual(paidProblem(1_000, 'partial', Number.MAX_SAFE_INTEGER + 1), '');
 });
 
 test('paid in full means the total; a part payment leaves the rest owed', () => {
@@ -124,6 +176,7 @@ test('an invoice needs a line, sane lines, and a settled paid split', () => {
 test('a draft survives a round trip, and a broken one restores nothing', () => {
   const draft: InvoiceDraft = {
     ...EMPTY_DRAFT,
+    requestId: 'req-123',
     supplierId: 's-1',
     documentRef: '442',
     purchaseDate: '2026-12-20',

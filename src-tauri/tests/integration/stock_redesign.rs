@@ -275,7 +275,7 @@ async fn a_purchase_invoice_is_atomic_and_reads_back_with_its_lines() {
     assert_eq!(sourced, 3);
 
     // The invoice reads back whole: header, balance and lines.
-    let invoices = inventory::list_purchase_invoices(&shop.pool, shop.tokens.as_ref(), 10)
+    let invoices = inventory::list_purchase_invoices(&shop.pool, shop.tokens.as_ref(), 10, 0)
         .await
         .expect("list invoices");
     assert_eq!(invoices.len(), 1);
@@ -633,7 +633,7 @@ async fn a_seller_is_refused_and_a_manager_without_pin_approval_is_refused() {
     assert_eq!(seller_create.code(), "PERMISSION_DENIED");
 
     let seller_invoices =
-        inventory::list_purchase_invoices(&shop.pool, shop.tokens.as_ref(), 10)
+        inventory::list_purchase_invoices(&shop.pool, shop.tokens.as_ref(), 10, 0)
             .await
             .expect_err("seller invoices");
     assert_eq!(seller_invoices.code(), "PERMISSION_DENIED");
@@ -873,4 +873,338 @@ async fn history_before_0060_keeps_its_figures_and_gains_its_merchants() {
         .execute(&upgraded)
         .await;
     assert!(rewrite.is_err(), "stock_movements must refuse updates after 0060");
+}
+
+#[tokio::test]
+async fn a_later_payment_settles_the_merchant_balance_and_overpayment_is_refused() {
+    let shop = shop().await;
+    let charger = product(&shop, "شاحن", Some(15_000)).await;
+    let merchant =
+        inventory::create_supplier(&shop.pool, shop.tokens.as_ref(), "النور", None, None)
+            .await
+            .expect("merchant");
+    let saved = inventory::receive_document(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        ReceiptKind::Supplier,
+        None,
+        Some(&merchant.id),
+        Some(4_000),
+        &ReceiptPaperwork::default(),
+        &[line(&charger, 10, 1_000)],
+    )
+    .await
+    .expect("delivery");
+    let invoice_id = saved.purchase_invoice_id.expect("invoice");
+    assert_eq!(saved.balance_minor, 6_000);
+
+    // Paying more than is owed is refused and writes nothing.
+    let over = inventory::record_supplier_payment(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &invoice_id,
+        6_001,
+        Some("cash"),
+        None,
+    )
+    .await
+    .expect_err("overpayment");
+    assert_eq!(over.code(), "PURCHASE_PAID_INVALID");
+    assert_eq!(
+        count(&shop.pool, "SELECT COUNT(*) FROM supplier_payments").await,
+        0
+    );
+
+    // A later payment moves the balance on the invoice and the merchant,
+    // with no drawer or shift anywhere in the story.
+    let after = inventory::record_supplier_payment(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &invoice_id,
+        2_500,
+        Some("vodafone_cash"),
+        Some("دفعة تانية"),
+    )
+    .await
+    .expect("later payment");
+    assert_eq!(after.paid_minor, 6_500);
+    assert_eq!(after.balance_minor, 3_500);
+    assert_eq!(after.payments.len(), 1);
+    assert_eq!(after.payments[0].method.as_deref(), Some("vodafone_cash"));
+
+    let settled = inventory::record_supplier_payment(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &invoice_id,
+        3_500,
+        None,
+        None,
+    )
+    .await
+    .expect("settling payment");
+    assert_eq!(settled.balance_minor, 0);
+    assert_eq!(settled.payments.len(), 2);
+
+    let list = inventory::list_suppliers(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("merchants");
+    assert_eq!(list[0].paid_minor, 10_000);
+    assert_eq!(list[0].balance_minor, 0);
+
+    // The original paid figure was never rewritten; payments are append-only.
+    let on_spot: i64 = sqlx::query_scalar("SELECT paid_minor FROM purchase_invoices")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("paid on the spot");
+    assert_eq!(on_spot, 4_000);
+    let rewrite = sqlx::query("UPDATE supplier_payments SET amount_minor = 1")
+        .execute(&shop.pool)
+        .await;
+    assert!(rewrite.is_err(), "supplier_payments must refuse updates");
+}
+
+#[tokio::test]
+async fn saving_the_same_receiving_draft_twice_receives_it_once() {
+    let shop = shop().await;
+    let charger = product(&shop, "شاحن", Some(15_000)).await;
+    let paperwork = ReceiptPaperwork {
+        request_id: Some("draft-req-1".to_string()),
+        ..Default::default()
+    };
+    let first = inventory::receive_document(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        ReceiptKind::Supplier,
+        None,
+        None,
+        Some(10_000),
+        &paperwork,
+        &[line(&charger, 10, 1_000)],
+    )
+    .await
+    .expect("first save");
+    // The crash-and-retry: same draft identity, same lines.
+    let retry = inventory::receive_document(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        ReceiptKind::Supplier,
+        None,
+        None,
+        Some(10_000),
+        &paperwork,
+        &[line(&charger, 10, 1_000)],
+    )
+    .await
+    .expect("retry save");
+    assert_eq!(retry.document_id, first.document_id);
+    assert_eq!(retry.purchase_invoice_id, first.purchase_invoice_id);
+    assert_eq!(retry.total_minor, first.total_minor);
+    assert_eq!(
+        count(&shop.pool, "SELECT COUNT(*) FROM purchase_invoices").await,
+        1
+    );
+    let on_hand: i64 =
+        sqlx::query_scalar("SELECT quantity FROM stock_levels WHERE product_id = ?1")
+            .bind(&charger)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("on hand");
+    assert_eq!(on_hand, 10, "the carton landed once, not twice");
+}
+
+#[tokio::test]
+async fn the_same_new_product_twice_on_one_invoice_is_one_product() {
+    let shop = shop().await;
+    let samsung = DEFAULT_BRANDS
+        .iter()
+        .find(|b| b.name == "Samsung")
+        .map(|b| b.brand_id().as_str())
+        .expect("Samsung brand");
+    let phones_cat = DEFAULT_CATEGORIES
+        .iter()
+        .find(|c| c.name == "موبايلات جديدة")
+        .map(|c| c.department_id().as_str())
+        .expect("phones category");
+    let new_phone = |quantity: i64| DocumentLine {
+        product_id: None,
+        new_item: None,
+        new_phone: Some(NewPhoneProduct {
+            category_id: phones_cat.to_string(),
+            brand_id: samsung.to_string(),
+            model: "Galaxy A16".to_string(),
+            device_type: "touch".to_string(),
+            storage_gb: Some(128),
+            ram_gb: Some(6),
+            sale_price_minor: Some(900_000),
+        }),
+        quantity,
+        unit_cost_minor: 700_000,
+        imeis: Vec::new(),
+    };
+    let new_item = |quantity: i64| DocumentLine {
+        product_id: None,
+        new_item: Some(NewCountedProduct {
+            name: "جراب  سيليكون".to_string(),
+            category_id: None,
+            sale_price_minor: Some(20_000),
+        }),
+        new_phone: None,
+        quantity,
+        unit_cost_minor: 5_000,
+        imeis: Vec::new(),
+    };
+    let saved = inventory::receive_document(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        ReceiptKind::Supplier,
+        None,
+        None,
+        Some(0),
+        &ReceiptPaperwork::default(),
+        &[new_phone(2), new_phone(3), new_item(5), new_item(10)],
+    )
+    .await
+    .expect("duplicate new lines save");
+    assert_eq!(saved.lines[0].0, saved.lines[1].0, "one phone model");
+    assert_eq!(saved.lines[2].0, saved.lines[3].0, "one accessory");
+    assert_eq!(
+        count(&shop.pool, "SELECT COUNT(*) FROM products").await,
+        2,
+        "no duplicate catalogue products"
+    );
+    let quantities: Vec<i64> =
+        sqlx::query_scalar("SELECT quantity FROM stock_levels ORDER BY quantity")
+            .fetch_all(&shop.pool)
+            .await
+            .expect("quantities");
+    assert_eq!(quantities, vec![5, 15]);
+}
+
+#[tokio::test]
+async fn the_owner_edit_is_one_commit_and_a_price_change_needs_the_pin() {
+    let shop = shop().await;
+    let charger = product(&shop, "شاحن", Some(15_000)).await;
+    let cable = product(&shop, "كابل", Some(5_000)).await;
+    // Give the cable a barcode the charger's edit will collide with.
+    let ctx = CatalogContext::new(shop.pool.clone(), shop.tokens.clone());
+    let session = session::resolve(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("session");
+    catalog::update(
+        &ctx,
+        &session,
+        mobile_shop_system_lib::domain::catalog::ProductId::from_uuid(
+            uuid::Uuid::parse_str(&cable).expect("cable id"),
+        ),
+        mobile_shop_system_lib::services::catalog::product::ProductPatch {
+            barcode: Some(Some("6221000000017".to_string())),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("cable barcode");
+    inventory::receive_document(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        ReceiptKind::Supplier,
+        None,
+        None,
+        Some(10_000),
+        &ReceiptPaperwork::default(),
+        &[line(&charger, 10, 1_000)],
+    )
+    .await
+    .expect("stock");
+
+    // A price-only edit with no PIN approval is refused: the price is an
+    // owner figure, not a descriptive one.
+    let unapproved = inventory::owner_edit_stock(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &charger,
+        &OwnerEditInput {
+            sale_price_minor: Some(18_000),
+            reason: "سعر جديد".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("price edit needs PIN");
+    assert_eq!(unapproved.code(), "OWNER_APPROVAL_REQUIRED");
+
+    // Quantity + price + a barcode that belongs to the cable: the whole
+    // form refuses, and nothing — not the quantity, not the price — moved.
+    owner_approves(&shop).await;
+    let refused = inventory::owner_edit_stock(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &charger,
+        &OwnerEditInput {
+            quantity: Some(12),
+            sale_price_minor: Some(18_000),
+            barcode: Some(Some("6221000000017".to_string())),
+            reason: "تعديل شامل".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect_err("barcode collision refuses the whole edit");
+    assert_eq!(refused.code(), "BARCODE_ALREADY_EXISTS");
+    let (quantity, price): (i64, Option<i64>) = sqlx::query_as(
+        "SELECT sl.quantity, p.sale_price_minor FROM stock_levels sl
+           JOIN products p ON p.id = sl.product_id WHERE sl.product_id = ?1",
+    )
+    .bind(&charger)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("unchanged figures");
+    assert_eq!(quantity, 10, "quantity rolled back with the barcode");
+    assert_eq!(price, Some(15_000), "price rolled back with the barcode");
+
+    // The same edit with a free barcode lands as one commit, name included.
+    owner_approves(&shop).await;
+    let outcome = inventory::owner_edit_stock(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &charger,
+        &OwnerEditInput {
+            quantity: Some(12),
+            sale_price_minor: Some(18_000),
+            name: Some("شاحن سريع".to_string()),
+            barcode: Some(Some("6221000000024".to_string())),
+            reason: "تعديل شامل".to_string(),
+            ..Default::default()
+        },
+    )
+    .await
+    .expect("atomic owner edit");
+    assert_eq!(outcome.quantity, 12);
+    assert_eq!(outcome.sale_price_minor, Some(18_000));
+    assert_eq!(outcome.name, "شاحن سريع");
+}
+
+#[tokio::test]
+async fn a_merchant_typed_with_double_spaces_is_the_same_merchant() {
+    let shop = shop().await;
+    let created = inventory::create_supplier(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "شركة  النور",
+        None,
+        None,
+    )
+    .await
+    .expect("create merchant");
+    assert_eq!(created.name, "شركة النور");
+    let again = inventory::create_supplier(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        " شركة النور ",
+        None,
+        None,
+    )
+    .await
+    .expect("same merchant");
+    assert_eq!(again.id, created.id);
+    assert_eq!(count(&shop.pool, "SELECT COUNT(*) FROM suppliers").await, 1);
 }

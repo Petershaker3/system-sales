@@ -24,6 +24,7 @@ import {
 } from '../api/inventory';
 import { posCatalog } from '../api/pos';
 import { withOwnerApproval } from '../shell/approval';
+import { useReauth } from '../shell/reauth';
 import SupplierPicker from '../screens/store/SupplierPicker.vue';
 import { listCategories } from '../api/categories';
 import type { CategoryEntry } from '../api/categories';
@@ -36,7 +37,14 @@ import {
   type ProductImage,
 } from '../api/images';
 import { approxKilobytes, shrinkImageFile } from '../screens/store/image';
-import { digitsOf, filterProducts } from '../screens/store/catalog-search';
+import {
+  CATALOG_SORT_LABELS,
+  digitsOf,
+  filterByCategory,
+  filterProducts,
+  sortProducts,
+  type CatalogSort,
+} from '../screens/store/catalog-search';
 import CameraScanButton from '../ui/CameraScanButton.vue';
 import Modal from '../ui/Modal.vue';
 import { toast } from '../ui/toast';
@@ -103,8 +111,11 @@ const formCategory = ref('');
 
 /** Quantity on hand by product, from the sales catalogue — one read, no N+1. */
 const onHandById = ref<ReadonlyMap<string, number>>(new Map());
-/** «ترتيب الأصناف»: by name, by quantity on the shelf, or by sale price. */
-const sortBy = ref<'name' | 'quantity' | 'price'>('name');
+/** «ترتيب المخزن»: name, newest, dearest, emptiest, or his own categories. */
+const sortBy = ref<CatalogSort>('name');
+const sortOptions = Object.entries(CATALOG_SORT_LABELS) as [CatalogSort, string][];
+/** «التصنيف»: '' = all, 'none' = unclassified, else a category id. */
+const categoryFilter = ref('');
 
 /**
  * The owner-edit half of the modal (`0060`): quantity, wholesale unit cost and
@@ -114,6 +125,18 @@ const sortBy = ref<'name' | 'quantity' | 'price'>('name');
  */
 const position = ref<StockPosition | null>(null);
 const positionProblem = ref('');
+/** The password gate for the cost figures, asked where the operator is. */
+const {
+  open: reauthOpen,
+  reason: reauthReason,
+  password: reauthPassword,
+  error: reauthError,
+  busy: reauthBusy,
+  run: runReauth,
+  confirm: confirmReauth,
+  cancel: cancelReauth,
+} = useReauth();
+const reauthSub = computed(() => `محتاجة كلمة مرور المدير: ${reauthReason.value}`);
 const formQuantity = ref('');
 const formUnitCost = ref('');
 const formSupplierId = ref<string | null>(null);
@@ -334,6 +357,13 @@ function startEdit(product: Product): void {
  * read can be refused (fresh password owed); that shuts the stock fields, it
  * does not shut the whole edit.
  */
+async function revealPosition(): Promise<void> {
+  const id = editingId.value;
+  if (id === null) return;
+  positionProblem.value = '';
+  await runReauth(() => loadPosition(id), 'عرض الكمية وسعر الجملة والتاجر');
+}
+
 async function loadPosition(productId: string): Promise<void> {
   try {
     const pos = await getPosition(productId);
@@ -372,10 +402,12 @@ async function submit(): Promise<void> {
     return;
   }
 
-  // What the owner-edit half (`0060`) would change. Only a real change spends
-  // the owner's PIN; renaming an item stays routine.
+  // What the owner-edit half (`0060`) would change. A sale-price change is
+  // an owner edit like quantity, cost and merchant — setting it, changing
+  // it or clearing it all spend the owner's PIN and carry a reason. Only a
+  // purely descriptive edit (name, type, barcode, category) stays routine.
   const pos = position.value;
-  const priceCleared = originalPriceMinor.value !== null && price === null;
+  const priceChanged = price !== originalPriceMinor.value;
   let quantity: number | null = null;
   let unitCostMinor: number | null = null;
   let quantityChanged = false;
@@ -395,54 +427,65 @@ async function submit(): Promise<void> {
     quantityChanged = quantity !== pos.quantity;
     costChanged = unitCostMinor !== null && unitCostMinor !== positionUnitCostMinor.value;
     supplierChanged = formSupplierId.value !== pos.supplierId;
-    if (
-      (quantityChanged || costChanged || supplierChanged || priceCleared) &&
-      formReason.value.trim() === ''
-    ) {
-      error.value = 'اكتب سبب التعديل: تغيير الكمية أو سعر الجملة أو التاجر لازم له سبب.';
-      return;
-    }
   }
-  if (priceCleared && pos === null) {
-    error.value = 'مسح سعر البيع محتاج قراءة المخزون الأول — جدّد كلمة السر وحاول تاني.';
+  const ownerEdit =
+    quantityChanged || costChanged || supplierChanged || priceChanged;
+  if (ownerEdit && pos === null) {
+    error.value =
+      'تغيير الكمية أو سعر الجملة أو سعر البيع أو التاجر محتاج قراءة المخزون الأول — جدّد كلمة السر وحاول تاني.';
     return;
   }
-  const stockEdit =
-    pos !== null && (quantityChanged || costChanged || supplierChanged || priceCleared);
+  if (ownerEdit && formReason.value.trim() === '') {
+    error.value =
+      'اكتب سبب التعديل: تغيير الكمية أو سعر الجملة أو سعر البيع أو التاجر لازم له سبب.';
+    return;
+  }
 
+  const barcode = formBarcode.value.trim() === '' ? null : formBarcode.value.trim();
+  const categoryId = formCategory.value === '' ? null : formCategory.value;
   busy.value = true;
   try {
-    if (stockEdit) {
-      // Sensitive: one owner PIN, collected exactly as opening stock does.
-      // It runs first — backing out of the PIN saves nothing at all, rather
-      // than half an edit with the name changed and the quantity not.
+    if (ownerEdit) {
+      // ONE save: descriptive fields ride in the same backend transaction
+      // as quantity, cost, price and merchant, PIN spent inside it. A
+      // refused barcode rolls the money back with the name.
       const outcome = await withOwnerApproval(
         () =>
           ownerEditStock(productId, {
             quantity: quantityChanged ? quantity : null,
             unitCostMinor: costChanged ? unitCostMinor : null,
-            salePriceMinor: price,
-            clearSalePrice: price === null,
+            salePriceMinor: priceChanged ? price : null,
+            clearSalePrice: priceChanged && price === null,
             supplierId: supplierChanged ? formSupplierId.value : null,
             clearSupplier: supplierChanged && formSupplierId.value === null,
             reason: formReason.value.trim(),
+            name: formName.value,
+            disposition: formDisposition.value,
+            barcode,
+            clearBarcode: barcode === null,
+            categoryId,
+            clearCategory: categoryId === null,
           }),
         `تعديل مخزون «${formName.value}»`
       );
       if (outcome.status === 'cancelled') return;
+      error.value = '';
+      const savedName = outcome.value.name;
+      resetForm();
+      toast(`اتحفظ تعديل «${savedName}»`, 'ok');
+    } else {
+      const updated = await api.updateProduct(productId, {
+        name: formName.value,
+        disposition: formDisposition.value,
+        barcode,
+        clearBarcode: barcode === null,
+        categoryId,
+        clearCategory: categoryId === null,
+      });
+      error.value = '';
+      resetForm();
+      toast(`اتحفظ تعديل «${updated.name}»`, 'ok');
     }
-    const updated = await api.updateProduct(productId, {
-      name: formName.value,
-      disposition: formDisposition.value,
-      barcode: formBarcode.value.trim() === '' ? null : formBarcode.value.trim(),
-      // The owner edit already wrote the price when it ran.
-      ...(stockEdit ? {} : { salePriceMinor: price }),
-    });
-    const chosen = formCategory.value === '' ? null : formCategory.value;
-    if (updated.categoryId !== chosen) await api.setProductCategory(updated.id, chosen);
-    error.value = '';
-    resetForm();
-    toast(`اتحفظ تعديل «${updated.name}»`, 'ok');
     emit('changed');
     await load();
   } catch (err) {
@@ -473,24 +516,20 @@ async function toggleArchive(product: Product): Promise<void> {
  * (باركود صنف مش في القائمة الحالية، أو صنف مؤرشف).
  */
 const shownProducts = computed(() => {
-  const filtered = filterProducts(products.value, search.value, serialsByProduct.value);
-  const sorted = [...filtered];
-  if (sortBy.value === 'quantity') {
-    sorted.sort(
-      (a, b) =>
-        (onHandById.value.get(b.id) ?? 0) - (onHandById.value.get(a.id) ?? 0) ||
-        a.name.localeCompare(b.name, 'ar')
-    );
-  } else if (sortBy.value === 'price') {
-    sorted.sort(
-      (a, b) =>
-        (b.salePriceMinor ?? -1) - (a.salePriceMinor ?? -1) ||
-        a.name.localeCompare(b.name, 'ar')
-    );
-  } else {
-    sorted.sort((a, b) => a.name.localeCompare(b.name, 'ar'));
-  }
-  return sorted;
+  const searched = filterProducts(products.value, search.value, serialsByProduct.value);
+  const filtered = filterByCategory(searched, categoryFilter.value, categories.value);
+  return sortProducts(filtered, sortBy.value, onHandById.value, categoryLabel);
+});
+
+/** What the list is doing right now, said out loud above it. */
+const sortAnnouncement = computed(() => {
+  const category =
+    categoryFilter.value === ''
+      ? ''
+      : categoryFilter.value === 'none'
+        ? ' · من غير تصنيف بس'
+        : ` · تصنيف ${categoryOptions.value.find((c) => c.id === categoryFilter.value)?.label ?? ''} بس`;
+  return `الترتيب الحالي: ${CATALOG_SORT_LABELS[sortBy.value]}${category} · ${shownProducts.value.length} صنف`;
 });
 
 /**
@@ -583,15 +622,35 @@ onMounted(() => {
       <CameraScanButton :compact="true" data-catalog-search-scan @scan="onSearchScan" />
       <button type="submit" :disabled="busy" data-catalog-search-go>بحث</button>
       <button type="button" data-catalog-search-clear @click="clearSearch">مسح</button>
-      <label class="sort-label" title="ترتيب قائمة الأصناف">
-        ترتيب:
-        <select v-model="sortBy" data-catalog-sort aria-label="ترتيب الأصناف">
-          <option value="name">بالاسم</option>
-          <option value="quantity">بالكمية</option>
-          <option value="price">بسعر البيع</option>
+    </form>
+
+    <!-- ترتيب المخزن وفلترته: شرائح واضحة بضغطة واحدة، والترتيب الحالي معلن -->
+    <div class="sort-bar" data-catalog-sort-bar>
+      <span class="sort-label">رتّب المخزن:</span>
+      <div class="chips" role="group" aria-label="ترتيب المخزن">
+        <button
+          v-for="[value, label] in sortOptions"
+          :key="value"
+          type="button"
+          class="chip"
+          :class="{ on: sortBy === value }"
+          :aria-pressed="sortBy === value"
+          :data-catalog-sort="value"
+          @click="sortBy = value"
+        >
+          {{ label }}
+        </button>
+      </div>
+      <label class="sort-label">
+        التصنيف:
+        <select v-model="categoryFilter" data-catalog-category-filter aria-label="فلترة حسب التصنيف">
+          <option value="">الكل</option>
+          <option v-for="cat in categoryOptions" :key="cat.id" :value="cat.id">{{ cat.label }}</option>
+          <option value="none">من غير تصنيف</option>
         </select>
       </label>
-    </form>
+    </div>
+    <p class="hint" aria-live="polite" data-catalog-sort-announce>{{ sortAnnouncement }}</p>
     <p v-if="search.trim() !== ''" class="hint" data-catalog-search-count>
       {{ shownProducts.length === 0 ? 'مفيش نتايج مطابقة.' : `${shownProducts.length} من ${products.length}` }}
     </p>
@@ -619,7 +678,7 @@ onMounted(() => {
         <fieldset class="field choice-field stock-edit" data-edit-stock>
           <legend>
             المخزون
-            <span title="الكمية هي الرقم المعتمد في المخزن. تغييرها أو سعر الجملة أو التاجر بيحتاج موافقة المالك بالـPIN وسبب مكتوب.">ⓘ</span>
+            <span title="الكمية هي الرقم المعتمد في المخزن. تغييرها أو سعر الجملة أو سعر البيع أو التاجر بيحتاج موافقة المالك بالـPIN وسبب مكتوب.">ⓘ</span>
           </legend>
           <template v-if="position !== null">
             <p class="hint" data-edit-position>
@@ -647,7 +706,7 @@ onMounted(() => {
               />
             </div>
             <label class="field">
-              <span>سبب التعديل (إجباري لو غيّرت الكمية أو سعر الجملة أو التاجر)</span>
+              <span>سبب التعديل (إجباري لو غيّرت الكمية أو سعر الجملة أو سعر البيع أو التاجر)</span>
               <input
                 v-model="formReason"
                 autocomplete="off"
@@ -658,6 +717,9 @@ onMounted(() => {
           </template>
           <p v-else-if="positionProblem !== ''" class="hint" data-edit-position-problem>
             الكمية وسعر الجملة والتاجر مش ظاهرين: {{ positionProblem }}
+            <button type="button" class="btn ghost sm" data-edit-reveal @click="revealPosition">
+              أكّد كلمة السر واعرضهم
+            </button>
           </p>
           <p v-else class="hint">بنقرأ الكمية وسعر الجملة…</p>
         </fieldset>
@@ -832,6 +894,31 @@ onMounted(() => {
 
     <p v-if="error" class="error" role="alert">{{ error }}</p>
   </section>
+
+    <!-- The password the backend demands, asked for where the operator is. -->
+    <Modal v-if="reauthOpen" title="تأكيد الهوية" :sub="reauthSub" size="sm" @close="cancelReauth">
+      <form class="stack" @submit.prevent="confirmReauth">
+        <div class="field">
+          <label for="catalog-reauth-password">كلمة مرور المدير</label>
+          <input
+            id="catalog-reauth-password"
+            v-model="reauthPassword"
+            type="password"
+            autocomplete="current-password"
+            data-autofocus
+          />
+        </div>
+        <div class="err-msg" role="alert">{{ reauthError }}</div>
+      </form>
+      <template #foot>
+        <button type="button" class="btn primary" :disabled="reauthBusy" @click="confirmReauth">
+          تأكيد
+        </button>
+        <button type="button" class="btn ghost" :disabled="reauthBusy" @click="cancelReauth">
+          إلغاء
+        </button>
+      </template>
+    </Modal>
 </template>
 
 <style scoped>
@@ -900,6 +987,13 @@ onMounted(() => {
   font-weight: 600;
   color: var(--text-2);
   white-space: nowrap;
+}
+.sort-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 10px;
 }
 .sort-label select {
   min-height: 36px;

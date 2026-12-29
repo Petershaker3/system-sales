@@ -129,6 +129,9 @@ pub const STOCK_OWNER_EDITED: &str = "stock_owner_edited";
 /// A merchant joined the quick list (`0060`), by name or from a delivery.
 /// Detail carries the merchant id, never contact data.
 pub const SUPPLIER_CREATED: &str = "supplier_created";
+/// A later payment against a purchase invoice (`0061`). Detail carries the
+/// invoice, the amount and the balance left — money that moved, attributed.
+pub const SUPPLIER_PAYMENT_RECORDED: &str = "supplier_payment_recorded";
 /// A phone's descriptive metadata changed while it remained in stock. The cost
 /// and quantity are never edited by this event.
 pub const STOCK_UNIT_DETAILS_UPDATED: &str = "stock_unit_details_updated";
