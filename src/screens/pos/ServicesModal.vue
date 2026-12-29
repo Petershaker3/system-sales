@@ -13,11 +13,12 @@ import {
   type WalletSummary,
 } from '../../api/wallet';
 import {
+  bindFrozenOpRequest,
   BILL_TYPES,
+  CHANGED_AFTER_FAILURE_WARNING,
   computeTieredFeeMinor,
   drawerCashDeltaForCustomerOp,
   feeTierForAmount,
-  newRequestId,
   parseFeeTiers,
   RECHARGE_CARD_VALUES,
   readLastWalletDirection,
@@ -26,12 +27,17 @@ import {
   resolveWalletPeriodBounds,
   TELECOM_OPERATORS,
   walletBalanceAfterCustomerOp,
+  walletOpSnapshot,
+  walletOpSnapshotsEqual,
+  walletReceiptFromServerOp,
+  type FrozenOpRequest,
   type WalletDirection,
+  type WalletOpSnapshot,
 } from '../wallets/wallets';
 import { buildWhatsAppUrl, normalizeEgyptianPhone } from './receipt';
 import { openChatUrl } from '../../ui/external';
 import { appearance } from '../../ui/appearance';
-import { fmtDate, fmtTime, money, moneyInputValue, moneyUnitWord, num, parseMoney } from '../../ui/format';
+import { money, moneyInputValue, moneyUnitWord, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import type { IconName } from '../../ui/icons';
 import Modal from '../../ui/Modal.vue';
@@ -81,15 +87,16 @@ const svcFeeText = ref('');
 const svcFeeTouched = ref(false);
 const svcNoteText = ref('');
 const svcCustomerText = ref('');
-// Idempotency: one request id per form attempt, reused verbatim on retry
-// (double tap / flaky save), dropped only after success or when the modal closes.
-const walletRequestId = ref<string | null>(null);
-const cardRequestId = ref<string | null>(null);
-const billRequestId = ref<string | null>(null);
-function ensureRequestId(slot: { value: string | null }): string {
-  slot.value ??= newRequestId();
-  return slot.value;
-}
+// Idempotency: the request id is bound to the FROZEN snapshot of the payload
+// that was sent. An unchanged retry reuses id + snapshot verbatim; changing
+// any field after a failure mints a fresh id (with a duplicate warning),
+// never the old id carrying new numbers. Dropped only after success.
+const walletFrozen = ref<FrozenOpRequest | null>(null);
+const cardFrozen = ref<FrozenOpRequest | null>(null);
+const billFrozen = ref<FrozenOpRequest | null>(null);
+const walletFailed = ref(false);
+const cardFailed = ref(false);
+const billFailed = ref(false);
 // After a wallet op with a customer number: the receipt waits here instead of
 // the modal closing, so WhatsApp is one tap and «تمام» is the other.
 const receiptPanel = ref<{ number: string; url: string; text: string } | null>(null);
@@ -295,6 +302,63 @@ const resolvedBillFeeMinor = computed<number | null>(() =>
   )
 );
 
+function currentWalletSnapshot(): WalletOpSnapshot {
+  const customerRaw = svcCustomerText.value.trim();
+  return walletOpSnapshot({
+    walletId: selectedWallet.value?.wallet.id ?? null,
+    kind: walletType.value,
+    amountMinor: svcAmtMinor.value,
+    feeMinor: resolvedWalletFeeMinor.value ?? -1,
+    note: svcNoteText.value.trim() || null,
+    customerNumber: customerRaw
+      ? normalizeEgyptianPhone(customerRaw) || customerRaw
+      : null,
+  });
+}
+function currentCardSnapshot(): WalletOpSnapshot {
+  const op =
+    TELECOM_OPERATORS.find((o) => o.id === cardOpId.value) ??
+    TELECOM_OPERATORS[0];
+  return walletOpSnapshot({
+    kind: 'card',
+    serviceType: `كارت شحن ${op.name} ${money(cardAmtMinor.value)}`,
+    reference: op.id,
+    amountMinor: cardAmtMinor.value,
+    feeMinor: resolvedCardFeeMinor.value ?? -1,
+    note: cardNoteText.value.trim() || null,
+  });
+}
+function currentBillSnapshot(): WalletOpSnapshot {
+  const bt =
+    BILL_TYPES.find((b) => b.id === billTypeId.value) ?? BILL_TYPES[0];
+  return walletOpSnapshot({
+    kind: 'bill',
+    serviceType: bt.id,
+    reference: billAcctText.value.trim() || null,
+    amountMinor: billAmtMinor.value,
+    feeMinor: resolvedBillFeeMinor.value ?? -1,
+    note: bt.name,
+  });
+}
+const walletChangedAfterFailure = computed<boolean>(
+  () =>
+    walletFailed.value &&
+    walletFrozen.value !== null &&
+    !walletOpSnapshotsEqual(walletFrozen.value.snapshot, currentWalletSnapshot())
+);
+const cardChangedAfterFailure = computed<boolean>(
+  () =>
+    cardFailed.value &&
+    cardFrozen.value !== null &&
+    !walletOpSnapshotsEqual(cardFrozen.value.snapshot, currentCardSnapshot())
+);
+const billChangedAfterFailure = computed<boolean>(
+  () =>
+    billFailed.value &&
+    billFrozen.value !== null &&
+    !walletOpSnapshotsEqual(billFrozen.value.snapshot, currentBillSnapshot())
+);
+
 async function loadWallets(): Promise<void> {
   loading.value = true;
   try {
@@ -358,47 +422,56 @@ async function submitWalletOp(): Promise<void> {
     return;
   }
 
+  const bound = bindFrozenOpRequest(walletFrozen.value, currentWalletSnapshot());
+  if (bound.changed && walletFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  walletFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    const customerRaw = svcCustomerText.value.trim();
-    const customerNumber = customerRaw
-      ? normalizeEgyptianPhone(customerRaw) || customerRaw
-      : null;
     const op = await recordWalletOp(
-      w.wallet.id,
-      walletType.value,
-      svcAmtMinor.value,
-      feeMinor,
-      svcNoteText.value.trim() || null,
-      customerNumber,
-      ensureRequestId(walletRequestId)
+      snap.walletId as string,
+      snap.kind as WalletDirection,
+      snap.amountMinor,
+      snap.feeMinor,
+      snap.note,
+      snap.customerNumber,
+      bound.request.requestId
     );
-    walletRequestId.value = null;
-    rememberWalletDirection(walletType.value);
+    walletFrozen.value = null;
+    walletFailed.value = false;
+    if (op.kind === 'deposit' || op.kind === 'withdraw') {
+      rememberWalletDirection(op.kind);
+    }
+    // Success + receipt speak about the SERVER op that actually saved, never
+    // the current form: on a recovered retry the two can differ.
+    const serverWalletName =
+      wallets.value.find((x) => x.wallet.id === op.walletId)?.wallet.name ??
+      op.walletId ??
+      w.wallet.name;
+    const kindLabel = op.kind === 'deposit' ? 'إيداع' : 'سحب';
     toast(
       props.isManager
-        ? `اتسجّلت عملية المحفظة، رصيد ${w.wallet.name}: ${money(afterBalanceMinor.value)}`
+        ? `اتسجّلت عملية ${kindLabel} محفظة ${serverWalletName}: ${money(Math.abs(op.amountMinor))}` +
+            (op.feeMinor > 0 ? `، العمولة ${money(op.feeMinor)}` : '')
         : 'اتسجّلت عملية المحفظة',
       'ok'
     );
     emit('recorded');
-    const waNumber = normalizeEgyptianPhone(customerNumber);
-    if (waNumber) {
-      const kindLabel = walletType.value === 'deposit' ? 'إيداع' : 'سحب';
-      const when = new Date(op.createdAt || Date.now());
-      const text = [
-        appearance.shopName,
-        `${kindLabel} محفظة ${w.wallet.name}: ${money(svcAmtMinor.value)}`,
-        feeMinor > 0 ? `العمولة: ${money(feeMinor)}` : '',
-        `${fmtDate(when)} ${fmtTime(when)}`,
-      ]
-        .filter(Boolean)
-        .join('\n');
-      receiptPanel.value = { number: waNumber, url: buildWhatsAppUrl(waNumber, text), text };
+    const receipt = walletReceiptFromServerOp(op, serverWalletName, appearance.shopName);
+    const waNumber = normalizeEgyptianPhone(receipt?.number);
+    if (receipt && waNumber) {
+      receiptPanel.value = {
+        number: waNumber,
+        url: buildWhatsAppUrl(waNumber, receipt.text),
+        text: receipt.text,
+      };
     } else {
       emit('close');
     }
   } catch (err) {
+    walletFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -424,29 +497,33 @@ async function submitCardOp(): Promise<void> {
     cardFeeInput.value?.focus();
     return;
   }
-  const op =
-    TELECOM_OPERATORS.find((o) => o.id === cardOpId.value) ??
-    TELECOM_OPERATORS[0];
-
+  const bound = bindFrozenOpRequest(cardFrozen.value, currentCardSnapshot());
+  if (bound.changed && cardFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  cardFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await recordServiceOp(
+    const op = await recordServiceOp(
       'card',
-      `كارت شحن ${op.name} ${money(cardAmtMinor.value)}`,
-      op.id,
-      cardAmtMinor.value,
-      feeMinor,
-      cardNoteText.value.trim() || null,
-      ensureRequestId(cardRequestId)
+      snap.serviceType as string,
+      snap.reference,
+      snap.amountMinor,
+      snap.feeMinor,
+      snap.note,
+      bound.request.requestId
     );
-    cardRequestId.value = null;
+    cardFrozen.value = null;
+    cardFailed.value = false;
     toast(
-      `اتسجّل كارت شحن ${op.name} (${money(cardAmtMinor.value + feeMinor)})`,
+      `اتسجّل ${op.serviceType ?? 'كارت شحن'} (${money(op.amountMinor + op.feeMinor)})`,
       'ok'
     );
     emit('recorded');
     emit('close');
   } catch (err) {
+    cardFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -465,28 +542,33 @@ async function submitBillOp(): Promise<void> {
     billFeeInput.value?.focus();
     return;
   }
-  const bt =
-    BILL_TYPES.find((b) => b.id === billTypeId.value) ?? BILL_TYPES[0];
-
+  const bound = bindFrozenOpRequest(billFrozen.value, currentBillSnapshot());
+  if (bound.changed && billFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  billFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await recordServiceOp(
+    const op = await recordServiceOp(
       'bill',
-      bt.id,
-      billAcctText.value.trim() || null,
-      billAmtMinor.value,
-      feeMinor,
-      bt.name,
-      ensureRequestId(billRequestId)
+      snap.serviceType as string,
+      snap.reference,
+      snap.amountMinor,
+      snap.feeMinor,
+      snap.note,
+      bound.request.requestId
     );
-    billRequestId.value = null;
+    billFrozen.value = null;
+    billFailed.value = false;
     toast(
-      `اتسجّل دفع فاتورة ${bt.name} (${money(billAmtMinor.value + feeMinor)})`,
+      `اتسجّل دفع فاتورة ${op.note ?? op.serviceType ?? ''} (${money(op.amountMinor + op.feeMinor)})`,
       'ok'
     );
     emit('recorded');
     emit('close');
   } catch (err) {
+    billFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -672,6 +754,15 @@ async function submitBillOp(): Promise<void> {
           </div>
 
           <div
+            v-if="walletChangedAfterFailure"
+            class="note warn"
+            style="margin-top: 10px"
+            data-svc-changed-warning
+          >
+            <Icon name="triangle-alert" />
+            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+          </div>
+          <div
             class="due-box"
             style="margin-top: 12px; justify-content: space-between"
             data-svc-due-box
@@ -840,6 +931,15 @@ async function submitBillOp(): Promise<void> {
             />
           </div>
 
+          <div
+            v-if="cardChangedAfterFailure"
+            class="note warn"
+            style="margin-top: 10px"
+            data-svc-changed-warning
+          >
+            <Icon name="triangle-alert" />
+            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+          </div>
           <div class="due-box" style="margin-top: 12px">
             <small>تحصّل من العميل كاش</small>
             <b class="num" data-svc-card-total>
@@ -918,6 +1018,15 @@ async function submitBillOp(): Promise<void> {
               placeholder="لو محتاج تفكّر نفسك"
               data-svc-bill-acct
             />
+          </div>
+          <div
+            v-if="billChangedAfterFailure"
+            class="note warn"
+            style="margin-top: 10px"
+            data-svc-changed-warning
+          >
+            <Icon name="triangle-alert" />
+            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
           </div>
           <div class="due-box" style="margin-top: 12px">
             <small>تحصّل من العميل</small>

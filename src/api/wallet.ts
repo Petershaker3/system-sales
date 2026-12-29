@@ -156,6 +156,36 @@ export function walletsOverview(
   });
 }
 
+/** One commission value's use over a period, aggregated by the backend. */
+export interface WalletFeeStat {
+  readonly feeMinor: number;
+  readonly count: number;
+  readonly totalFeeMinor: number;
+  readonly totalAmountMinor: number;
+  /** Effective rate actually charged, percent of the amounts those fees rode on. */
+  readonly effectivePct: number;
+}
+
+/**
+ * The commissions charged most often in the period (non-voided, fee > 0), top
+ * `limit` by count, for one wallet or all (`walletId: null`). Aggregated over
+ * the whole period by the backend — not over the page of ops the screen loaded.
+ * A seller gets `[]`: fees are the manager's numbers.
+ */
+export function walletFeeStats(
+  periodFromMs: number,
+  periodToMs: number,
+  walletId: string | null = null,
+  limit = 3
+): Promise<WalletFeeStat[]> {
+  return invoke<WalletFeeStat[]>('wallet_fee_stats', {
+    periodFromMs,
+    periodToMs,
+    walletId,
+    limit,
+  });
+}
+
 export function recordWalletOp(
   walletId: string,
   kind: 'deposit' | 'withdraw',

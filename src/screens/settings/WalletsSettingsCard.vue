@@ -17,6 +17,7 @@ import {
 import {
   formatFeeTiers,
   parseFeeTiers,
+  validateFeeTiers,
   resolveWalletPeriodBounds,
   WALLET_PAY_OPTIONS,
   WALLET_PRESETS,
@@ -77,19 +78,24 @@ function addTierRow(): void {
 function removeTierRow(i: number): void {
   tierRows.value.splice(i, 1);
 }
+const tierError = ref<string | null>(null);
 async function saveFeeTiers(): Promise<void> {
-  const tiers: FeeTier[] = [];
-  for (const r of tierRows.value) {
-    const pct = Number(r.pct);
-    const minEgp = Number(r.min);
-    const upToEgp = r.upTo.trim() === '*' ? null : Number(r.upTo);
-    if (!Number.isFinite(pct) || pct < 0 || pct > 20 || !Number.isFinite(minEgp) || minEgp < 0 ||
-        (upToEgp !== null && (!Number.isFinite(upToEgp) || upToEgp <= 0))) {
-      toast('فيه شريحة عمولة مكتوبة غلط، راجع الأرقام', 'err');
-      return;
-    }
-    tiers.push({ upToEgp, pct, minEgp });
+  const numOrNaN = (raw: string): number =>
+    raw.trim() === '' ? Number.NaN : Number(raw);
+  const tiers: FeeTier[] = tierRows.value.map((r) => ({
+    upToEgp: r.upTo.trim() === '*' ? null : numOrNaN(r.upTo),
+    pct: numOrNaN(r.pct),
+    minEgp: numOrNaN(r.min),
+  }));
+  // Order is part of the meaning: out-of-order/duplicate ceilings or «*» in
+  // the middle are refused here, naming the row, and nothing is saved.
+  const validation = validateFeeTiers(tiers);
+  if (!validation.ok) {
+    tierError.value = validation.message;
+    toast(validation.message, 'err');
+    return;
   }
+  tierError.value = null;
   try {
     await setAppearance({ serviceFeeTiers: formatFeeTiers(tiers) });
     loadTierRows();
@@ -829,6 +835,10 @@ async function saveAutoFeeSettings(): Promise<void> {
             </button>
           </div>
         </div>
+      </div>
+      <div v-if="tierError" class="note danger" style="margin-top: 10px" data-fee-tiers-error>
+        <Icon name="triangle-alert" />
+        <span>{{ tierError }} — الشرائح ما اتحفظتش.</span>
       </div>
       <div class="row" style="gap: 8px; margin-top: 10px">
         <button type="button" class="btn primary" data-fee-settings-save @click="saveAutoFeeSettings">

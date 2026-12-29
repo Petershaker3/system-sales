@@ -4,13 +4,17 @@ import { test } from 'node:test';
 import { setBusinessDayStartHour } from '../sales/analytics.ts';
 import type { WalletOp } from '../../api/wallet.ts';
 import {
+  bindFrozenOpRequest,
   computeAutoWalletFeeMinor,
   computeTieredFeeMinor,
   feeTierForAmount,
   filterWalletOps,
   formatFeeTiers,
-  mostUsedCommissions,
   parseFeeTiers,
+  validateFeeTiers,
+  walletOpSnapshot,
+  walletOpSnapshotsEqual,
+  walletReceiptFromServerOp,
   parseLastWalletDirection,
   readLastWalletDirection,
   rememberWalletDirection,
@@ -121,6 +125,8 @@ test('fee tiers: empty keeps single rule, boundary 500, above, min floor', () =>
   // Boundary: exactly 500 EGP stays in the first tier (1% = 5 EGP).
   assert.equal(feeTierForAmount(50_000, tiers)?.pct, 1);
   assert.equal(computeTieredFeeMinor(50_000, tiers, 9, 9_900), 500);
+  // One piastre above the ceiling falls in the next tier.
+  assert.equal(feeTierForAmount(50_001, tiers)?.pct, 2);
   // Above 500: open tier 2%, min 10 EGP. 501 EGP -> 10.02 EGP.
   assert.equal(feeTierForAmount(50_100, tiers)?.pct, 2);
   assert.equal(computeTieredFeeMinor(50_100, tiers, 9, 9_900), 1_002);
@@ -136,23 +142,102 @@ function fakeOp(patch: Partial<WalletOp>): WalletOp {
   };
 }
 
-test('mostUsedCommissions ranks by count with totals and effective pct', () => {
-  const ops = [
-    fakeOp({ feeMinor: 500, amountMinor: 50_000 }),
-    fakeOp({ feeMinor: 500, amountMinor: 50_000 }),
-    fakeOp({ feeMinor: 500, amountMinor: 100_000 }),
-    fakeOp({ feeMinor: 1_000, amountMinor: 100_000 }),
-    fakeOp({ feeMinor: 1_000, amountMinor: 100_000 }),
-    fakeOp({ feeMinor: 0 }),
-    fakeOp({ feeMinor: 2_000, voidedAt: 1 }),
-  ];
-  const top = mostUsedCommissions(ops);
-  assert.equal(top.length, 2);
-  assert.equal(top[0]?.feeMinor, 500);
-  assert.equal(top[0]?.count, 3);
-  assert.equal(top[0]?.totalFeeMinor, 1_500);
-  assert.equal(top[0]?.effectivePct, 0.75);
-  assert.equal(top[1]?.feeMinor, 1_000);
+test('validateFeeTiers: ascending ceilings, * only last, no duplicates, sane pct/min', () => {
+  assert.deepEqual(validateFeeTiers([]), { ok: true });
+  assert.equal(validateFeeTiers(parseFeeTiers('500:1:5,1000:1.5:7,*:2:10')).ok, true);
+  const outOfOrder = validateFeeTiers([
+    { upToEgp: 1000, pct: 1, minEgp: 5 },
+    { upToEgp: 500, pct: 2, minEgp: 10 },
+  ]);
+  assert.equal(outOfOrder.ok, false);
+  if (!outOfOrder.ok) {
+    assert.equal(outOfOrder.row, 2);
+    assert.match(outOfOrder.message, /الشريحة رقم 2/);
+  }
+  const starMiddle = validateFeeTiers([
+    { upToEgp: null, pct: 1, minEgp: 5 },
+    { upToEgp: 500, pct: 2, minEgp: 10 },
+  ]);
+  assert.equal(starMiddle.ok, false);
+  if (!starMiddle.ok) assert.equal(starMiddle.row, 1);
+  const duplicate = validateFeeTiers([
+    { upToEgp: 500, pct: 1, minEgp: 5 },
+    { upToEgp: 500, pct: 2, minEgp: 10 },
+  ]);
+  assert.equal(duplicate.ok, false);
+  if (!duplicate.ok) assert.match(duplicate.message, /مكرر/);
+  assert.equal(validateFeeTiers([{ upToEgp: 500, pct: 21, minEgp: 5 }]).ok, false);
+  assert.equal(validateFeeTiers([{ upToEgp: 500, pct: Number.NaN, minEgp: 5 }]).ok, false);
+  assert.equal(validateFeeTiers([{ upToEgp: 500, pct: 1, minEgp: -1 }]).ok, false);
+  assert.equal(validateFeeTiers([{ upToEgp: 0, pct: 1, minEgp: 5 }]).ok, false);
+});
+
+test('parseFeeTiers rejects an invalid set whole instead of repairing it', () => {
+  // Out of order, * in the middle, duplicate ceilings, a malformed row, an
+  // out-of-range pct: all fall back to the single rule, never a sorted subset.
+  assert.deepEqual(parseFeeTiers('1000:1:5,500:2:10'), []);
+  assert.deepEqual(parseFeeTiers('*:1:5,500:2:10'), []);
+  assert.deepEqual(parseFeeTiers('500:1:5,500:2:10'), []);
+  assert.deepEqual(parseFeeTiers('500:1:5,garbage,*:2:10'), []);
+  assert.deepEqual(parseFeeTiers('500:99:5,*:2:10'), []);
+  assert.deepEqual(parseFeeTiers('500::5'), []);
+});
+
+test('frozen request: unchanged retry reuses id + snapshot, any change mints a new id', () => {
+  let seq = 0;
+  const makeId = () => `id-${++seq}`;
+  const snap = walletOpSnapshot({
+    walletId: 'vf', kind: 'deposit', amountMinor: 100_000, feeMinor: 1_000,
+    customerNumber: '01001234567', note: null,
+  });
+  const first = bindFrozenOpRequest(null, snap, makeId);
+  assert.equal(first.reused, false);
+  assert.equal(first.changed, false);
+  // Retry with an equal (but distinct) snapshot: same id, same frozen payload.
+  const retry = bindFrozenOpRequest(first.request, walletOpSnapshot({ ...snap }), makeId);
+  assert.equal(retry.reused, true);
+  assert.equal(retry.changed, false);
+  assert.equal(retry.request.requestId, first.request.requestId);
+  assert.equal(retry.request.snapshot, first.request.snapshot);
+  // Changing amount / wallet / kind / fee / customer after a failure: new id.
+  for (const patch of [
+    { amountMinor: 200_000 },
+    { walletId: 'et' },
+    { kind: 'withdraw' },
+    { feeMinor: 2_000 },
+    { customerNumber: '01007654321' },
+    { note: 'اتغيّرت' },
+  ]) {
+    const changed = bindFrozenOpRequest(
+      first.request,
+      walletOpSnapshot({ ...snap, ...patch }),
+      makeId
+    );
+    assert.equal(changed.reused, false, JSON.stringify(patch));
+    assert.equal(changed.changed, true, JSON.stringify(patch));
+    assert.notEqual(changed.request.requestId, first.request.requestId);
+  }
+  assert.equal(walletOpSnapshotsEqual(snap, walletOpSnapshot({ ...snap })), true);
+  assert.equal(
+    walletOpSnapshotsEqual(snap, walletOpSnapshot({ ...snap, amountMinor: 1 })),
+    false
+  );
+});
+
+test('receipt is built from the server op, not the current form', () => {
+  // The saved op (recovered on retry) differs from whatever the form now shows.
+  const serverOp = fakeOp({
+    walletId: 'et', kind: 'withdraw', amountMinor: 70_000, feeMinor: 700,
+    customerNumber: '01001234567', createdAt: new Date(2026, 10, 5, 14, 30).getTime(),
+  });
+  const receipt = walletReceiptFromServerOp(serverOp, 'اتصالات كاش', 'محل النور');
+  assert.equal(receipt?.number, '01001234567');
+  assert.match(receipt?.text ?? '', /سحب محفظة اتصالات كاش: 700 ج\.م/);
+  assert.match(receipt?.text ?? '', /العمولة: 7 ج\.م/);
+  assert.equal(
+    walletReceiptFromServerOp(fakeOp({ customerNumber: null }), 'فودافون كاش', 'محل'),
+    null
+  );
 });
 
 test('filterWalletOps searches number, amount, note, reference', () => {

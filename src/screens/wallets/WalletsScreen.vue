@@ -11,24 +11,30 @@ import {
   reconcileWallet,
   recordWalletMovement,
   voidWalletOp,
+  walletFeeStats,
   walletsOverview,
+  type WalletFeeStat,
   type WalletOp,
   type WalletSummary,
   type WalletVia,
 } from '../../api/wallet';
 import ServicesModal from '../pos/ServicesModal.vue';
 import {
+  bindFrozenOpRequest,
   BILL_TYPES,
+  CHANGED_AFTER_FAILURE_WARNING,
   filterWalletOps,
-  mostUsedCommissions,
-  newRequestId,
   opWalletDeltaMinor,
   RECONCILE_REASONS,
   resolveWalletMonthBounds,
   resolveWalletPeriodBounds,
   TELECOM_OPERATORS,
   WALLET_PERIODS,
+  walletOpSnapshot,
+  walletOpSnapshotsEqual,
   walletStateBadge,
+  type FrozenOpRequest,
+  type WalletOpSnapshot,
   type WalletPeriodKey,
 } from './wallets';
 import {
@@ -72,8 +78,13 @@ const logQuery = ref('');
 const todayIso = new Date().toISOString().slice(0, 10);
 const customFrom = ref(todayIso);
 const customTo = ref(todayIso);
-const moveRequestId = ref<string | null>(null);
-const countRequestId = ref<string | null>(null);
+// Idempotency keys bound to frozen payload snapshots (see wallets.ts): an
+// unchanged retry reuses key + payload; a change after failure mints a fresh
+// key with a duplicate warning instead of reusing the old key on new data.
+const moveFrozen = ref<FrozenOpRequest | null>(null);
+const countFrozen = ref<FrozenOpRequest | null>(null);
+const moveFailed = ref(false);
+const countFailed = ref(false);
 const selectedWalletId = ref<string>('all');
 const loading = ref(false);
 const busy = ref(false);
@@ -129,7 +140,11 @@ const filteredOps = computed<readonly WalletOp[]>(() =>
   filterWalletOps(ops.value, logQuery.value)
 );
 
-const topCommissions = computed(() => mostUsedCommissions(ops.value, 3));
+// Aggregated by the backend over the whole selected period + wallet filter
+// (`wallet_fee_stats`), not over the loaded page of ops. A seller gets [] and
+// a failed load hides the stat — neither may break the screen.
+const topCommissions = ref<readonly WalletFeeStat[]>([]);
+let feeStatsSeq = 0;
 
 
 async function refresh(): Promise<void> {
@@ -150,6 +165,19 @@ async function refresh(): Promise<void> {
     );
     wallets.value = overview.wallets;
     ops.value = overview.ops;
+
+    const seq = ++feeStatsSeq;
+    try {
+      const stats = await walletFeeStats(
+        bounds.periodFromMs,
+        bounds.periodToMs,
+        wid,
+        3
+      );
+      if (seq === feeStatsSeq) topCommissions.value = stats;
+    } catch {
+      if (seq === feeStatsSeq) topCommissions.value = [];
+    }
 
     // Same call, the month's window: `usedMinor` is what the ceiling is spent on.
     const month = resolveWalletMonthBounds();
@@ -244,6 +272,23 @@ const wmInsufficient = computed<boolean>(() => {
   return wmAmtMinor.value > src.balanceMinor;
 });
 
+function currentMoveSnapshot(): WalletOpSnapshot {
+  return walletOpSnapshot({
+    walletId: wmSourceWallet.value?.wallet.id ?? null,
+    toWalletId: wmKind.value === 'move' ? wmToId.value : null,
+    kind: wmKind.value,
+    via: wmKind.value === 'move' ? null : wmVia.value,
+    amountMinor: wmAmtMinor.value,
+    note: wmNoteText.value.trim() || null,
+  });
+}
+const moveChangedAfterFailure = computed<boolean>(
+  () =>
+    moveFailed.value &&
+    moveFrozen.value !== null &&
+    !walletOpSnapshotsEqual(moveFrozen.value.snapshot, currentMoveSnapshot())
+);
+
 async function submitMove(): Promise<void> {
   if (busy.value) return;
   const src = wmSourceWallet.value;
@@ -264,23 +309,43 @@ async function submitMove(): Promise<void> {
     return;
   }
 
+  const bound = bindFrozenOpRequest(moveFrozen.value, currentMoveSnapshot());
+  if (bound.changed && moveFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  moveFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await recordWalletMovement(
-      wmKind.value,
-      src.wallet.id,
-      wmKind.value === 'move' ? wmToId.value : null,
-      wmKind.value === 'move' ? null : wmVia.value,
-      wmAmtMinor.value,
-      wmNoteText.value.trim() || null,
-      (moveRequestId.value ??= newRequestId())
+    const op = await recordWalletMovement(
+      snap.kind as 'topup' | 'unload' | 'move',
+      snap.walletId as string,
+      snap.toWalletId,
+      snap.via as WalletVia | null,
+      snap.amountMinor,
+      snap.note,
+      bound.request.requestId
     );
-    moveRequestId.value = null;
-    toast('اتسجّلت الحركة على المحفظة', 'ok');
+    moveFrozen.value = null;
+    moveFailed.value = false;
+    // Speak about the server op that saved, not the current form.
+    const fromName =
+      walletMap.value.get(op.walletId ?? '')?.wallet.name ?? op.walletId ?? '';
+    const toName = op.toWalletId
+      ? (walletMap.value.get(op.toWalletId)?.wallet.name ?? op.toWalletId)
+      : null;
+    const moveLabel =
+      op.kind === 'topup'
+        ? `اتشحنت محفظة ${fromName}`
+        : op.kind === 'unload'
+          ? `اتفرّغت محفظة ${fromName}`
+          : `اتحوّل من ${fromName} لـ ${toName ?? ''}`;
+    toast(`${moveLabel}: ${money(Math.abs(op.amountMinor))}`, 'ok');
     moveOpen.value = false;
     await refresh();
     emit('changed');
   } catch (err) {
+    moveFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -320,6 +385,22 @@ const wcDiffMinor = computed<number>(() => {
   return real - w.balanceMinor;
 });
 
+function currentCountSnapshot(): WalletOpSnapshot {
+  return walletOpSnapshot({
+    walletId: wcWallet.value?.wallet.id ?? null,
+    kind: 'adjust',
+    realBalanceMinor: wcRealMinor.value,
+    reason: wcReason.value.trim() || null,
+    note: wcNoteText.value.trim() || null,
+  });
+}
+const countChangedAfterFailure = computed<boolean>(
+  () =>
+    countFailed.value &&
+    countFrozen.value !== null &&
+    !walletOpSnapshotsEqual(countFrozen.value.snapshot, currentCountSnapshot())
+);
+
 async function submitCount(): Promise<void> {
   if (busy.value) return;
   const w = wcWallet.value;
@@ -329,7 +410,9 @@ async function submitCount(): Promise<void> {
     toast('اكتب الرصيد الفعلي في التطبيق بشكل صحيح', 'err');
     return;
   }
-  if (wcDiffMinor.value === 0) {
+  // A pending failed attempt must still reach the server (it may have saved),
+  // even if the form now matches the stale local balance.
+  if (wcDiffMinor.value === 0 && !countFailed.value) {
     toast(`يساوي تقدير النظام فقط؛ مصادر ${w.wallet.name} لم تُطابَق`, 'ok');
     countOpen.value = false;
     return;
@@ -340,24 +423,38 @@ async function submitCount(): Promise<void> {
     return;
   }
 
+  const bound = bindFrozenOpRequest(countFrozen.value, currentCountSnapshot());
+  if (bound.changed && countFailed.value) {
+    toast(CHANGED_AFTER_FAILURE_WARNING, 'info', 6000);
+  }
+  countFrozen.value = bound.request;
+  const snap = bound.request.snapshot;
   busy.value = true;
   try {
-    await reconcileWallet(
-      w.wallet.id,
-      realMinor,
-      reason,
-      wcNoteText.value.trim() || null,
-      (countRequestId.value ??= newRequestId())
+    const op = await reconcileWallet(
+      snap.walletId as string,
+      snap.realBalanceMinor as number,
+      snap.reason as string,
+      snap.note,
+      bound.request.requestId
     );
-    countRequestId.value = null;
-    toast(
-      `سُجّل تعديل يدوي لـ ${w.wallet.name}؛ المطابقة غير مثبتة`,
-      'ok'
-    );
+    countFrozen.value = null;
+    countFailed.value = false;
+    if (op) {
+      const name =
+        walletMap.value.get(op.walletId ?? '')?.wallet.name ?? op.walletId ?? '';
+      toast(
+        `سُجّل تعديل يدوي لـ ${name} بمبلغ ${money(Math.abs(op.amountMinor))}؛ المطابقة غير مثبتة`,
+        'ok'
+      );
+    } else {
+      toast('الرصيد الفعلي مطابق لتقدير النظام، مفيش تعديل اتسجّل', 'ok');
+    }
     countOpen.value = false;
     await refresh();
     emit('changed');
   } catch (err) {
+    countFailed.value = true;
     toast(describeError(err), 'err');
   } finally {
     busy.value = false;
@@ -1054,6 +1151,15 @@ onBeforeUnmount(() => {
         </div>
 
         <div
+          v-if="moveChangedAfterFailure"
+          class="note warn"
+          style="margin-top: 10px"
+          data-wm-changed-warning
+        >
+          <Icon name="triangle-alert" />
+          <span>{{ CHANGED_AFTER_FAILURE_WARNING }}</span>
+        </div>
+        <div
           v-if="wmSourceWallet"
           class="due-box"
           style="margin-top: 12px; justify-content: space-between"
@@ -1198,6 +1304,16 @@ onBeforeUnmount(() => {
                   : `زيادة +${money(wcDiffMinor)}`
             }}
           </b>
+        </div>
+
+        <div
+          v-if="countChangedAfterFailure"
+          class="note warn"
+          style="margin-top: 10px"
+          data-wc-changed-warning
+        >
+          <Icon name="triangle-alert" />
+          <span>{{ CHANGED_AFTER_FAILURE_WARNING }}</span>
         </div>
 
         <template v-if="wcDiffMinor !== 0">

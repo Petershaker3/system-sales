@@ -1794,6 +1794,16 @@ check(
     (await count('[data-wal-op-row]')) >= 2
 );
 
+// Most-used commissions come from the backend aggregate (`wallet_fee_stats`)
+// over the whole period: the 10 EGP deposit fee and the 5 EGP bill fee above.
+await page.waitForSelector('[data-wallets-top-commissions]', { timeout: 3000 });
+check(
+  'Wallets screen shows most-used commissions from wallet_fee_stats (10 and 5 EGP fees)',
+  (await text('[data-wallets-top-commissions]')).includes('10 ج.م') &&
+    (await text('[data-wallets-top-commissions]')).includes('5 ج.م'),
+  await text('[data-wallets-top-commissions]')
+);
+
 // Owner tops up Etisalat Cash (`et`) by 300 EGP from the drawer
 await page.click('[data-wal-open-move]');
 await page.waitForSelector('[data-wallet-move-modal]', { timeout: 3000 });
@@ -1842,6 +1852,26 @@ check(
     (await count('[data-set-bill-fee]')) === 1
 );
 await shot('44-wallets-settings');
+// Out-of-order fee tiers are refused with the row named, and nothing is saved:
+// two rows, ceilings 1000 then 500.
+await page.click('[data-fee-tier-add]');
+await page.click('[data-fee-tier-add]');
+await sleep(100);
+for (const [sel, val] of [['[data-fee-tier-upto="0"]', '1000'], ['[data-fee-tier-upto="1"]', '500']]) {
+  await page.$eval(sel, (el, v) => {
+    el.value = v;
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  }, val);
+}
+await page.click('[data-fee-tiers-save]');
+await sleep(200);
+check(
+  'Invalid fee tiers (ceilings out of order) are blocked, naming row 2, not saved',
+  (await count('[data-fee-tiers-error]')) === 1 &&
+    (await text('[data-fee-tiers-error]')).includes('الشريحة رقم 2') &&
+    (await count('[data-fee-tier-row]')) === 2,
+  await text('[data-fee-tiers-error]')
+);
 await page.click('[data-fee-mode="manual"]');
 await sleep(150);
 
