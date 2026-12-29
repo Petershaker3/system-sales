@@ -3330,7 +3330,7 @@ fn used_phones_and_labels_slices_preserve_layer_and_schema_invariants() {
 
     for marker in [
         "import StockCountModal from '../store/StockCountModal.vue'",
-        "data-phone-act=\"stock-count\" @click=\"stockCountOpen = true\"",
+        "data-phone-act=\"stock-count\"",
         "data-phone-count",
         "<StockCountModal v-if=\"stockCountOpen\"",
     ] {

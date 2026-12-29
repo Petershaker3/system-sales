@@ -290,3 +290,10 @@ pub const REPAIRS_REDESIGN: &str = include_str!("0062_repairs_redesign.sql");
 /// cancellations keep NULL and read exactly as before.
 pub const REPAIR_CANCELLATION_REFUND_PROVENANCE: &str =
     include_str!("0063_repair_cancellation_refund_provenance.sql");
+
+/// `0064`: a stock-count approval's adjustment movements carry the count
+/// session id (`document_id`) and the reason/note (`note`); the `0035`
+/// receipt-only document triggers are widened for `adjustment` only.
+/// Additive in effect; historical movements are untouched.
+pub const STOCK_COUNT_SESSION_MOVEMENTS: &str =
+    include_str!("0064_stock_count_session_movements.sql");

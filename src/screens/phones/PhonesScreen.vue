@@ -17,10 +17,12 @@
 // The phone settings are not a tab either: three buttons at the foot open the
 // settings tab that owns each rule.
 
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 
 import { describeError } from '../../api/errors';
-import { listAllProductUnits, type ProductUnit } from '../../api/inventory';
+import { listAllProductUnits, listReceipts, listStockTotals, type ProductUnit } from '../../api/inventory';
+import { readAppearance } from '../../api/appearance';
+import { whoami, type Session } from '../../api/identity';
 import { posCatalog, type PosCatalog, type PosProduct } from '../../api/pos';
 import { money, num, pcsText } from '../../ui/format';
 import ImeiCheckModal from '../store/ImeiCheckModal.vue';
@@ -43,17 +45,40 @@ import Icon from '../../ui/Icon.vue';
 import {
   buildPhoneModels,
   buildShelfCards,
+  canSeePhoneCost,
   cardsTotals,
+  collapseAllCards,
   companyCounts,
   daysInStock,
+  expandAllCards,
+  isCardExpanded,
+  isImeiQuery,
   isPhoneProduct,
   isUsedUnit,
   kindCounts,
-  matchesPhone,
+  latestMerchantByProduct,
+  phoneCardKey,
   phoneKindOf,
   phoneKindWord,
+  searchShelfCard,
+  shelfAgeDays,
+  sortShelfCards,
+  toggleCardExpansion,
+  warrantyText,
+  PHONE_SORT_LABELS,
+  type PhoneExpansion,
   type PhoneHandset,
+  type PhoneSort,
 } from './phones';
+
+/**
+ * The session, when the shell passes it. Cost figures are the owner's only;
+ * without a prop the screen asks Rust who is operating (`whoami`) rather than
+ * guessing — and hides cost until it knows.
+ */
+const props = defineProps<{ session?: Session }>();
+const fallbackRole = ref<string | null>(null);
+const canSeeCost = computed(() => canSeePhoneCost(props.session?.role ?? fallbackRole.value));
 
 /**
  * زراير الهواتف (طلب صاحب المحل، 2026-11-05):
@@ -79,7 +104,13 @@ const query = ref('');
 
 const products = ref<readonly PosProduct[]>([]);
 const brands = ref<PosCatalog['brands']>([]);
+const categories = ref<PosCatalog['categories']>([]);
 const units = ref<readonly ProductUnit[]>([]);
+/** Last merchant per model, from the receiving log; absent means unnamed. */
+const merchants = ref<ReadonlyMap<string, string>>(new Map());
+/** Authoritative shelf cost per model (`stock_levels.total_cost_minor`). */
+const totalCostByProduct = ref<ReadonlyMap<string, number | null>>(new Map());
+const warrantyMonths = ref<{ new?: string | undefined; used?: string | undefined }>({});
 const now = Date.now();
 
 async function load(): Promise<void> {
@@ -87,8 +118,31 @@ async function load(): Promise<void> {
     const [catalog, all] = await Promise.all([posCatalog(), listAllProductUnits()]);
     products.value = catalog.products;
     brands.value = catalog.brands;
+    categories.value = catalog.categories;
     units.value = all;
     loadState.value = 'ready';
+    // Merchant, warranty and (without a prop) the operator's role are
+    // decoration on top of the shelves: if one read is refused, the shelf
+    // still stands and that fact is simply not shown.
+    const [receipts, appearance, me] = await Promise.allSettled([
+      listReceipts(500),
+      readAppearance(),
+      props.session ? Promise.resolve(null) : whoami(),
+    ]);
+    if (receipts.status === 'fulfilled') merchants.value = latestMerchantByProduct(receipts.value);
+    if (appearance.status === 'fulfilled') {
+      warrantyMonths.value = { new: appearance.value.warrantyNew, used: appearance.value.warrantyUsed };
+    }
+    if (me.status === 'fulfilled') fallbackRole.value = me.value?.role ?? null;
+    if (canSeeCost.value) {
+      try {
+        const totals = await listStockTotals();
+        totalCostByProduct.value = new Map(totals.map((t) => [t.productId, t.totalCostMinor]));
+      } catch {
+        // Fall back to the registered-handset sum rather than blanking cost.
+        totalCostByProduct.value = new Map();
+      }
+    }
   } catch (err) {
     loadError.value = describeError(err);
     loadState.value = 'error';
@@ -141,6 +195,7 @@ const models = computed(() =>
       categoryId: p.categoryId,
       status: 'active',
       onHand: p.onHand,
+      totalCostMinor: totalCostByProduct.value.get(p.id) ?? null,
       tracking: p.tracking ?? 'none',
       deviceType: p.deviceType ?? null,
     })),
@@ -159,7 +214,9 @@ const handsets = computed<PhoneHandset[]>(() =>
       name: product?.name ?? 'صنف مش في الكتالوج',
       brand: brand?.name ?? '',
       imei: unit.imei,
+      imei2: unit.imei2,
       color: unit.color ?? '',
+      sellerName: unit.sellerName ?? null,
       used: isUsedUnit(unit),
       costMinor: unit.unitCostMinor ?? 0,
       salePriceMinor: product?.salePriceMinor ?? null,
@@ -187,6 +244,26 @@ const countMode = ref<'number' | 'money'>('number');
  */
 const brandFilter = ref<string>('all');
 const typeFilter = ref<'all' | 'touch' | 'keypad'>('all');
+const categoryFilter = ref<string>('all');
+const sortMode = ref<PhoneSort>('default');
+const sortOptions = computed(
+  () =>
+    (Object.entries(PHONE_SORT_LABELS) as [PhoneSort, string][]).filter(
+      ([value]) => value !== 'value' || canSeeCost.value,
+    ),
+);
+watch(canSeeCost, (allowed) => {
+  if (!allowed && sortMode.value === 'value') sortMode.value = 'default';
+});
+
+/** IMEI lines are collapsed under «باقي التفاصيل» until asked (or searched). */
+const expansion = ref<PhoneExpansion>({ opened: new Set(), searchClosed: new Set() });
+watch(query, () => {
+  expansion.value = { opened: expansion.value.opened, searchClosed: new Set() };
+});
+const moneyOpen = ref(false);
+const countOpen = ref(false);
+const companyOpen = ref<Record<'new' | 'used', boolean>>({ new: false, used: false });
 
 /** Every company on both shelves, with how many models it has — the chips. */
 const companyChips = computed(() => {
@@ -202,9 +279,28 @@ const companyChips = computed(() => {
 
 const kindTotals = computed(() => kindCounts([...newCards.value, ...usedCards.value]));
 
-function matchesFilters(card: { brand: string; deviceType: 'touch' | 'keypad' | null }): boolean {
+/** Categories actually holding phones — a filter only when there is a choice. */
+const categoryChips = computed(() => {
+  const byId = new Map(categories.value.map((c) => [c.id, c.name]));
+  const counts = new Map<string, number>();
+  for (const card of [...newCards.value, ...usedCards.value]) {
+    if (card.categoryId) counts.set(card.categoryId, (counts.get(card.categoryId) ?? 0) + 1);
+  }
+  return [...counts.entries()]
+    .map(([id, models]) => ({ id, name: byId.get(id) ?? id, models }))
+    .sort((a, b) => b.models - a.models || a.name.localeCompare(b.name, 'ar'));
+});
+const categoryName = (id: string | null): string =>
+  id ? (categories.value.find((c) => c.id === id)?.name ?? '') : '';
+
+function matchesFilters(card: {
+  brand: string;
+  deviceType: 'touch' | 'keypad' | null;
+  categoryId: string | null;
+}): boolean {
   if (brandFilter.value !== 'all' && card.brand !== brandFilter.value) return false;
   if (typeFilter.value !== 'all' && phoneKindOf(card.deviceType) !== typeFilter.value) return false;
+  if (categoryFilter.value !== 'all' && card.categoryId !== categoryFilter.value) return false;
   return true;
 }
 
@@ -217,32 +313,41 @@ const shelves = computed(() =>
   ).map((shelf) => ({
     ...shelf,
     companies: companyCounts(shelf.cards),
-    // The average cost of one handset on this shelf — over the handsets whose
-    // cost is known. Stock received by quantity has no cost row, so it is left
-    // out rather than counted as free.
-    registeredCostMinor: shelf.cards.reduce(
-      (sum, card) => sum + card.handsets.reduce((s2, h) => s2 + h.costMinor, 0),
-      0,
+    warranty: warrantyText(shelf.kind === 'new' ? warrantyMonths.value.new : warrantyMonths.value.used),
+    cards: sortShelfCards(
+      shelf.cards.filter(matchesFilters).flatMap((card) => {
+        const view = searchShelfCard(card, query.value);
+        if (view === null) return [];
+        const key = phoneCardKey(shelf.kind, card.productId);
+        return [
+          {
+            ...card,
+            handsets: view.handsets,
+            view,
+            key,
+            expanded: isCardExpanded(key, expansion.value, view.autoExpand),
+            merchant: merchants.value.get(card.productId) ?? '',
+            categoryName: categoryName(card.categoryId),
+            age: shelfAgeDays(card, now),
+          },
+        ];
+      }),
+      sortMode.value,
     ),
-    registeredCount: shelf.cards.reduce((sum, card) => sum + card.handsets.length, 0),
-    cards: shelf.cards
-      .filter(matchesFilters)
-      .map((card) => ({
-        ...card,
-        handsets: card.handsets.filter((h) =>
-          matchesPhone(query.value, { name: `${h.name} ${h.brand}`, imei: h.imei, color: h.color }),
-        ),
-      }))
-      .filter(
-        (card) =>
-          card.handsets.length > 0 ||
-          (query.value === '' && card.unregistered > 0) ||
-          (query.value !== '' && matchesPhone(query.value, { name: `${card.name} ${card.brand}` })),
-      )
-      // Companies sit together so the table reads as groups of one company.
-      .sort((a, b) => (a.brand || '\uffff').localeCompare(b.brand || '\uffff', 'ar') || a.name.localeCompare(b.name, 'ar')),
   })),
 );
+
+/** Table width, for the full-width rows under a model. */
+const colCount = computed(
+  () => 5 + (canSeeCost.value ? 1 : 0) + (countMode.value === 'money' ? (canSeeCost.value ? 2 : 1) : 0),
+);
+
+function toggleDetails(key: string, autoExpand: boolean): void {
+  expansion.value = toggleCardExpansion(key, expansion.value, autoExpand);
+}
+function setAllDetails(keys: readonly string[], open: boolean): void {
+  expansion.value = open ? expandAllCards(keys, expansion.value) : collapseAllCards(keys, expansion.value);
+}
 
 /** A handset's subtitle on the used shelf: grade and battery, when they exist. */
 function conditionText(handset: PhoneHandset): string {
@@ -319,8 +424,14 @@ function receiveMore(productId: string): void {
       <button type="button" class="btn sm" data-phone-act="imei" @click="imeiCheckOpen = true">
         <Icon name="search" /> فحص الآيمي (IMEI Check)
       </button>
-      <button type="button" class="btn sm" data-phone-act="stock-count" @click="stockCountOpen = true">
-        <Icon name="scan-line" /> جرد المخزون بالحركة الموثقة
+      <button
+        type="button"
+        class="btn sm"
+        data-phone-act="stock-count"
+        title="جرد المخزون بالحركة الموثقة"
+        @click="stockCountOpen = true"
+      >
+        <Icon name="scan-line" /> الجرد
       </button>
     </div>
 
@@ -336,26 +447,41 @@ function receiveMore(productId: string): void {
       </span>
     </p>
 
-    <!-- the split, before the first scroll: how much is new, how much is used.
-         (`.split` is taken by the inventory bar, so this block has its own name.) -->
-    <div class="shelf-picker" data-phone-split>
+    <!-- the split in one line; the money is behind a toggle, not two big cards -->
+    <div class="money-strip" data-phone-split>
       <button
         v-for="shelf in shelves"
         :key="`pick-${shelf.kind}`"
         type="button"
-        class="shelf-pick"
+        class="strip-pick"
         :class="`pick-${shelf.kind}`"
         :data-shelf-jump="shelf.kind"
         @click="scrollToShelf(shelf.kind)"
       >
         <Icon :name="shelf.icon" />
-        <span class="pick-name">{{ shelf.label }}</span>
+        <span>{{ shelf.label }}</span>
         <b class="num">{{ pcsText(shelf.totals.units) }}</b>
-        <span class="pick-sub">
-          شراء {{ money(shelf.totals.costMinor) }} ·
-          بيع {{ shelf.totals.saleMinor === null ? 'من غير سعر' : money(shelf.totals.saleMinor) }}
-        </span>
       </button>
+      <button
+        type="button"
+        class="btn ghost sm strip-toggle"
+        data-phone-money-toggle
+        :aria-expanded="moneyOpen"
+        @click="moneyOpen = !moneyOpen"
+      >
+        <Icon name="banknote" :size="12" /> الفلوس {{ moneyOpen ? '▴' : '▾' }}
+      </button>
+      <span v-if="moneyOpen" class="strip-money" data-phone-money>
+        <template v-for="shelf in shelves" :key="`money-${shelf.kind}`">
+          <span>
+            {{ shelf.label }}:
+            <template v-if="canSeeCost">
+              شراء {{ shelf.totals.costMinor === 0 && shelf.totals.units > 0 ? 'من غير تكلفة' : money(shelf.totals.costMinor) }} ·
+            </template>
+            بيع {{ shelf.totals.saleMinor === null ? 'فيه موديل من غير سعر' : money(shelf.totals.saleMinor) }}
+          </span>
+        </template>
+      </span>
     </div>
 
     <!-- one switch for the whole screen: read the shelf by number or by money -->
@@ -447,6 +573,45 @@ function receiveMore(productId: string): void {
           <Icon name="phone" /> زراير <b class="num">{{ num(kindTotals.keypad) }}</b>
         </button>
       </div>
+      <div v-if="categoryChips.length > 1" class="filter-line">
+        <span class="filter-label">التصنيف</span>
+        <button
+          type="button"
+          class="btn sm"
+          :class="{ primary: categoryFilter === 'all' }"
+          data-category-filter="all"
+          @click="categoryFilter = 'all'"
+        >
+          الكل
+        </button>
+        <button
+          v-for="cat in categoryChips"
+          :key="`cf-${cat.id}`"
+          type="button"
+          class="btn sm"
+          :class="{ primary: categoryFilter === cat.id }"
+          :data-category-filter="cat.id"
+          @click="categoryFilter = cat.id"
+        >
+          {{ cat.name }} <b class="num">{{ num(cat.models) }}</b>
+        </button>
+      </div>
+      <div class="filter-line">
+        <span class="filter-label">الفرز</span>
+        <button
+          v-for="[value, label] in sortOptions"
+          :key="`sort-${value}`"
+          type="button"
+          class="btn sm"
+          :class="{ primary: sortMode === value }"
+          :data-phone-sort="value"
+          :aria-pressed="sortMode === value"
+          @click="sortMode = value"
+        >
+          {{ label }}
+        </button>
+        <span class="muted sort-current" data-phone-sort-current>الفرز الحالي: {{ PHONE_SORT_LABELS[sortMode] }}</span>
+      </div>
     </div>
 
     <div v-if="loadState === 'error'" class="note warn">
@@ -469,45 +634,22 @@ function receiveMore(productId: string): void {
             {{ pcsText(shelf.totals.units) }}
           </span>
         </div>
-        <div class="shelf-figs">
-          <div>
-            <small>قيمة الشراء</small>
-            <b class="num" :data-phone-cost="shelf.kind">
-              {{
-                shelf.totals.costMinor === 0 && shelf.totals.units > 0
-                  ? 'من غير تكلفة'
-                  : money(shelf.totals.costMinor)
-              }}
-            </b>
-          </div>
-          <div>
-            <small>قيمة البيع المتوقعة</small>
-            <b class="num" :data-phone-sale="shelf.kind">
-              {{ shelf.totals.saleMinor === null ? 'فيه موديل من غير سعر' : money(shelf.totals.saleMinor) }}
-            </b>
-          </div>
-          <div>
-            <small>{{ countMode === 'number' ? 'عدد الموديلات' : 'متوسط تكلفة الجهاز' }}</small>
-            <b class="num">
-              {{
-                countMode === 'number'
-                  ? num(shelf.totals.models)
-                  : shelf.registeredCount === 0
-                    ? '—'
-                    : money(Math.floor(shelf.registeredCostMinor / shelf.registeredCount))
-              }}
-            </b>
-          </div>
+        <div class="shelf-tools">
+          <span class="muted">{{ num(shelf.totals.models) }} موديل · مرتبة: {{ PHONE_SORT_LABELS[sortMode] }}</span>
+          <button type="button" class="btn ghost sm" :data-expand-all="shelf.kind" @click="setAllDetails(shelf.cards.map((c) => c.key), true)">
+            افتح الكل
+          </button>
+          <button type="button" class="btn ghost sm" :data-collapse-all="shelf.kind" @click="setAllDetails(shelf.cards.map((c) => c.key), false)">
+            اقفل الكل
+          </button>
         </div>
       </header>
 
-      <p v-if="shelf.totals.unregistered > 0" class="note warn" :data-phone-unregistered="shelf.kind">
-        <Icon name="triangle-alert" />
+      <p v-if="shelf.totals.unregistered > 0" class="note" :data-phone-unregistered="shelf.kind">
+        <Icon name="info" />
         <span>
-          فيه {{ num(shelf.totals.unregistered) }}
-          {{ shelf.kind === 'used' ? 'مستعمل' : 'جديد' }}
-          في المخزن من غير IMEI مسجّل — سجّلهم من «المخزن» ← «استلام توريد»
-          عشان تقدر تبيعهم وتراجع أرقامهم.
+          منهم {{ num(shelf.totals.unregistered) }} من غير رقم IMEI —
+          البيع شغال بالعدد، وتسجيل الرقم للمراجعة بس.
         </span>
       </p>
 
@@ -516,49 +658,42 @@ function receiveMore(productId: string): void {
           <tr>
             <th>الموديل / الجهاز</th>
             <th class="ta-n">العدد</th>
-            <th v-if="countMode === 'number'" class="ta-n">نسبة من الرف</th>
-            <th class="ta-n">التكلفة</th>
-            <th v-if="countMode === 'money'" class="ta-n">قيمة الشراء</th>
+            <th v-if="canSeeCost" class="ta-n">متوسط التكلفة</th>
+            <th v-if="countMode === 'money' && canSeeCost" class="ta-n">قيمة الشراء</th>
             <th class="ta-n">سعر البيع</th>
             <th v-if="countMode === 'money'" class="ta-n">قيمة البيع المتوقعة</th>
-            <th class="ta-n">في الرف</th>
-            <th class="ta-n">استلام</th>
+            <th class="ta-n">أقدم جهاز في الرف</th>
+            <th class="ta-n"></th>
           </tr>
         </thead>
         <tbody>
-          <template v-for="(card, rowIndex) in shelf.cards" :key="card.productId">
-            <!-- each company's phones sit together, under its own name -->
-            <tr
-              v-if="rowIndex === 0 || shelf.cards[rowIndex - 1]?.brand !== card.brand"
-              class="company-head"
-              :data-phone-company="card.brand || 'بدون شركة'"
-            >
-              <td :colspan="countMode === 'number' ? 7 : 8">
-                <Icon name="building-2" />
-                <b>{{ card.brand || 'بدون شركة' }}</b>
-                <span class="muted">{{ num(shelf.cards.filter((c) => c.brand === card.brand).length) }} موديل</span>
-              </td>
-            </tr>
+          <template v-for="card in shelf.cards" :key="card.productId">
+            <!-- the model row: always visible, everything else under the toggle -->
             <tr class="model-row" :data-phone-model="card.productId">
               <td>
                 <b>{{ card.name }}</b>
-                <span v-if="card.brand" class="brand">{{ card.brand }}</span>
-                <span class="kind-tag" :data-phone-kind="phoneKindOf(card.deviceType)">
-                  {{ phoneKindWord(card.deviceType) }}
+                <span class="model-meta">
+                  <span v-if="card.brand" class="brand">{{ card.brand }}</span>
+                  <span class="kind-tag" :data-phone-kind="phoneKindOf(card.deviceType)">
+                    {{ phoneKindWord(card.deviceType) }}
+                  </span>
+                  <span v-if="card.categoryName" class="brand">{{ card.categoryName }}</span>
+                  <span v-if="card.merchant" class="brand">آخر تاجر: {{ card.merchant }}</span>
+                  <span v-if="shelf.warranty" class="brand">{{ shelf.warranty }}</span>
+                  <span v-if="card.view.narrowed" class="search-pill" :data-phone-search-count="card.productId">
+                    {{ num(card.view.matched) }} من {{ num(card.view.total) }} بالبحث
+                  </span>
                 </span>
               </td>
-              <td class="ta-n num"><b>{{ num(card.count) }}</b></td>
-              <td v-if="countMode === 'number'" class="ta-n num">
-                {{ shelf.totals.units === 0 ? '—' : `${Math.round((card.count / shelf.totals.units) * 100)}%` }}
-              </td>
               <td class="ta-n num">
-                <template v-if="card.avgCostMinor === 0">—</template>
-                <template v-else>
-                  <span class="avg-t">متوسط</span> {{ money(card.avgCostMinor) }}
-                </template>
+                <b>{{ num(card.count) }}</b>
+                <span class="count-sub">منهم {{ num(card.registered) }} برقم</span>
               </td>
-              <td v-if="countMode === 'money'" class="ta-n num">
-                {{ card.handsets.length === 0 ? '—' : money(card.costMinor) }}
+              <td v-if="canSeeCost" class="ta-n num">
+                {{ card.avgCostMinor === 0 ? '—' : money(card.avgCostMinor) }}
+              </td>
+              <td v-if="countMode === 'money' && canSeeCost" class="ta-n num">
+                {{ card.registered === 0 ? '—' : money(card.costMinor) }}
               </td>
               <td class="ta-n num">
                 {{ card.salePriceMinor === null ? 'من غير سعر' : money(card.salePriceMinor) }}
@@ -567,13 +702,9 @@ function receiveMore(productId: string): void {
                 {{ card.saleMinor === null ? '—' : money(card.saleMinor) }}
               </td>
               <td class="ta-n num">
-                {{
-                  card.handsets.length === 0
-                    ? '—'
-                    : `${num(daysInStock(card.handsets[0]!.createdAt, now))} يوم`
-                }}
+                {{ card.age === null ? '—' : `${num(card.age.oldestDays)} يوم` }}
               </td>
-              <td class="ta-n">
+              <td class="ta-n model-actions">
                 <button
                   type="button"
                   class="btn ghost sm"
@@ -583,66 +714,82 @@ function receiveMore(productId: string): void {
                 >
                   <Icon name="plus" :size="12" /> مخزون
                 </button>
-              </td>
-            </tr>
-
-            <!-- the handsets themselves, under the model they belong to -->
-            <tr
-              v-for="handset in card.handsets"
-              :key="handset.id"
-              class="unit-row"
-              :data-phone-unit="handset.id"
-            >
-              <td>
-                <span class="unit-name">
-                  <span class="mono">
-                    <bdi v-if="imeiLabel(handset.imei) !== 'بدون IMEI'" dir="ltr">IMEI {{ handset.imei }}</bdi>
-                    <b v-else class="no-imei">بدون IMEI</b>
-                  </span>
-                  <button
-                    v-if="isPlaceholderImei(handset.imei)"
-                    type="button"
-                    class="btn ghost sm imei-fix"
-                    :data-imei-fix="handset.id"
-                    @click="openImeiEdit(handset)"
-                  >
-                    <Icon name="key-round" /> اكتب الـIMEI
-                  </button>
-                  <span v-if="handset.color" class="unit-color">{{ handset.color }}</span>
-                  <span v-if="conditionText(handset)" class="unit-cond">{{ conditionText(handset) }}</span>
-                </span>
-              </td>
-              <td class="ta-n num"></td>
-              <td v-if="countMode === 'number'" class="ta-n num"></td>
-              <td class="ta-n num">{{ money(handset.costMinor) }}</td>
-              <td v-if="countMode === 'money'" class="ta-n num">{{ money(handset.costMinor) }}</td>
-              <td class="ta-n num">
-                {{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}
-              </td>
-              <td v-if="countMode === 'money'" class="ta-n num">
-                {{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}
-              </td>
-              <td class="ta-n num">{{ num(daysInStock(handset.createdAt, now)) }} يوم</td>
-              <td class="unit-actions">
                 <button
                   type="button"
                   class="btn ghost sm"
-                  :data-phone-unit-edit="handset.id"
-                  :aria-label="`تعديل بيانات ${handset.name}, IMEI ${handset.imei}`"
-                  @click="openUnitEdit(handset.id)"
+                  :data-phone-details="card.productId"
+                  :aria-expanded="card.expanded"
+                  @click="toggleDetails(card.key, card.view.autoExpand)"
                 >
-                  <Icon name="pencil" :size="12" /> تعديل الجهاز
+                  باقي التفاصيل {{ card.expanded ? '▴' : '▾' }}
                 </button>
               </td>
             </tr>
 
-            <tr v-if="card.unregistered > 0" :key="`${card.productId}-gap`" class="gap-row">
-              <td colspan="9">
-                <Icon name="triangle-alert" />
-                {{ pcsText(card.unregistered) }} من الموديل ده
-                في المخزن بالعدد من غير IMEI — لسه متسجلوش
-              </td>
-            </tr>
+            <!-- the handsets themselves, only when the details are open -->
+            <template v-if="card.expanded">
+              <tr
+                v-for="handset in card.handsets"
+                :key="handset.id"
+                class="unit-row"
+                :class="{ 'unit-match': card.view.narrowed && isImeiQuery(query) }"
+                :data-phone-unit="handset.id"
+              >
+                <td>
+                  <span class="unit-name">
+                    <span class="mono">
+                      <bdi v-if="imeiLabel(handset.imei) !== 'بدون IMEI'" dir="ltr">IMEI {{ handset.imei }}</bdi>
+                      <b v-else class="no-imei">بدون IMEI</b>
+                    </span>
+                    <span v-if="handset.imei2" class="mono unit-imei2">
+                      <bdi dir="ltr">IMEI2 {{ handset.imei2 }}</bdi>
+                    </span>
+                    <span v-if="card.view.narrowed && isImeiQuery(query)" class="search-pill">مطابق للبحث</span>
+                    <button
+                      v-if="isPlaceholderImei(handset.imei)"
+                      type="button"
+                      class="btn ghost sm imei-fix"
+                      :data-imei-fix="handset.id"
+                      @click="openImeiEdit(handset)"
+                    >
+                      <Icon name="key-round" /> اكتب الـIMEI
+                    </button>
+                    <span v-if="handset.color" class="unit-color">{{ handset.color }}</span>
+                    <span v-if="conditionText(handset)" class="unit-cond">{{ conditionText(handset) }}</span>
+                    <span v-if="handset.sellerName" class="unit-cond">البائع: {{ handset.sellerName }}</span>
+                  </span>
+                </td>
+                <td class="ta-n num"></td>
+                <td v-if="canSeeCost" class="ta-n num">{{ money(handset.costMinor) }}</td>
+                <td v-if="countMode === 'money' && canSeeCost" class="ta-n num">{{ money(handset.costMinor) }}</td>
+                <td class="ta-n num">
+                  {{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}
+                </td>
+                <td v-if="countMode === 'money'" class="ta-n num">
+                  {{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}
+                </td>
+                <td class="ta-n num">{{ num(daysInStock(handset.createdAt, now)) }} يوم</td>
+                <td class="unit-actions">
+                  <button
+                    type="button"
+                    class="btn ghost sm"
+                    :data-phone-unit-edit="handset.id"
+                    :aria-label="`تعديل بيانات ${handset.name}, IMEI ${handset.imei}`"
+                    @click="openUnitEdit(handset.id)"
+                  >
+                    <Icon name="pencil" :size="12" /> تعديل الجهاز
+                  </button>
+                </td>
+              </tr>
+
+              <tr v-if="card.unregistered > 0" :key="`${card.productId}-gap`" class="gap-row">
+                <td :colspan="colCount">
+                  <Icon name="info" />
+                  {{ pcsText(card.unregistered) }} من الموديل ده بالعدد من غير IMEI —
+                  البيع شغال بالعدد، وتسجيل الرقم للمراجعة بس.
+                </td>
+              </tr>
+            </template>
           </template>
         </tbody>
       </table>
@@ -657,8 +804,18 @@ function receiveMore(productId: string): void {
         </span>
       </p>
 
-      <!-- the same shelf by company, in the unit the owner chose -->
-      <div v-if="shelf.companies.length > 0" class="by-company">
+      <!-- the same shelf by company: collapsed, it repeats the filter totals -->
+      <button
+        v-if="shelf.companies.length > 0"
+        type="button"
+        class="btn ghost sm company-toggle"
+        :data-company-toggle="shelf.kind"
+        :aria-expanded="companyOpen[shelf.kind]"
+        @click="companyOpen[shelf.kind] = !companyOpen[shelf.kind]"
+      >
+        حسب الشركة {{ companyOpen[shelf.kind] ? '▴' : '▾' }}
+      </button>
+      <div v-if="shelf.companies.length > 0 && companyOpen[shelf.kind]" class="by-company">
         <div
           v-for="c in shelf.companies"
           :key="c.name"
@@ -667,7 +824,7 @@ function receiveMore(productId: string): void {
         >
           <span class="c-name">{{ c.name }}</span>
           <b class="num">
-            {{ countMode === 'number' ? pcsText(c.units) : money(c.costMinor) }}
+            {{ countMode === 'number' || !canSeeCost ? pcsText(c.units) : money(c.costMinor) }}
           </b>
           <span class="c-share">
             {{ countMode === 'number' ? `${num(c.sharePct)}% من الرف` : (c.saleMinor === null ? 'من غير سعر' : `بيع ${money(c.saleMinor)}`) }}
@@ -696,10 +853,20 @@ function receiveMore(productId: string): void {
       <div class="row phone-count-head">
         <div>
           <h3><Icon name="scan-line" /> جرد الهواتف</h3>
-          <p class="sub">الأعداد المعروضة من رصيد النظام. المطابقة الفعلية تُسجَّل من زر الجرد بالحركة الموثقة.</p>
+          <p class="sub">الأعداد المعروضة من رصيد النظام. المطابقة الفعلية تُسجَّل من زر «الجرد» بالحركة الموثقة.</p>
         </div>
         <strong class="num">{{ num(phoneCountTotal) }} جهاز</strong>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-phone-count-toggle
+          :aria-expanded="countOpen"
+          @click="countOpen = !countOpen"
+        >
+          {{ countOpen ? 'اقفل ▴' : 'افتح ▾' }}
+        </button>
       </div>
+      <template v-if="countOpen">
       <div class="chips" role="group" aria-label="تصفية جرد الهواتف">
         <button type="button" class="chip" :class="{ active: countScope === 'all' }" @click="countScope = 'all'">الكل: {{ num(phoneCountTotal) }}</button>
         <button type="button" class="chip" :class="{ active: countScope === 'keypad' }" @click="countScope = 'keypad'">زراير: {{ num(phoneCountSheet.keypad.pieces) }}</button>
@@ -723,6 +890,7 @@ function receiveMore(productId: string): void {
         </table>
       </div>
       <p v-else class="note"><Icon name="info" /> لا توجد موديلات هواتف في هذا التصنيف.</p>
+      </template>
     </section>
 
     <!-- النوافذ اللي بيفتحها الشريط فوق -->
@@ -761,50 +929,47 @@ function receiveMore(productId: string): void {
 <style scoped>
 /* `.page` is a column flex box: without this the shelves are squeezed to a bar. */
 .phone-bar,
-.shelf-picker,
+.money-strip,
 .shelf,
 .setup {
   flex-shrink: 0;
 }
-.shelf-picker {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
-  gap: 10px;
-}
-.shelf-pick {
-  display: grid;
-  gap: 2px;
-  justify-items: start;
-  padding: 12px 14px;
+/* one line: the two shelves and their counts; money behind its toggle */
+.money-strip {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: var(--r-m);
   background: var(--surface);
-  color: inherit;
-  text-align: start;
-  cursor: pointer;
-  border-inline-start: 5px solid var(--border-strong);
 }
-.shelf-pick:hover {
-  border-color: var(--border-strong);
+.strip-pick {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 10px;
+  border: 1px solid var(--border);
+  border-inline-start: 4px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface);
+  color: inherit;
+  cursor: pointer;
+  font-size: 0.9rem;
 }
 .pick-new {
   border-inline-start-color: var(--ok);
 }
 .pick-used {
   border-inline-start-color: var(--warn, #a86b00);
-  background: color-mix(in srgb, var(--warn, #a86b00) 5%, var(--surface));
 }
-.pick-name {
-  color: var(--muted);
-  font-size: 0.82rem;
-}
-.shelf-pick b {
-  font-size: 1.3rem;
-  line-height: 1.2;
-}
-.pick-sub {
+.strip-money {
+  display: inline-flex;
+  gap: 14px;
+  flex-wrap: wrap;
   color: var(--text-2, var(--text));
-  font-size: 0.8rem;
+  font-size: 0.85rem;
 }
 .phone-bar {
   display: flex;
@@ -878,22 +1043,6 @@ function receiveMore(productId: string): void {
   gap: 8px;
   font-size: 1.1rem;
 }
-.shelf-figs {
-  display: flex;
-  gap: 18px;
-  flex-wrap: wrap;
-}
-.shelf-figs div {
-  display: grid;
-  gap: 1px;
-}
-.shelf-figs small {
-  color: var(--muted);
-  font-size: 0.76rem;
-}
-.shelf-figs b {
-  font-size: 1.05rem;
-}
 
 .phone-table {
   width: 100%;
@@ -908,11 +1057,6 @@ function receiveMore(productId: string): void {
 }
 .model-row td:first-child b {
   display: block;
-}
-.avg-t {
-  color: var(--muted);
-  font-size: 0.74rem;
-  font-weight: 400;
 }
 .brand {
   color: var(--muted);
@@ -939,8 +1083,8 @@ function receiveMore(productId: string): void {
   font-size: 0.8rem;
 }
 .gap-row td {
-  background: color-mix(in srgb, var(--warn, #a86b00) 10%, transparent);
-  color: var(--warn, #a86b00);
+  background: var(--surface-2, var(--surface));
+  color: var(--muted);
   font-size: 0.82rem;
   padding: 6px 10px;
 }
@@ -1055,16 +1199,6 @@ function receiveMore(productId: string): void {
   font-size: 0.8rem;
   min-width: 44px;
 }
-.company-head td {
-  background: var(--surface-2, var(--surface));
-  border-top: 2px solid var(--border-strong);
-  font-size: 0.9rem;
-  padding-block: 6px;
-}
-.company-head .muted {
-  margin-inline-start: 6px;
-  font-size: 0.78rem;
-}
 .kind-tag {
   margin-inline-start: 6px;
   padding: 1px 6px;
@@ -1074,12 +1208,57 @@ function receiveMore(productId: string): void {
   color: var(--muted);
 }
 .no-imei {
-  color: var(--warn, #a86b00);
+  color: var(--muted);
 }
 .imei-fix {
   margin-inline-start: 6px;
   height: 26px;
   padding: 0 8px;
   font-size: 0.74rem;
+}
+
+.shelf-tools {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 0.82rem;
+}
+.model-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+}
+.count-sub {
+  display: block;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 400;
+}
+.model-actions {
+  white-space: nowrap;
+}
+.search-pill {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+.unit-row.unit-match td {
+  background: color-mix(in srgb, var(--ok) 10%, transparent);
+}
+.unit-imei2 {
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+.sort-current {
+  font-size: 0.8rem;
+}
+.company-toggle {
+  justify-self: start;
 }
 </style>

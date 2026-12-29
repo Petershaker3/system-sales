@@ -115,6 +115,25 @@ pub enum StockError {
     AdjustmentReasonInvalid,
     /// A stock count found surplus units without a positive cost to value them.
     CountUnitCostRequired,
+    /// The live balance moved after counting started (a sale or receipt
+    /// during the count), so approving the counted figure would book that
+    /// movement as a false shortage/surplus. The whole approval is refused
+    /// and nothing is written; the operator recounts the named products.
+    CountChangedDuringCount {
+        /// Names of the products whose balance changed since the count began.
+        product_names: Vec<String>,
+    },
+    /// The manual counted quantity contradicts the missing IMEI units:
+    /// counted more than can be on the shelf while those registered devices
+    /// are missing (counted 9 of 10 with 5 registered unscanned). The old
+    /// settlement silently clamped to `on_hand - missing`, recording a
+    /// different shortage than the summary showed. Refused whole, before
+    /// the owner approval is spent, until the operator scans/marks the
+    /// devices or corrects the manual count.
+    CountManualImeiConflict {
+        /// Names of the conflicting products.
+        product_names: Vec<String>,
+    },
     /// Every piece on the shelf already carries a serial number, so registering
     /// one more would claim a device the shop does not have (`0035`).
     NoUntrackedPieces,
@@ -146,6 +165,8 @@ impl StockError {
             Self::ReceiptNoteInvalid => "RECEIPT_NOTE_INVALID",
             Self::AdjustmentReasonInvalid => "STOCK_ADJUSTMENT_REASON_INVALID",
             Self::CountUnitCostRequired => "STOCK_COUNT_UNIT_COST_REQUIRED",
+            Self::CountChangedDuringCount { .. } => "STOCK_COUNT_CHANGED_DURING_COUNT",
+            Self::CountManualImeiConflict { .. } => "STOCK_COUNT_MANUAL_IMEI_CONFLICT",
             Self::NoUntrackedPieces => "RECEIPT_NO_UNTRACKED_PIECES",
             Self::SupplierNotFound => "SUPPLIER_NOT_FOUND",
             Self::SupplierConflict => "SUPPLIER_CONFLICT",
@@ -179,6 +200,16 @@ impl fmt::Display for StockError {
             Self::CountUnitCostRequired => {
                 write!(f, "a positive unit cost is required for a surplus on zero stock")
             }
+            Self::CountChangedDuringCount { product_names } => write!(
+                f,
+                "stock changed during the count for: {}",
+                product_names.join(", ")
+            ),
+            Self::CountManualImeiConflict { product_names } => write!(
+                f,
+                "manual count conflicts with missing IMEI units for: {}",
+                product_names.join(", ")
+            ),
             Self::NoUntrackedPieces => {
                 write!(f, "every piece on hand already carries a serial number")
             }
@@ -276,6 +307,19 @@ impl From<BrandServiceError> for StockServiceError {
 }
 
 impl StockServiceError {
+    /// Extra operator-facing detail that a bare code cannot carry — today
+    /// only the names of the products that changed during a stock count, so
+    /// the screen can say exactly what to recount.
+    pub fn detail(&self) -> Option<String> {
+        match self {
+            Self::Stock(StockError::CountChangedDuringCount { product_names })
+            | Self::Stock(StockError::CountManualImeiConflict { product_names }) => {
+                Some(product_names.join("، "))
+            }
+            _ => None,
+        }
+    }
+
     /// Delegates to whichever domain enum produced it, so no code is invented at
     /// this layer and the drift guard keeps covering every table.
     pub fn code(&self) -> &'static str {
@@ -2130,6 +2174,52 @@ pub async fn list_all_units_in_stock(
     Ok(units)
 }
 
+/// Authoritative shelf cost per active product (`stock_levels.total_cost_minor`,
+/// legacy FIFO summed), for screens that value a shelf — phones included,
+/// where summing registered IMEI costs alone misses handsets received by
+/// quantity. Manager cost role only, like the unit costs beside it; a
+/// seller is refused rather than handed zeros that look like free stock.
+pub struct StockTotalView {
+    pub product_id: String,
+    pub quantity: i64,
+    pub total_cost_minor: Option<i64>,
+}
+
+pub async fn list_stock_totals(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+) -> Result<Vec<StockTotalView>, StockServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::ManageInventory)?;
+    if !session.role().allows(Permission::ViewCostAndProfit) {
+        return Err(DomainError::PermissionDenied.into());
+    }
+    let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let ids = repo::list_active_product_ids(&mut conn)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let mut out = Vec::with_capacity(ids.len());
+    for id in ids {
+        let stored = load_position(&mut conn, &id).await?;
+        let layers = repo::list_layers(&mut conn, &id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        let (quantity, total_cost_minor) = match legacy_average(&id, stored.as_ref(), layers)? {
+            Some(average) => (average.on_hand, Some(average.total_cost_minor)),
+            None => (
+                stored.as_ref().map(|position| position.quantity).unwrap_or(0),
+                stored.and_then(|position| position.total_cost_minor),
+            ),
+        };
+        out.push(StockTotalView {
+            product_id: id,
+            quantity,
+            total_cost_minor,
+        });
+    }
+    Ok(out)
+}
+
 /// What the whole stock is worth at cost, and how many pieces it holds.
 ///
 /// The owner measures his stock at the wholesale price, never at the sale price
@@ -2280,6 +2370,84 @@ pub struct StockCountReconcileOutcome {
     pub retired_units: usize,
     pub net_quantity_delta: i64,
     pub net_cost_delta_minor: i64,
+    /// The count session the movements were linked to, when one was given.
+    pub session_id: Option<String>,
+}
+
+/// One counted product inside a count session: the count itself plus the
+/// balance frozen when counting started.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockCountSessionItem {
+    pub item: StockCountItemInput,
+    /// Balance at count start. `Some` makes approval refuse the whole count
+    /// when the live balance moved since — a sale or receipt during counting
+    /// must never be booked as a false shortage or surplus, and the counted
+    /// figure is an absolute shelf reading, so there is no safe arithmetic
+    /// adjustment: the changed products are named for a recount instead.
+    /// `None` keeps the old absolute behaviour (single-item corrections).
+    pub expected_quantity: Option<i64>,
+    /// Stock movements recorded for this product when counting started.
+    /// `Some` makes approval refuse when the movement count changed even
+    /// if the balance returned to the same figure (sale + return during
+    /// counting — ABA), which a quantity comparison cannot see.
+    pub expected_movement_count: Option<i64>,
+}
+
+/// Did this product move under the count? Pure, so the rule is testable
+/// without a database.
+fn changed_during_count(
+    expected_quantity: Option<i64>,
+    current_quantity: i64,
+    every_missing_unit_still_in_stock: bool,
+) -> bool {
+    match expected_quantity {
+        None => false,
+        Some(expected) => expected != current_quantity || !every_missing_unit_still_in_stock,
+    }
+}
+
+/// ABA guard: any new movement since the snapshot is a change, even when
+/// sale + return brought the quantity back to the frozen figure.
+fn movements_changed(expected: Option<i64>, current: i64) -> bool {
+    matches!(expected, Some(expected) if expected != current)
+}
+
+/// Manual/IMEI conflict: counted more than can physically be there while
+/// the missing registered devices are absent.
+fn manual_imei_conflict(counted_quantity: i64, on_hand: i64, missing_count: i64) -> bool {
+    missing_count > 0 && counted_quantity > on_hand - missing_count
+}
+
+/// A session id is a short label (`SC-20261229-AB12`), never free prose: it
+/// lands in `document_id`, the movement note and the audit JSON.
+fn clean_session_id(session_id: Option<&str>) -> Result<Option<String>, StockServiceError> {
+    match session_id {
+        None => Ok(None),
+        Some(raw) => {
+            let clean = raw.trim();
+            let valid = !clean.is_empty()
+                && clean.chars().count() <= 64
+                && clean
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+            if valid {
+                Ok(Some(clean.to_owned()))
+            } else {
+                Err(StockError::AdjustmentReasonInvalid.into())
+            }
+        }
+    }
+}
+
+/// The note written on every movement of one count approval, capped at the
+/// column's 300 characters on a char boundary.
+fn count_movement_note(session_id: &str, reason: &str, note: Option<&str>) -> String {
+    let extra = note.map(str::trim).filter(|n| !n.is_empty());
+    let full = match extra {
+        Some(extra) => format!("جرد {session_id}: {reason} — {extra}"),
+        None => format!("جرد {session_id}: {reason}"),
+    };
+    full.chars().take(300).collect::<String>().trim_end().to_owned()
 }
 
 /// Reconcile physical stock count discrepancies and missing IMEI units (`ADR-034`, Plan item 2.4).
@@ -2292,6 +2460,31 @@ pub async fn reconcile_stock_count(
     reason: &str,
     items: &[StockCountItemInput],
 ) -> Result<StockCountReconcileOutcome, StockServiceError> {
+    let session_items: Vec<StockCountSessionItem> = items
+        .iter()
+        .cloned()
+        .map(|item| StockCountSessionItem {
+            item,
+            expected_quantity: None,
+            expected_movement_count: None,
+        })
+        .collect();
+    reconcile_stock_count_session(pool, tokens, reason, None, None, &session_items).await
+}
+
+/// One count session's approval: every movement it writes carries the
+/// session id as `document_id` and the reason/note as `note` (`0064`), so
+/// «جرد يوم كذا طلع إيه؟» is one ledger query. Atomic: the changed-during-
+/// count check runs before the owner approval is spent and before any
+/// write, and the whole batch commits or rolls back together.
+pub async fn reconcile_stock_count_session(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    reason: &str,
+    session_id: Option<&str>,
+    note: Option<&str>,
+    session_items: &[StockCountSessionItem],
+) -> Result<StockCountReconcileOutcome, StockServiceError> {
     let (session, approval) = authorize(pool, tokens, Sensitivity::Sensitive).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
@@ -2300,17 +2493,107 @@ pub async fn reconcile_stock_count(
     if clean_reason.is_empty() || clean_reason.chars().count() > 300 {
         return Err(StockError::AdjustmentReasonInvalid.into());
     }
-    let retired_note = format!("جرد: {clean_reason}");
+    let clean_session_id = clean_session_id(session_id)?;
+    let movement_note = clean_session_id
+        .as_deref()
+        .map(|id| count_movement_note(id, clean_reason, note));
+    let retired_note = match &clean_session_id {
+        Some(id) => format!("جرد {id}: {clean_reason}"),
+        None => format!("جرد: {clean_reason}"),
+    };
+    let items: Vec<&StockCountItemInput> =
+        session_items.iter().map(|entry| &entry.item).collect();
 
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
+
+    // Sale/receipt during counting: compare every frozen expectation with
+    // the live balance BEFORE spending the owner approval or writing
+    // anything. Any movement refuses the whole approval and names the
+    // products to recount; the draft on the device is untouched.
+    let mut changed_names: Vec<String> = Vec::new();
+    let mut conflict_names: Vec<String> = Vec::new();
+    for entry in session_items {
+        let item = &entry.item;
+        ensure_product(&mut tx, &item.product_id).await?;
+        let current_quantity = load_position(&mut tx, &item.product_id)
+            .await?
+            .map(|position| position.quantity)
+            .unwrap_or(0);
+        // Conflict is checked for every item, session or not, before the
+        // approval is spent: settlement must never clamp silently.
+        if !item.missing_unit_ids.is_empty() {
+            let in_stock = unit_repo::list_in_stock_for_product(&mut tx, &item.product_id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+            let missing_count = in_stock
+                .iter()
+                .filter(|unit| item.missing_unit_ids.iter().any(|id| id == &unit.id))
+                .count() as i64;
+            if manual_imei_conflict(item.counted_quantity, current_quantity, missing_count) {
+                let name = supplier_repo::product_name(&mut tx, &item.product_id)
+                    .await
+                    .map_err(|_| DomainError::StorageUnavailable)?
+                    .unwrap_or_else(|| item.product_id.clone());
+                if !conflict_names.contains(&name) {
+                    conflict_names.push(name);
+                }
+            }
+        }
+        if entry.expected_quantity.is_none() && entry.expected_movement_count.is_none() {
+            continue;
+        }
+        let every_missing_still_in_stock = if item.missing_unit_ids.is_empty() {
+            true
+        } else {
+            let in_stock = unit_repo::list_in_stock_for_product(&mut tx, &item.product_id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+            item.missing_unit_ids
+                .iter()
+                .all(|id| in_stock.iter().any(|unit| &unit.id == id))
+        };
+        let current_movement_count = repo::count_movements(&mut tx, &item.product_id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        if changed_during_count(
+            entry.expected_quantity,
+            current_quantity,
+            every_missing_still_in_stock,
+        ) || movements_changed(entry.expected_movement_count, current_movement_count)
+        {
+            let name = supplier_repo::product_name(&mut tx, &item.product_id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?
+                .unwrap_or_else(|| item.product_id.clone());
+            if !changed_names.contains(&name) {
+                changed_names.push(name);
+            }
+        }
+    }
+    if !conflict_names.is_empty() {
+        return Err(StockError::CountManualImeiConflict {
+            product_names: conflict_names,
+        }
+        .into());
+    }
+    if !changed_names.is_empty() {
+        return Err(StockError::CountChangedDuringCount {
+            product_names: changed_names,
+        }
+        .into());
+    }
+
     let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval).await?;
 
+    let audit_session = clean_session_id
+        .as_ref()
+        .map_or(String::new(), |id| format!(r#","stock_count_session":"{id}""#));
     let mut adjusted_products = 0usize;
     let mut retired_units_total = 0usize;
     let mut net_quantity_delta = 0i64;
     let mut net_cost_delta_minor = 0i64;
 
-    for item in items {
+    for item in &items {
         if item.counted_quantity < 0 {
             return Err(StockError::Cost(CostError::NegativeQuantity).into());
         }
@@ -2329,14 +2612,10 @@ pub async fn reconcile_stock_count(
             .collect();
         let explicit_missing_count = explicit_missing.len() as i64;
 
-        // If explicit missing units are specified, the counted quantity cannot exceed
-        // `current.on_hand - explicit_missing_count`.
-        let effective_counted = if explicit_missing_count > 0 {
-            item.counted_quantity
-                .min((current.on_hand - explicit_missing_count).max(0))
-        } else {
-            item.counted_quantity
-        };
+        // A counted quantity above `on_hand - explicit_missing` was already
+        // refused as a manual/IMEI conflict above; never clamp it here into
+        // a different shortage than the summary showed.
+        let effective_counted = item.counted_quantity;
 
         let qty_delta = effective_counted - current.on_hand;
         if qty_delta == 0 && explicit_missing.is_empty() {
@@ -2443,10 +2722,10 @@ pub async fn reconcile_stock_count(
                     reverses_movement_id: None,
                     supplier_name: None,
                     receipt_kind: None,
-                    document_id: None,
+                    document_id: clean_session_id.clone(),
                     document_ref: None,
                     purchase_date: None,
-                    note: None,
+                    note: movement_note.clone(),
                     supplier_id: None,
                     purchase_invoice_id: None,
                 },
@@ -2460,7 +2739,7 @@ pub async fn reconcile_stock_count(
                 audit::event::STOCK_REMOVED,
                 now,
                 Some(format!(
-                    r#"{{"product":"{}","quantity":{},"cost_minor":{},"method":"{}","on_hand":{},"reason":"{}"{}}}"#,
+                    r#"{{"product":"{}","quantity":{},"cost_minor":{},"method":"{}","on_hand":{},"reason":"{}"{}{}}}"#,
                     item.product_id,
                     remove_qty,
                     total_cost_removed,
@@ -2469,7 +2748,8 @@ pub async fn reconcile_stock_count(
                     clean_reason.replace('"', "\\\""),
                     approved_by
                         .as_ref()
-                        .map_or(String::new(), |id| format!(r#","approved_by":"{id}""#))
+                        .map_or(String::new(), |id| format!(r#","approved_by":"{id}""#)),
+                    audit_session.clone()
                 )),
             )
             .await
@@ -2524,10 +2804,10 @@ pub async fn reconcile_stock_count(
                     reverses_movement_id: None,
                     supplier_name: None,
                     receipt_kind: None,
-                    document_id: None,
+                    document_id: clean_session_id.clone(),
                     document_ref: None,
                     purchase_date: None,
-                    note: None,
+                    note: movement_note.clone(),
                     supplier_id: None,
                     purchase_invoice_id: None,
                 },
@@ -2545,7 +2825,7 @@ pub async fn reconcile_stock_count(
                 audit::event::STOCK_RECEIVED,
                 now,
                 Some(format!(
-                    r#"{{"product":"{}","quantity":{},"unit_cost_minor":{},"method":"{}","on_hand":{},"supplier":null,"reason":"{}"{}}}"#,
+                    r#"{{"product":"{}","quantity":{},"unit_cost_minor":{},"method":"{}","on_hand":{},"supplier":null,"reason":"{}"{}{}}}"#,
                     item.product_id,
                     add_qty,
                     unit_cost,
@@ -2554,7 +2834,8 @@ pub async fn reconcile_stock_count(
                     clean_reason.replace('"', "\\\""),
                     approved_by
                         .as_ref()
-                        .map_or(String::new(), |id| format!(r#","approved_by":"{id}""#))
+                        .map_or(String::new(), |id| format!(r#","approved_by":"{id}""#)),
+                    audit_session.clone()
                 )),
             )
             .await
@@ -2575,6 +2856,7 @@ pub async fn reconcile_stock_count(
         retired_units: retired_units_total,
         net_quantity_delta,
         net_cost_delta_minor,
+        session_id: clean_session_id,
     })
 }
 
@@ -3426,4 +3708,59 @@ pub async fn owner_edit_stock(
         sale_price_minor: final_price,
         registered_unit_count,
     })
+}
+
+#[cfg(test)]
+mod stock_count_session_tests {
+    use super::{
+        changed_during_count, clean_session_id, count_movement_note, manual_imei_conflict,
+        movements_changed,
+    };
+
+    #[test]
+    fn a_sale_during_counting_is_a_change_not_a_shortage() {
+        // Counted against 5 on hand; a sale took the live balance to 4.
+        assert!(changed_during_count(Some(5), 4, true));
+        // A receipt during counting is equally a change.
+        assert!(changed_during_count(Some(5), 6, true));
+        // Nothing moved: approval may proceed.
+        assert!(!changed_during_count(Some(5), 5, true));
+        // A missing IMEI unit that is no longer in stock (sold mid-count)
+        // is a change even when the quantity happens to match.
+        assert!(changed_during_count(Some(5), 5, false));
+        // No frozen expectation (single-item correction): old behaviour.
+        assert!(!changed_during_count(None, 4, false));
+    }
+
+    #[test]
+    fn aba_and_manual_imei_conflict_are_changes_not_clamps() {
+        // Sale + return during counting: quantity back to 5, movements moved.
+        assert!(!changed_during_count(Some(5), 5, true));
+        assert!(movements_changed(Some(3), 5));
+        assert!(!movements_changed(Some(3), 3));
+        assert!(!movements_changed(None, 9));
+        // Counted 9 of 10, 5 registered missing: conflict, not shortage 1 or 5.
+        assert!(manual_imei_conflict(9, 10, 5));
+        assert!(manual_imei_conflict(12, 10, 5));
+        assert!(!manual_imei_conflict(5, 10, 5));
+        assert!(!manual_imei_conflict(3, 10, 5));
+        assert!(!manual_imei_conflict(12, 10, 0));
+    }
+
+    #[test]
+    fn session_ids_are_short_labels_and_notes_fit_the_column() {
+        assert_eq!(
+            clean_session_id(Some(" SC-20261229-AB12 ")).expect("valid"),
+            Some("SC-20261229-AB12".to_owned())
+        );
+        assert_eq!(clean_session_id(None).expect("none"), None);
+        assert!(clean_session_id(Some("")).is_err());
+        assert!(clean_session_id(Some("جرد النهاردة")).is_err());
+        assert!(clean_session_id(Some(&"x".repeat(65))).is_err());
+
+        let note = count_movement_note("SC-20261229-AB12", "جرد دوري", Some("رف المستعمل"));
+        assert_eq!(note, "جرد SC-20261229-AB12: جرد دوري — رف المستعمل");
+        let long = count_movement_note("SC-1", &"س".repeat(400), None);
+        assert!(long.chars().count() <= 300);
+    }
 }

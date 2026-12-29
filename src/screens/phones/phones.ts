@@ -11,6 +11,7 @@
 // screen.
 
 import { normalize } from '../../ui/arabic.ts';
+import { toLatinDigits } from '../../ui/format.ts';
 
 /** The part of a registered device this section needs (`api/inventory.ts`). */
 export interface PhoneUnitLike {
@@ -40,6 +41,8 @@ export interface PhoneProductLike {
    * — so the model's shelf is `registered + unregistered`, never just the units.
    */
   readonly onHand?: number;
+  /** Authoritative shelf cost (`stock_levels.total_cost_minor`), manager only. */
+  readonly totalCostMinor?: number | null;
   /** `serial_optional` / `serial_required` for anything sold by IMEI (`ADR-019`). */
   readonly tracking?: string;
   /** `keypad` («زراير») or `touch` («سمارت») from the phone's own record. */
@@ -62,14 +65,19 @@ export interface PhoneModelRow {
   readonly unregistered: number;
   readonly usedCount: number;
   readonly newCount: number;
-  /** What the shelf cost, summed from each handset's own cost. */
+  /** What the shelf cost: the authoritative stock total when loaded. */
   readonly costMinor: number;
+  /** Sum of registered handsets' own costs (per-IMEI detail). */
+  readonly registeredCostMinor: number;
   /** What the shelf is expected to bring at the catalogue price (`null` with no price). */
   readonly saleMinor: number | null;
   /** Average cost per handset, rounded down to the piastre; zero when none is held. */
   readonly avgCostMinor: number;
   /** The newest handset, for «آخر استلام» — the shelf's freshness at a glance. */
   readonly newestAt: number;
+  /** The oldest registered handset — «أقدم جهاز في الرف», never the newest. */
+  readonly oldestAt: number;
+  readonly categoryId: string | null;
   /** `keypad` («زراير») or `touch` («سمارت»); `null` when never typed. */
   readonly deviceType: 'touch' | 'keypad' | null;
 }
@@ -129,9 +137,12 @@ export function buildPhoneModels(
       usedCount: 0,
       newCount: 0,
       costMinor: 0,
+      registeredCostMinor: 0,
       saleMinor: 0,
       avgCostMinor: 0,
       newestAt: 0,
+      oldestAt: 0,
+      categoryId: product.categoryId ?? null,
       registered: 0,
       deviceType: product.deviceType ?? null,
     });
@@ -150,9 +161,12 @@ export function buildPhoneModels(
       usedCount: 0,
       newCount: 0,
       costMinor: 0,
+      registeredCostMinor: 0,
       saleMinor: 0,
       avgCostMinor: 0,
       newestAt: 0,
+      oldestAt: 0,
+      categoryId: product?.categoryId ?? null,
       registered: 0,
       deviceType: product?.deviceType ?? null,
     };
@@ -165,16 +179,29 @@ export function buildPhoneModels(
       usedCount: row.usedCount + (used ? 1 : 0),
       newCount: row.newCount + (used ? 0 : 1),
       costMinor: row.costMinor + cost,
+      registeredCostMinor: row.registeredCostMinor + cost,
       newestAt: Math.max(row.newestAt, unit.createdAt),
+      oldestAt:
+        unit.createdAt > 0 && (row.oldestAt === 0 || unit.createdAt < row.oldestAt)
+          ? unit.createdAt
+          : row.oldestAt,
     });
   }
 
   return [...rows.values()]
     .map(({ registered, ...row }) => {
-      const onHand = byId.get(row.productId)?.onHand ?? registered;
+      const product = byId.get(row.productId);
+      const onHand = product?.onHand ?? registered;
       const available = Math.max(registered, onHand);
+      // Authoritative total includes unregistered handsets received by
+      // quantity; the registered sum alone under-reported purchase value.
+      const costMinor =
+        product?.totalCostMinor !== null && product?.totalCostMinor !== undefined
+          ? product.totalCostMinor
+          : row.registeredCostMinor;
       return {
         ...row,
+        costMinor,
         available,
         unregistered: available - registered,
         // What the shelf would bring: every handset on it, at the catalogue price.
@@ -184,7 +211,16 @@ export function buildPhoneModels(
         // The average is over the handsets whose cost is known — an unregistered
         // one has no cost figure anywhere, and inventing one would put a made-up
         // number in the owner's shelf value.
-        avgCostMinor: registered === 0 ? 0 : Math.floor(row.costMinor / registered),
+        // With the authoritative total the average covers every handset;
+        // without it, only the registered ones whose cost is known.
+        avgCostMinor:
+          product?.totalCostMinor !== null && product?.totalCostMinor !== undefined
+            ? available === 0
+              ? 0
+              : Math.floor(costMinor / available)
+            : registered === 0
+              ? 0
+              : Math.floor(row.registeredCostMinor / registered),
       };
     })
     .sort((a, b) => {
@@ -194,24 +230,46 @@ export function buildPhoneModels(
 }
 
 /**
+ * Does an IMEI answer the digits typed? Exact, or by its tail — the last four
+ * (or more) digits are what a person reads off a box. A run of digits from the
+ * middle of some other IMEI is not a match: it names no device.
+ */
+export function imeiMatches(query: string, imei: string, imei2?: string | null): boolean {
+  const digits = toLatinDigits(query).replace(/\D/g, '');
+  if (digits.length < 4) return false;
+  return [imei, imei2 ?? ''].some((value) => {
+    const clean = toLatinDigits(value).replace(/\D/g, '');
+    return clean !== '' && (clean === digits || clean.endsWith(digits));
+  });
+}
+
+/** Is what was typed an IMEI search (digits only, at least the last four)? */
+export function isImeiQuery(query: string): boolean {
+  const trimmed = toLatinDigits(query.trim());
+  return trimmed !== '' && /^[\d\s-]+$/.test(trimmed) && trimmed.replace(/\D/g, '').length >= 4;
+}
+
+/**
  * Does this handset match what was typed?
  *
- * The IMEI matches on its last digits too, because that is what a person reads
- * out loud from a phone box; a model matches on its name, a handset on its colour.
+ * The IMEI (either of the two) matches exact or by its tail; a model matches on
+ * its name, a handset on its colour.
  */
 export function matchesPhone(
   query: string,
-  fields: { readonly name?: string; readonly imei?: string; readonly color?: string | null },
+  fields: {
+    readonly name?: string;
+    readonly imei?: string;
+    readonly imei2?: string | null;
+    readonly color?: string | null;
+  },
 ): boolean {
   const q = normalize(query);
   if (q === '') return true;
-  const haystack = normalize(
-    `${fields.name ?? ''} ${fields.color ?? ''} ${fields.imei ?? ''}`,
-  );
-  if (haystack.includes(q)) return true;
-  const digits = q.replace(/\D/g, '');
-  if (digits.length >= 4 && (fields.imei ?? '').includes(digits)) return true;
-  return false;
+  if (imeiMatches(query, fields.imei ?? '', fields.imei2)) return true;
+  if (isImeiQuery(query)) return false;
+  const haystack = normalize(`${fields.name ?? ''} ${fields.color ?? ''}`);
+  return haystack.includes(q);
 }
 
 /** How many whole days a handset has been on the shelf. */
@@ -238,7 +296,10 @@ export interface PhoneHandset {
   readonly name: string;
   readonly brand: string;
   readonly imei: string;
+  readonly imei2?: string | null;
   readonly color: string;
+  /** Who sold a used handset to the shop, when it was written down. */
+  readonly sellerName?: string | null;
   readonly used: boolean;
   readonly costMinor: number;
   readonly salePriceMinor: number | null;
@@ -278,6 +339,12 @@ export interface PhoneShelfCard {
   readonly saleMinor: number | null;
   /** Average cost over the handsets whose cost is known. */
   readonly avgCostMinor: number;
+  /** Handsets carrying a registered IMEI — «منهم X برقم». */
+  readonly registered: number;
+  /** Oldest / newest registered handset (`0` when none is registered). */
+  readonly oldestAt: number;
+  readonly newestAt: number;
+  readonly categoryId: string | null;
 }
 
 /**
@@ -304,7 +371,13 @@ export function buildShelfCards(
     if (mine.length === 0 && unregistered === 0) continue;
 
     const count = mine.length + unregistered;
-    const costMinor = mine.reduce((sum, h) => sum + h.costMinor, 0);
+    const registeredKindCost = mine.reduce((sum, h) => sum + h.costMinor, 0);
+    // The unregistered remainder of the authoritative total sits on the
+    // shelf that holds the unregistered stock, so new+used still sum to
+    // the model's purchase value exactly once.
+    const remainder =
+      modelKind(model) === kind ? model.costMinor - model.registeredCostMinor : 0;
+    const costMinor = registeredKindCost + remainder;
     const brand =
       mine[0]?.brand ?? handsets.find((h) => h.productId === model.productId)?.brand ?? '';
 
@@ -319,7 +392,21 @@ export function buildShelfCards(
       count,
       costMinor,
       saleMinor: model.salePriceMinor === null ? null : model.salePriceMinor * count,
-      avgCostMinor: mine.length === 0 ? 0 : Math.floor(costMinor / mine.length),
+      avgCostMinor:
+        remainder !== 0
+          ? count === 0
+            ? 0
+            : Math.floor(costMinor / count)
+          : mine.length === 0
+            ? 0
+            : Math.floor(registeredKindCost / mine.length),
+      registered: mine.length,
+      oldestAt: mine.reduce(
+        (oldest, h) => (h.createdAt > 0 && (oldest === 0 || h.createdAt < oldest) ? h.createdAt : oldest),
+        0,
+      ),
+      newestAt: mine.reduce((newest, h) => Math.max(newest, h.createdAt), 0),
+      categoryId: model.categoryId,
     });
   }
 
@@ -427,4 +514,186 @@ export function kindCounts(
     else touch += 1;
   }
   return { touch, keypad };
+}
+
+// --- collapsed details, search, sorting (display only) -----------------------
+//
+// The model row is always visible; the IMEI lines live under «باقي التفاصيل»,
+// collapsed by default. These helpers decide what a search shows and in what
+// order the models sit, so the screen only renders the answer.
+
+/** Cost figures are the owner's: a seller reads counts and sale prices only. */
+export function canSeePhoneCost(role: string | null | undefined): boolean {
+  return role === 'manager';
+}
+
+/** How long the oldest (and newest) registered handset has sat on the shelf. */
+export function shelfAgeDays(
+  card: Pick<PhoneShelfCard, 'oldestAt' | 'newestAt'>,
+  nowMs: number,
+): { readonly oldestDays: number; readonly newestDays: number } | null {
+  if (card.oldestAt <= 0) return null;
+  return {
+    oldestDays: daysInStock(card.oldestAt, nowMs),
+    newestDays: daysInStock(card.newestAt, nowMs),
+  };
+}
+
+export type PhoneSort = 'default' | 'name' | 'newest' | 'oldest' | 'value';
+
+export const PHONE_SORT_LABELS: Record<PhoneSort, string> = {
+  default: 'الافتراضي (بالعدد)',
+  name: 'بالاسم',
+  newest: 'أحدث استلام',
+  oldest: 'أقدم في الرف',
+  value: 'أعلى قيمة',
+};
+
+const byBrandName = (a: PhoneShelfCard, b: PhoneShelfCard): number =>
+  (a.brand || '\uffff').localeCompare(b.brand || '\uffff', 'ar') ||
+  a.name.localeCompare(b.name, 'ar');
+
+/** Order the models of one shelf. Never mutates the input. */
+export function sortShelfCards<T extends PhoneShelfCard>(
+  cards: readonly T[],
+  sort: PhoneSort,
+): T[] {
+  const out = [...cards];
+  switch (sort) {
+    case 'name':
+      return out.sort(byBrandName);
+    case 'newest':
+      return out.sort((a, b) => b.newestAt - a.newestAt || byBrandName(a, b));
+    case 'oldest':
+      // The model whose oldest device has waited longest first; a model with
+      // no registered device has no age to rank, so it goes last.
+      return out.sort((a, b) => {
+        if (a.oldestAt === 0 && b.oldestAt === 0) return byBrandName(a, b);
+        if (a.oldestAt === 0) return 1;
+        if (b.oldestAt === 0) return -1;
+        return a.oldestAt - b.oldestAt || byBrandName(a, b);
+      });
+    case 'value':
+      // Sale value, not cost: the order itself must not leak cost to a seller.
+      return out.sort(
+        (a, b) => (b.saleMinor ?? -1) - (a.saleMinor ?? -1) || b.count - a.count || byBrandName(a, b),
+      );
+    default:
+      return out.sort((a, b) => b.count - a.count || byBrandName(a, b));
+  }
+}
+
+/** What one model shows under a search, and whether it opens by itself. */
+export interface PhoneSearchView {
+  /** Handsets to show when the details are open. */
+  readonly handsets: readonly PhoneHandset[];
+  /** How many of the model's handsets the search picked out. */
+  readonly matched: number;
+  /** The model's whole count, quantity included — «matched من total بالبحث». */
+  readonly total: number;
+  /** True when the search narrowed to devices: open the model unasked. */
+  readonly autoExpand: boolean;
+  /** True when the search narrowed the model, so the count needs explaining. */
+  readonly narrowed: boolean;
+}
+
+/**
+ * Apply a search to one model card. `null` means the model is not in the
+ * results at all.
+ *
+ * An IMEI search (exact or last digits, either IMEI) picks devices, opens the
+ * model, and says «1 من 10 بالبحث». A model/brand search keeps the whole model
+ * (details stay collapsed until asked). A colour search picks devices like an
+ * IMEI search does.
+ */
+export function searchShelfCard(card: PhoneShelfCard, query: string): PhoneSearchView | null {
+  const q = query.trim();
+  if (q === '') {
+    return { handsets: card.handsets, matched: card.count, total: card.count, autoExpand: false, narrowed: false };
+  }
+  if (isImeiQuery(q)) {
+    const handsets = card.handsets.filter((h) => imeiMatches(q, h.imei, h.imei2));
+    if (handsets.length === 0) return null;
+    return { handsets, matched: handsets.length, total: card.count, autoExpand: true, narrowed: true };
+  }
+  if (matchesPhone(q, { name: `${card.name} ${card.brand}` })) {
+    return { handsets: card.handsets, matched: card.count, total: card.count, autoExpand: false, narrowed: false };
+  }
+  const handsets = card.handsets.filter((h) => matchesPhone(q, { color: h.color }));
+  if (handsets.length === 0) return null;
+  return { handsets, matched: handsets.length, total: card.count, autoExpand: true, narrowed: true };
+}
+
+// Collapse state: two sets, because a search-opened model must still be
+// closable by hand without forgetting what the owner opened himself.
+export interface PhoneExpansion {
+  readonly opened: ReadonlySet<string>;
+  readonly searchClosed: ReadonlySet<string>;
+}
+
+export function phoneCardKey(kind: PhoneKind, productId: string): string {
+  return `${kind}:${productId}`;
+}
+
+export function isCardExpanded(key: string, state: PhoneExpansion, autoExpand: boolean): boolean {
+  return autoExpand ? !state.searchClosed.has(key) : state.opened.has(key);
+}
+
+export function toggleCardExpansion(
+  key: string,
+  state: PhoneExpansion,
+  autoExpand: boolean,
+): PhoneExpansion {
+  const opened = new Set(state.opened);
+  const searchClosed = new Set(state.searchClosed);
+  if (autoExpand) {
+    if (searchClosed.has(key)) searchClosed.delete(key);
+    else searchClosed.add(key);
+  } else if (opened.has(key)) {
+    opened.delete(key);
+  } else {
+    opened.add(key);
+  }
+  return { opened, searchClosed };
+}
+
+export function expandAllCards(
+  keys: readonly string[],
+  state: PhoneExpansion,
+): PhoneExpansion {
+  return { opened: new Set([...state.opened, ...keys]), searchClosed: new Set() };
+}
+
+export function collapseAllCards(
+  keys: readonly string[],
+  state: PhoneExpansion,
+): PhoneExpansion {
+  const opened = new Set(state.opened);
+  for (const key of keys) opened.delete(key);
+  return { opened, searchClosed: new Set([...state.searchClosed, ...keys]) };
+}
+
+/**
+ * The last merchant each model was received from, from the receiving log
+ * (newest first). A model nobody named a merchant for is simply absent —
+ * the screen shows nothing rather than inventing one.
+ */
+export function latestMerchantByProduct(
+  receipts: readonly { readonly productId: string; readonly supplierName: string | null }[],
+): Map<string, string> {
+  const out = new Map<string, string>();
+  for (const receipt of receipts) {
+    const name = receipt.supplierName?.trim();
+    if (name && !out.has(receipt.productId)) out.set(receipt.productId, name);
+  }
+  return out;
+}
+
+/** «ضمان 12 شهر» from the shop's warranty setting (months); `null` when unset. */
+export function warrantyText(monthsRaw: string | number | null | undefined): string | null {
+  const months = typeof monthsRaw === 'number' ? monthsRaw : Number.parseInt(monthsRaw ?? '', 10);
+  if (!Number.isFinite(months) || months <= 0) return null;
+  if (months === 1) return 'ضمان شهر';
+  if (months === 2) return 'ضمان شهرين';
+  return `ضمان ${months} شهر`;
 }

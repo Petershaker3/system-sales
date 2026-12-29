@@ -39,12 +39,17 @@ type Ctx<'a> = State<'a, IdentityContext>;
 #[serde(rename_all = "camelCase")]
 pub struct InventoryCommandError {
     pub code: &'static str,
+    /// Operator-facing extra a bare code cannot carry (e.g. the products
+    /// that changed during a stock count). Absent for ordinary refusals.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 impl From<StockServiceError> for InventoryCommandError {
     fn from(error: StockServiceError) -> Self {
         Self {
             code: error.code(),
+            detail: error.detail(),
         }
     }
 }
@@ -53,6 +58,7 @@ impl From<imei_use_cases::SetImeiError> for InventoryCommandError {
     fn from(error: imei_use_cases::SetImeiError) -> Self {
         Self {
             code: error.code(),
+            detail: None,
         }
     }
 }
@@ -61,6 +67,7 @@ impl From<crate::services::inventory::stock::StockError> for InventoryCommandErr
     fn from(error: crate::services::inventory::stock::StockError) -> Self {
         Self {
             code: error.code(),
+            detail: None,
         }
     }
 }
@@ -164,7 +171,7 @@ pub async fn receive_stock(
     imeis: Option<Vec<String>>,
 ) -> Result<StockOutcomeDto, InventoryCommandError> {
     let supplier = SupplierName::parse_optional(supplier_name.as_deref().unwrap_or(""))
-        .map_err(|error| InventoryCommandError { code: error.code() })?;
+        .map_err(|error| InventoryCommandError { code: error.code(), detail: None })?;
     let imeis = imeis.unwrap_or_default();
     let outcome = use_cases::receive_with_units(
         &ctx.pool,
@@ -319,12 +326,39 @@ pub async fn list_all_product_units(
         .collect())
 }
 
+/// Authoritative shelf cost per product, manager only.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StockTotalDto {
+    pub product_id: String,
+    pub quantity: i64,
+    pub total_cost_minor: Option<i64>,
+}
+
+#[tauri::command]
+pub async fn list_stock_totals(
+    ctx: Ctx<'_>,
+) -> Result<Vec<StockTotalDto>, InventoryCommandError> {
+    let totals = use_cases::list_stock_totals(&ctx.pool, ctx.tokens.as_ref()).await?;
+    Ok(totals
+        .into_iter()
+        .map(|t| StockTotalDto {
+            product_id: t.product_id,
+            quantity: t.quantity,
+            total_cost_minor: t.total_cost_minor,
+        })
+        .collect())
+}
+
 /// One product's physical count input during a Stock Count reconciliation (`ADR-034`).
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct StockCountItemInputDto {
     pub product_id: String,
     pub counted_quantity: i64,
+    /// Balance frozen when counting started; approval refuses if it moved.
+    pub expected_quantity: Option<i64>,
+    pub expected_movement_count: Option<i64>,
     pub missing_unit_ids: Option<Vec<String>>,
     pub unit_cost_minor: Option<i64>,
 }
@@ -337,6 +371,7 @@ pub struct StockCountReconcileOutcomeDto {
     pub retired_units: usize,
     pub net_quantity_delta: i64,
     pub net_cost_delta_minor: i64,
+    pub session_id: Option<String>,
 }
 
 /// Reconcile physical stock count discrepancies and missing IMEI units (`ADR-034`, Plan item 2.4).
@@ -346,24 +381,38 @@ pub struct StockCountReconcileOutcomeDto {
 pub async fn reconcile_stock_count(
     ctx: Ctx<'_>,
     reason: String,
+    session_id: Option<String>,
+    note: Option<String>,
     items: Vec<StockCountItemInputDto>,
 ) -> Result<StockCountReconcileOutcomeDto, InventoryCommandError> {
-    let inputs: Vec<use_cases::StockCountItemInput> = items
+    let inputs: Vec<use_cases::StockCountSessionItem> = items
         .into_iter()
-        .map(|item| use_cases::StockCountItemInput {
-            product_id: item.product_id,
-            counted_quantity: item.counted_quantity,
-            missing_unit_ids: item.missing_unit_ids.unwrap_or_default(),
-            unit_cost_minor: item.unit_cost_minor,
+        .map(|item| use_cases::StockCountSessionItem {
+            expected_quantity: item.expected_quantity,
+            expected_movement_count: item.expected_movement_count,
+            item: use_cases::StockCountItemInput {
+                product_id: item.product_id,
+                counted_quantity: item.counted_quantity,
+                missing_unit_ids: item.missing_unit_ids.unwrap_or_default(),
+                unit_cost_minor: item.unit_cost_minor,
+            },
         })
         .collect();
-    let outcome =
-        use_cases::reconcile_stock_count(&ctx.pool, ctx.tokens.as_ref(), &reason, &inputs).await?;
+    let outcome = use_cases::reconcile_stock_count_session(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &reason,
+        session_id.as_deref(),
+        note.as_deref(),
+        &inputs,
+    )
+    .await?;
     Ok(StockCountReconcileOutcomeDto {
         adjusted_products: outcome.adjusted_products,
         retired_units: outcome.retired_units,
         net_quantity_delta: outcome.net_quantity_delta,
         net_cost_delta_minor: outcome.net_cost_delta_minor,
+        session_id: outcome.session_id,
     })
 }
 
@@ -524,9 +573,9 @@ pub async fn receive_document(
     lines: Vec<ReceiveLineInputDto>,
 ) -> Result<ReceivedDocumentDto, InventoryCommandError> {
     let kind = ReceiptKind::parse(&receipt_kind)
-        .map_err(|error| InventoryCommandError { code: error.code() })?;
+        .map_err(|error| InventoryCommandError { code: error.code(), detail: None })?;
     let supplier = SupplierName::parse_optional(supplier_name.as_deref().unwrap_or(""))
-        .map_err(|error| InventoryCommandError { code: error.code() })?;
+        .map_err(|error| InventoryCommandError { code: error.code(), detail: None })?;
     let paperwork = ReceiptPaperwork {
         document_id: None,
         request_id,
@@ -914,6 +963,7 @@ pub async fn owner_edit_stock(
             disposition: match edit.disposition.as_deref() {
                 Some(raw) => Some(Disposition::parse(raw).ok_or(InventoryCommandError {
                     code: crate::domain::catalog::CatalogError::PermissionDenied.code(),
+                    detail: None,
                 })?),
                 None => None,
             },

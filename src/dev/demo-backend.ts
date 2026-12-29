@@ -49,6 +49,7 @@ interface DemoProduct {
   variantOrder?: number | null;
   onHand: number;
   totalCostMinor: number;
+  movementCount?: number;
   /** The item's default merchant (`0060`); absent until first sourced. */
   supplierId?: string | null;
   soldRecently: number;
@@ -2919,6 +2920,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
           variantOrder: x.variantOrder ?? null,
           onHand: x.onHand,
           soldRecently: x.soldRecently,
+          movementCount: x.movementCount ?? 0,
         }))
         .sort((a, b) => a.name.localeCompare(b.name, 'ar')),
       categories: ordered().map(categoryDto),
@@ -4332,6 +4334,12 @@ const handlers: Record<string, (args: Args) => unknown> = {
     requireManager(true);
     return positionDto(findProduct(str(args, 'productId')));
   },
+  list_stock_totals: () => {
+    requireManager();
+    return products
+      .filter((x) => x.status === 'active')
+      .map((x) => ({ productId: x.id, quantity: x.onHand, totalCostMinor: x.totalCostMinor }));
+  },
   list_suppliers: () => {
     requireManager();
     return [...suppliers]
@@ -4815,8 +4823,51 @@ const handlers: Record<string, (args: Args) => unknown> = {
   reconcile_stock_count: (args) => {
     requireManager();
     if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    approvedOnce = false;
     const rawItems = Array.isArray(args?.['items']) ? (args['items'] as Record<string, unknown>[]) : [];
+    const sessionId = typeof args?.['sessionId'] === 'string' ? args['sessionId'] : null;
+    // Sale/receipt during counting (mirrors Rust): every frozen expectation
+    // is checked BEFORE the approval is spent or anything is mutated, so a
+    // changed balance refuses the whole count and names what to recount —
+    // never a false shortage booked from a stale absolute figure.
+    const changedNames: string[] = [];
+    for (const raw of rawItems) {
+      const expected = raw['expectedQuantity'];
+      if (typeof expected !== 'number') continue;
+      const x = findProduct(typeof raw['productId'] === 'string' ? raw['productId'] : '');
+      const missingIds = Array.isArray(raw['missingUnitIds'])
+        ? (raw['missingUnitIds'] as string[])
+        : [];
+      const everyMissingStillInStock = missingIds.every((id) =>
+        productUnits.some((u) => u.id === id && u.productId === x.id && u.status === 'in_stock')
+      );
+      const expectedMoves = raw['expectedMovementCount'];
+      if (
+        (expected !== x.onHand ||
+          !everyMissingStillInStock ||
+          (typeof expectedMoves === 'number' && expectedMoves !== (x.movementCount ?? 0))) &&
+        !changedNames.includes(x.name)
+      ) {
+        changedNames.push(x.name);
+      }
+    }
+    // Manual/IMEI conflict refuses whole, never clamps (mirrors Rust).
+    for (const raw of rawItems) {
+      const x = findProduct(typeof raw['productId'] === 'string' ? raw['productId'] : '');
+      const missingIds = Array.isArray(raw['missingUnitIds'])
+        ? (raw['missingUnitIds'] as string[])
+        : [];
+      const missingCount = productUnits.filter(
+        (u) => u.productId === x.id && u.status === 'in_stock' && missingIds.includes(u.id)
+      ).length;
+      const countedQty = Number(raw['countedQuantity'] ?? x.onHand);
+      if (missingCount > 0 && countedQty > x.onHand - missingCount) {
+        throw { code: 'STOCK_COUNT_MANUAL_IMEI_CONFLICT', detail: x.name };
+      }
+    }
+    if (changedNames.length > 0) {
+      throw { code: 'STOCK_COUNT_CHANGED_DURING_COUNT', detail: changedNames.join('، ') };
+    }
+    approvedOnce = false;
     let adjustedProducts = 0;
     let retiredUnits = 0;
     let netQuantityDelta = 0;
@@ -4834,10 +4885,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
         (u) => u.productId === x.id && u.status === 'in_stock'
       );
       const explicitMissing = inStockForProduct.filter((u) => missingIds.includes(u.id));
-      const effectiveCounted =
-        explicitMissing.length > 0
-          ? Math.min(counted, Math.max(0, x.onHand - explicitMissing.length))
-          : counted;
+      const effectiveCounted = counted;
       const qtyDelta = effectiveCounted - x.onHand;
       if (qtyDelta === 0 && explicitMissing.length === 0) continue;
 
@@ -4871,6 +4919,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
         x.onHand = effectiveCounted;
         x.totalCostMinor = Math.max(0, x.totalCostMinor - totalRemovedCost);
         adjustedProducts += 1;
+        x.movementCount = (x.movementCount ?? 0) + 1;
         netQuantityDelta -= removeQty;
         netCostDeltaMinor -= totalRemovedCost;
       } else if (qtyDelta > 0) {
@@ -4891,6 +4940,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
           }
         }
         adjustedProducts += 1;
+        x.movementCount = (x.movementCount ?? 0) + 1;
         netQuantityDelta += addQty;
         netCostDeltaMinor += costAdded;
       }
@@ -4901,6 +4951,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       retiredUnits,
       netQuantityDelta,
       netCostDeltaMinor,
+      sessionId,
     };
   },
   remove_stock: (args) => {

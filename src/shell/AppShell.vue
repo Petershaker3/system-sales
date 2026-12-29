@@ -620,7 +620,7 @@ async function restartNow(): Promise<void> {
           :incoming-product="receiveProduct"
           :incoming-nonce="receiveNonce"
         />
-        <PhonesScreen v-else-if="screen === 'phones'" />
+        <PhonesScreen v-else-if="screen === 'phones'" :session="session" />
         <ReportsScreen
           v-else-if="screen === 'reports'"
           :session="session"

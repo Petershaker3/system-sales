@@ -145,6 +145,18 @@ pub async fn count_layers(
     Ok(count)
 }
 
+/// Stock movements ever recorded for one product — the stock-count ABA
+/// guard compares this against the snapshot taken when counting started.
+pub async fn count_movements(
+    conn: &mut SqliteConnection,
+    product_id: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1")
+        .bind(product_id)
+        .fetch_one(&mut *conn)
+        .await
+}
+
 /// Every active product's id: the sweep `stock_value` walks.
 pub async fn list_active_product_ids(
     conn: &mut SqliteConnection,

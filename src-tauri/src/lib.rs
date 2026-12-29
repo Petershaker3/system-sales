@@ -116,6 +116,7 @@ pub fn run() {
             commands::inventory::receive_opening_stock,
             commands::inventory::list_product_units,
             commands::inventory::list_all_product_units,
+            commands::inventory::list_stock_totals,
             commands::inventory::set_unit_imei,
             commands::inventory::update_unit_details,
             commands::inventory::remove_stock,

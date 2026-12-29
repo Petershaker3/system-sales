@@ -5,7 +5,32 @@
 import type { StockCountItemInput } from '../../api/inventory.ts';
 import { toLatinDigits } from '../../ui/format.ts';
 
-export type StockCountScope = 'all' | 'imei' | 'items';
+export type StockCountScopeKind =
+  | 'all'
+  | 'category'
+  | 'brand'
+  | 'selected'
+  | 'imei'
+  | 'items'
+  | 'shortages';
+
+/**
+ * The scope chosen BEFORE counting starts. It is the settlement boundary:
+ * only rows inside it are ever counted or reconciled, so a search typed
+ * during counting is a view filter and can never widen or narrow it.
+ */
+export interface StockCountScope {
+  readonly kind: StockCountScopeKind;
+  readonly categoryId?: string | null;
+  readonly categoryLabel?: string;
+  readonly brandId?: string | null;
+  readonly brandLabel?: string;
+  /** For `selected`: the exact products the search picked. */
+  readonly productIds?: readonly string[];
+  /** The search text that picked them, kept so a resumed draft can say so. */
+  readonly query?: string;
+}
+
 export type StockCountFilterTab = 'all' | 'discrepancies' | 'missing_imeis' | 'matched';
 
 export const STOCK_COUNT_REASONS: readonly string[] = [
@@ -33,8 +58,14 @@ export interface StockCountRowState {
   readonly name: string;
   readonly categoryId: string | null;
   readonly categoryLabel: string;
+  readonly brandId: string | null;
+  readonly brandLabel: string;
+  /** On the shortages list (manual or suggested) when the count started. */
+  readonly isShortage: boolean;
   readonly barcode: string | null;
   readonly isSerialized: boolean;
+  /** Stock movements for this product when the shelf was read (ABA guard). */
+  readonly movementCount?: number;
   readonly expectedQty: number;
   readonly countedQty: number;
   readonly touched: boolean;
@@ -83,9 +114,13 @@ export function createStockCountRows(
     readonly name: string;
     readonly categoryId: string | null;
     readonly categoryLabel: string;
+    readonly brandId?: string | null;
+    readonly brandLabel?: string;
+    readonly isShortage?: boolean;
     readonly barcode: string | null;
     readonly isSerialized: boolean;
     readonly onHand: number;
+    readonly movementCount?: number | undefined;
   }[],
   units: readonly {
     readonly id: string;
@@ -127,8 +162,12 @@ export function createStockCountRows(
       name: p.name,
       categoryId: p.categoryId,
       categoryLabel: p.categoryLabel,
+      brandId: p.brandId ?? null,
+      brandLabel: p.brandLabel ?? '',
+      isShortage: p.isShortage ?? false,
       barcode: p.barcode,
       isSerialized: p.isSerialized || hasUnits,
+      ...(p.movementCount !== undefined ? { movementCount: p.movementCount } : {}),
       expectedQty: p.onHand,
       countedQty: hasUnits ? unregQty : p.onHand,
       touched: false,
@@ -274,6 +313,27 @@ export function setRowCountedQty(
 }
 
 /**
+ * Blank the counted quantity: back to «لسه ما اتعدّش» (untouched), never
+ * zero. Zero is a real count the operator typed; blank is no count at all,
+ * and approval must not book it as a total shortage.
+ */
+export function clearRowCountedQty(
+  rows: readonly StockCountRowState[],
+  productId: string
+): StockCountRowState[] {
+  return rows.map((row) => {
+    if (row.productId !== productId) return row;
+    const unregQty = Math.max(0, row.expectedQty - row.units.length);
+    return {
+      ...row,
+      countedQty: row.units.length > 0 ? unregQty : row.expectedQty,
+      touched: false,
+      units: row.units.map((u) => ({ ...u, scanned: false })),
+    };
+  });
+}
+
+/**
  * Mark all unscanned IMEI units and untouched rows as matching system stock.
  */
 export function markAllRowsMatched(
@@ -287,6 +347,218 @@ export function markAllRowsMatched(
   }));
 }
 
+
+/** Does one row belong to the scope chosen before counting started? */
+export function rowInScope(row: StockCountRowState, scope: StockCountScope): boolean {
+  switch (scope.kind) {
+    case 'all':
+      return true;
+    case 'category':
+      // A snapshot of product ids (a main category expanded to its
+      // sub-categories at start) wins over the single category id.
+      return scope.productIds !== undefined && scope.productIds.length > 0
+        ? scope.productIds.includes(row.productId)
+        : scope.categoryId != null && row.categoryId === scope.categoryId;
+    case 'brand':
+      return scope.brandId != null && row.brandId === scope.brandId;
+    case 'selected':
+      return (scope.productIds ?? []).includes(row.productId);
+    case 'imei':
+      return row.isSerialized || row.units.length > 0;
+    case 'items':
+      return !row.isSerialized && row.units.length === 0;
+    case 'shortages':
+      return row.isShortage;
+  }
+}
+
+/** The rows a scope actually counts — the only rows settlement may touch. */
+export function rowsInScope(
+  rows: readonly StockCountRowState[],
+  scope: StockCountScope
+): StockCountRowState[] {
+  return rows.filter((row) => rowInScope(row, scope));
+}
+
+/** «كام صنف وكام قطعة» inside a scope, shown before the count starts. */
+export function scopeSize(
+  rows: readonly StockCountRowState[],
+  scope: StockCountScope
+): { readonly items: number; readonly pieces: number; readonly imeiUnits: number } {
+  const scoped = rowsInScope(rows, scope);
+  return {
+    items: scoped.length,
+    pieces: scoped.reduce((sum, row) => sum + row.expectedQty, 0),
+    imeiUnits: scoped.reduce((sum, row) => sum + row.units.length, 0),
+  };
+}
+
+/** Arabic label for a scope, for the header, the draft banner and the note. */
+export function scopeLabel(scope: StockCountScope): string {
+  switch (scope.kind) {
+    case 'all':
+      return 'كل المخزن';
+    case 'category':
+      return `تصنيف: ${scope.categoryLabel || '—'}`;
+    case 'brand':
+      return `شركة: ${scope.brandLabel || '—'}`;
+    case 'selected':
+      return `أصناف محددة (${(scope.productIds ?? []).length} صنف)`;
+    case 'imei':
+      return 'أجهزة الـ IMEI';
+    case 'items':
+      return 'الأصناف بالعدد';
+    case 'shortages':
+      return 'النواقص أولًا';
+  }
+}
+
+/**
+ * Search used while CHOOSING a «selected» scope: name, barcode, category,
+ * brand or IMEI. What it returns is what becomes the scope — unlike the
+ * in-count search, which only filters the view.
+ */
+export function searchScopeCandidates(
+  rows: readonly StockCountRowState[],
+  rawQuery: string
+): StockCountRowState[] {
+  const q = toLatinDigits(rawQuery).trim().toLowerCase();
+  if (!q) return [];
+  return rows.filter(
+    (row) =>
+      row.name.toLowerCase().includes(q) ||
+      (row.barcode !== null && toLatinDigits(row.barcode).toLowerCase().includes(q)) ||
+      row.categoryLabel.toLowerCase().includes(q) ||
+      row.brandLabel.toLowerCase().includes(q) ||
+      row.units.some(
+        (u) => u.imei.includes(q) || (u.imei2 !== null && u.imei2.includes(q))
+      )
+  );
+}
+
+/** Shortages first, then discrepancies, keeping the original order inside each. */
+export function sortShortagesFirst(
+  rows: readonly StockCountRowState[]
+): StockCountRowState[] {
+  const rank = (row: StockCountRowState): number =>
+    row.isShortage ? 0 : row.countedQty !== row.expectedQty || row.units.some((u) => !u.scanned) ? 1 : 2;
+  return rows
+    .map((row, index) => ({ row, index }))
+    .sort((a, b) => rank(a.row) - rank(b.row) || a.index - b.index)
+    .map(({ row }) => row);
+}
+
+/** A readable count-session number: `SC-20261229-AB12`. */
+export function makeStockCountSessionId(nowMs: number, random: number): string {
+  const d = new Date(nowMs);
+  const pad = (n: number): string => String(n).padStart(2, '0');
+  const stamp = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+  const suffix = Math.floor(Math.abs(random) * 36 ** 4)
+    .toString(36)
+    .toUpperCase()
+    .padStart(4, '0')
+    .slice(-4);
+  return `SC-${stamp}-${suffix}`;
+}
+
+/** Where the in-progress count draft lives on this device. */
+export const STOCK_COUNT_DRAFT_KEY = 'system-sales:stock-count-draft:v1';
+
+/**
+ * A count in progress, saved on every change so closing the modal (or a
+ * crash) never loses an hour of counting. `rows` are the SCOPED rows only,
+ * with `expectedQty` frozen at the moment the count started — that frozen
+ * expectation is what approval checks the live balance against, so a sale
+ * during counting is caught instead of becoming a false shortage.
+ */
+export interface StockCountDraft {
+  readonly version: 1;
+  readonly sessionId: string;
+  readonly startedAt: number;
+  readonly scope: StockCountScope;
+  readonly rows: readonly StockCountRowState[];
+  readonly reason: string;
+  readonly note: string;
+  readonly surplusCostInputs: Readonly<Record<string, string>>;
+}
+
+export function serializeStockCountDraft(draft: StockCountDraft): string {
+  return JSON.stringify(draft);
+}
+
+/** Parse a stored draft; anything malformed is «no draft», never a half count. */
+export function parseStockCountDraft(raw: string | null): StockCountDraft | null {
+  if (!raw) return null;
+  try {
+    const value = JSON.parse(raw) as Partial<StockCountDraft> | null;
+    if (
+      value === null ||
+      typeof value !== 'object' ||
+      value.version !== 1 ||
+      typeof value.sessionId !== 'string' ||
+      value.sessionId === '' ||
+      typeof value.startedAt !== 'number' ||
+      value.scope === undefined ||
+      typeof value.scope !== 'object' ||
+      value.scope === null ||
+      !Array.isArray(value.rows)
+    ) {
+      return null;
+    }
+    const kinds: readonly string[] = [
+      'all', 'category', 'brand', 'selected', 'imei', 'items', 'shortages',
+    ];
+    if (!kinds.includes(value.scope.kind)) return null;
+    for (const row of value.rows) {
+      if (
+        row === null ||
+        typeof row !== 'object' ||
+        typeof row.productId !== 'string' ||
+        typeof row.expectedQty !== 'number' ||
+        typeof row.countedQty !== 'number' ||
+        !Array.isArray(row.units)
+      ) {
+        return null;
+      }
+    }
+    return {
+      version: 1,
+      sessionId: value.sessionId,
+      startedAt: value.startedAt,
+      scope: value.scope,
+      rows: value.rows,
+      reason: typeof value.reason === 'string' ? value.reason : '',
+      note: typeof value.note === 'string' ? value.note : '',
+      surplusCostInputs:
+        value.surplusCostInputs !== null &&
+        typeof value.surplusCostInputs === 'object' &&
+        !Array.isArray(value.surplusCostInputs)
+          ? value.surplusCostInputs
+          : {},
+    };
+  } catch {
+    return null;
+  }
+}
+
+export interface StockCountDifferenceLine {
+  readonly productId: string;
+  readonly name: string;
+  /** Pieces short (shortage) or over (surplus), always positive. */
+  readonly qty: number;
+  /** Value at cost in piastres, or `null` when the unit cost is not known yet. */
+  readonly valueMinor: number | null;
+}
+
+export interface StockCountConflictLine {
+  readonly productId: string;
+  readonly name: string;
+  readonly countedQty: number;
+  readonly missingUnits: number;
+  /** Most that can physically be there while those devices are missing. */
+  readonly maxConsistentQty: number;
+}
+
 export interface StockCountSummary {
   readonly totalProducts: number;
   readonly matchedProducts: number;
@@ -297,13 +569,34 @@ export interface StockCountSummary {
   readonly shortageQtyTotal: number;
   readonly surplusQtyTotal: number;
   readonly missingUnitsCostMinor: number;
+  /** Shortage value at cost: missing IMEIs at their actual cost, the rest at average. */
+  readonly shortageValueMinor: number;
+  /** Surplus value at cost: average cost, or the typed cost on a zero-stock find. */
+  readonly surplusValueMinor: number;
+  /** True when some difference could not be valued (cost not loaded / not visible). */
+  readonly valueIncomplete: boolean;
+  readonly shortageItems: readonly StockCountDifferenceLine[];
+  readonly surplusItems: readonly StockCountDifferenceLine[];
+  /** Rows never touched and units never scanned — what «اعتبر الباقي مطابق» assumes. */
+  readonly untouchedRows: number;
+  /** Manual count contradicts unscanned IMEIs: approval is blocked. */
+  readonly conflictItems: readonly StockCountConflictLine[];
 }
 
 /**
- * Compute live KPIs and the list of missing IMEI units for the Stock Count screen.
+ * Compute live KPIs, the missing IMEI units and the difference VALUES for
+ * the review shown before the owner PIN.
+ *
+ * `unitCostMinorByProduct` is the weighted-average unit cost per product
+ * (loaded only for rows that actually differ); a missing entry values that
+ * line as unknown (`valueIncomplete`) rather than inventing a zero.
+ * `surplusCostMinorByProduct` is the typed unit cost for a zero-stock find.
+ * Missing IMEI units always value at their own actual cost.
  */
 export function computeStockCountSummary(
-  rows: readonly StockCountRowState[]
+  rows: readonly StockCountRowState[],
+  unitCostMinorByProduct: Readonly<Record<string, number | null>> = {},
+  surplusCostMinorByProduct: Readonly<Record<string, number | null>> = {}
 ): StockCountSummary {
   let matchedProducts = 0;
   let discrepancyProducts = 0;
@@ -313,9 +606,18 @@ export function computeStockCountSummary(
   let shortageQtyTotal = 0;
   let surplusQtyTotal = 0;
   let missingUnitsCostMinor = 0;
+  let shortageValueMinor = 0;
+  let surplusValueMinor = 0;
+  let valueIncomplete = false;
+  const shortageItems: StockCountDifferenceLine[] = [];
+  const surplusItems: StockCountDifferenceLine[] = [];
+  const conflictItems: StockCountConflictLine[] = [];
+  let untouchedRows = 0;
 
   for (const row of rows) {
+    if (!row.touched) untouchedRows += 1;
     let rowMissingUnits = 0;
+    let rowMissingCostMinor = 0;
     for (const u of row.units) {
       totalUnits += 1;
       if (u.scanned) {
@@ -324,19 +626,90 @@ export function computeStockCountSummary(
         rowMissingUnits += 1;
         missingUnits.push(u);
         missingUnitsCostMinor += u.unitCostMinor;
+        rowMissingCostMinor += u.unitCostMinor;
+        if (u.unitCostMinor <= 0) valueIncomplete = true;
       }
     }
 
+    // Manual/IMEI conflict: counted more than can be there while those
+    // registered devices are missing (e.g. counted 9 of 10, 5 registered
+    // unscanned). The old summary said shortage 1 while Rust clamped the
+    // settlement to shortage 5. Neither number is recordable until the
+    // operator scans/marks the devices or corrects the manual count, so
+    // the row is a conflict — excluded from shortage/surplus entirely.
+    const maxConsistentQty = row.expectedQty - rowMissingUnits;
+    if (rowMissingUnits > 0 && row.countedQty > maxConsistentQty) {
+      discrepancyProducts += 1;
+      conflictItems.push({
+        productId: row.productId,
+        name: row.name,
+        countedQty: row.countedQty,
+        missingUnits: rowMissingUnits,
+        maxConsistentQty,
+      });
+      continue;
+    }
     const diff = row.countedQty - row.expectedQty;
     if (diff === 0 && rowMissingUnits === 0) {
       matchedProducts += 1;
-    } else {
-      discrepancyProducts += 1;
-      if (diff < 0) {
-        shortageQtyTotal += -diff;
-      } else if (diff > 0) {
-        surplusQtyTotal += diff;
+      continue;
+    }
+    discrepancyProducts += 1;
+    const avgUnitCost = unitCostMinorByProduct[row.productId] ?? null;
+    if (diff < 0) {
+      const shortQty = -diff;
+      shortageQtyTotal += shortQty;
+      // The missing devices are part of the shortage and carry their actual
+      // cost; only the untracked remainder values at the average.
+      const untrackedShort = Math.max(0, shortQty - rowMissingUnits);
+      let lineValue: number | null = rowMissingCostMinor;
+      if (untrackedShort > 0) {
+        if (avgUnitCost !== null && avgUnitCost > 0) {
+          lineValue += untrackedShort * avgUnitCost;
+        } else {
+          lineValue = null;
+          valueIncomplete = true;
+        }
       }
+      if (lineValue !== null) shortageValueMinor += lineValue;
+      else shortageValueMinor += rowMissingCostMinor;
+      shortageItems.push({
+        productId: row.productId,
+        name: row.name,
+        qty: shortQty,
+        valueMinor: lineValue,
+      });
+    } else if (diff > 0) {
+      surplusQtyTotal += diff;
+      const typedCost = surplusCostMinorByProduct[row.productId] ?? null;
+      const unitCost =
+        row.expectedQty === 0
+          ? typedCost !== null && typedCost > 0
+            ? typedCost
+            : null
+          : avgUnitCost !== null && avgUnitCost > 0
+            ? avgUnitCost
+            : null;
+      const lineValue = unitCost === null ? null : diff * unitCost;
+      if (lineValue === null) valueIncomplete = true;
+      else surplusValueMinor += lineValue;
+      surplusItems.push({
+        productId: row.productId,
+        name: row.name,
+        qty: diff,
+        valueMinor: lineValue,
+      });
+    } else if (rowMissingUnits > 0) {
+      // Counted quantity matches but specific devices were never scanned:
+      // approval retires them, so they are a shortage of those devices.
+      shortageQtyTotal += rowMissingUnits;
+      shortageValueMinor += rowMissingCostMinor;
+      shortageItems.push({
+        productId: row.productId,
+        name: row.name,
+        qty: rowMissingUnits,
+        valueMinor: rowMissingCostMinor,
+      });
     }
   }
 
@@ -350,12 +723,21 @@ export function computeStockCountSummary(
     shortageQtyTotal,
     surplusQtyTotal,
     missingUnitsCostMinor,
+    shortageValueMinor,
+    surplusValueMinor,
+    valueIncomplete,
+    shortageItems,
+    surplusItems,
+    untouchedRows,
+    conflictItems,
   };
 }
 
 /**
  * Build the reconciliation items payload for `reconcile_stock_count`.
- * Only rows with a quantity discrepancy or missing IMEI units are included.
+ * Only rows with a quantity discrepancy or missing IMEI units are included,
+ * and only from the rows handed in — the caller passes the SCOPED rows, so
+ * settlement can never reach outside the chosen scope.
  */
 export function buildReconcilePayload(
   rows: readonly StockCountRowState[],
@@ -368,6 +750,11 @@ export function buildReconcilePayload(
       const item: StockCountItemInput = {
         productId: row.productId,
         countedQuantity: row.countedQty,
+        // Frozen at count start: approval refuses if the live balance moved
+        // since (a sale/receipt during counting), instead of booking the
+        // movement as a false shortage or surplus.
+        expectedQuantity: row.expectedQty,
+        expectedMovementCount: row.movementCount ?? null,
         missingUnitIds,
       };
       const unitCostMinor = zeroStockSurplusCosts[row.productId];
