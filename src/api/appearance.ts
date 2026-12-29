@@ -38,6 +38,8 @@ export interface AppearanceDto {
   readonly serviceFeeMode?: string;
   readonly serviceFeePct?: string;
   readonly serviceFeeMin?: string;
+  /** Fee tiers `upToEgp:pct:minEgp,...` (`ui.service_fee_tiers`); empty = single rule. */
+  readonly serviceFeeTiers?: string;
   readonly billFee?: string;
   readonly backupOnShift?: string;
   readonly backupEvery2h?: string;
@@ -80,6 +82,7 @@ export type AppearanceKey =
   | 'ui.service_fee_mode'
   | 'ui.service_fee_pct'
   | 'ui.service_fee_min'
+  | 'ui.service_fee_tiers'
   | 'ui.bill_fee'
   | 'ui.backup_on_shift'
   | 'ui.backup_every_2h'

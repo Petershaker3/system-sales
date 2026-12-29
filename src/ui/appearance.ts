@@ -146,6 +146,16 @@ export function normalizeServiceFeeEgp(
   return String(n);
 }
 
+/** Keep only a well-formed tiers string (`upTo:pct:min` rows); anything else = single rule. */
+export function normalizeServiceFeeTiers(raw: unknown): string {
+  if (typeof raw !== 'string') return '';
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.length > 200) return '';
+  const row = /^(\d{1,7}|\*):\d{1,2}(\.\d{1,2})?:\d{1,5}$/;
+  const parts = trimmed.split(',').map((x) => x.trim());
+  return parts.every((x) => row.test(x)) ? parts.join(',') : '';
+}
+
 export function normalizeWarrantyMonths(
   raw: unknown,
   fallback: string = DEFAULT_WARRANTY_NEW
@@ -230,6 +240,8 @@ export interface Appearance {
   serviceFeeMode: ServiceFeeModeChoice;
   serviceFeePct: string;
   serviceFeeMin: string;
+  /** Fee tiers `500:1:5,*:2:10`; empty keeps the single pct/min rule. */
+  serviceFeeTiers: string;
   billFee: string;
   backupOnShift: BackupToggleChoice;
   backupEvery2h: BackupToggleChoice;
@@ -279,6 +291,7 @@ export const DEFAULT_APPEARANCE: Readonly<Appearance> = {
   serviceFeeMode: DEFAULT_SERVICE_FEE_MODE,
   serviceFeePct: DEFAULT_SERVICE_FEE_PCT,
   serviceFeeMin: DEFAULT_SERVICE_FEE_MIN,
+  serviceFeeTiers: '',
   billFee: DEFAULT_BILL_FEE,
   backupOnShift: DEFAULT_BACKUP_ON_SHIFT,
   backupEvery2h: DEFAULT_BACKUP_EVERY_2H,
@@ -408,6 +421,7 @@ export function normalizeAppearance(raw: unknown): Appearance {
       r['serviceFeeMin'],
       DEFAULT_SERVICE_FEE_MIN
     ),
+    serviceFeeTiers: normalizeServiceFeeTiers(r['serviceFeeTiers']),
     billFee: normalizeServiceFeeEgp(r['billFee'], DEFAULT_BILL_FEE),
     backupOnShift: oneOf(
       r['backupOnShift'],
@@ -553,6 +567,7 @@ const KEYS: Record<keyof Appearance, AppearanceKey> = {
   serviceFeeMode: 'ui.service_fee_mode',
   serviceFeePct: 'ui.service_fee_pct',
   serviceFeeMin: 'ui.service_fee_min',
+  serviceFeeTiers: 'ui.service_fee_tiers',
   billFee: 'ui.bill_fee',
   backupOnShift: 'ui.backup_on_shift',
   backupEvery2h: 'ui.backup_every_2h',

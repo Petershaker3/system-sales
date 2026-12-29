@@ -6,7 +6,7 @@
 import type { WalletAlertState, WalletOp, WalletPayMethod } from '../../api/wallet.ts';
 import type { ServiceFeeMode } from '../../ui/appearance.ts';
 import { parseMoney } from '../../ui/format.ts';
-import { monthStart } from '../sales/analytics.ts';
+import { dayEnd, dayStart, monthStart, parseIsoDay, shopDayStart } from '../sales/analytics.ts';
 
 /**
  * Quick names for the «ضيف محفظة تانية» row. `company` is the group the number is filed under
@@ -64,7 +64,7 @@ export const RECONCILE_REASONS = [
   'سبب تاني',
 ] as const;
 
-export type WalletPeriodKey = 'today' | 'yesterday' | 'month' | 'lastMonth';
+export type WalletPeriodKey = 'today' | 'yesterday' | 'last7' | 'month' | 'lastMonth' | 'custom';
 
 export const WALLET_PERIODS: ReadonlyArray<{
   readonly k: WalletPeriodKey;
@@ -72,9 +72,175 @@ export const WALLET_PERIODS: ReadonlyArray<{
 }> = [
   { k: 'today', label: 'النهارده' },
   { k: 'yesterday', label: 'امبارح' },
+  { k: 'last7', label: 'آخر 7 أيام' },
   { k: 'month', label: 'الشهر ده' },
   { k: 'lastMonth', label: 'الشهر اللي فات' },
+  { k: 'custom', label: 'فترة مخصوصة' },
 ];
+
+
+/** Which way the customer op goes; one last-used default for every door (POS, wallets, F9). */
+export type WalletDirection = 'deposit' | 'withdraw';
+export const WALLET_LAST_DIRECTION_KEY = 'wallet-last-direction';
+
+export function parseLastWalletDirection(raw: string | null | undefined): WalletDirection {
+  return raw === 'deposit' ? 'deposit' : 'withdraw';
+}
+
+interface DirectionStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+}
+
+function defaultStorage(): DirectionStorage | null {
+  try {
+    return typeof localStorage !== 'undefined' ? localStorage : null;
+  } catch {
+    return null;
+  }
+}
+
+export function readLastWalletDirection(
+  storage: DirectionStorage | null = defaultStorage()
+): WalletDirection {
+  try {
+    return parseLastWalletDirection(storage?.getItem(WALLET_LAST_DIRECTION_KEY));
+  } catch {
+    return 'withdraw';
+  }
+}
+
+export function rememberWalletDirection(
+  direction: WalletDirection,
+  storage: DirectionStorage | null = defaultStorage()
+): void {
+  try {
+    storage?.setItem(WALLET_LAST_DIRECTION_KEY, direction);
+  } catch {
+    // A storage refusal must never block recording the op.
+  }
+}
+
+/** One idempotency key per submit attempt; reused on retry of the same form. */
+export function newRequestId(): string {
+  const c = typeof crypto !== 'undefined' ? crypto : undefined;
+  if (c && typeof c.randomUUID === 'function') return c.randomUUID();
+  return `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
+}
+
+/** One commission tier: amounts up to `upToEgp` (null = «*», no ceiling) pay `pct`%, at least `minEgp`. */
+export interface FeeTier {
+  readonly upToEgp: number | null;
+  readonly pct: number;
+  readonly minEgp: number;
+}
+
+/** Parse `500:1:5,*:2:10`; malformed rows are dropped, empty/garbage = no tiers (single rule). */
+export function parseFeeTiers(raw: string | null | undefined): FeeTier[] {
+  if (!raw) return [];
+  const tiers: FeeTier[] = [];
+  for (const part of raw.split(',')) {
+    const bits = part.trim().split(':');
+    if (bits.length !== 3) continue;
+    const [upRaw, pctRaw, minRaw] = bits as [string, string, string];
+    const pct = Number(pctRaw);
+    const minEgp = Number(minRaw);
+    if (!Number.isFinite(pct) || pct < 0 || pct > 20) continue;
+    if (!Number.isFinite(minEgp) || minEgp < 0) continue;
+    if (upRaw.trim() === '*') {
+      tiers.push({ upToEgp: null, pct, minEgp });
+    } else {
+      const upToEgp = Number(upRaw);
+      if (!Number.isFinite(upToEgp) || upToEgp <= 0) continue;
+      tiers.push({ upToEgp, pct, minEgp });
+    }
+  }
+  return tiers;
+}
+
+export function formatFeeTiers(tiers: readonly FeeTier[]): string {
+  return tiers
+    .map((t) => `${t.upToEgp === null ? '*' : t.upToEgp}:${t.pct}:${t.minEgp}`)
+    .join(',');
+}
+
+/** The tier an amount falls in: first ceiling it fits (boundary included), else the open/last tier. */
+export function feeTierForAmount(amountMinor: number, tiers: readonly FeeTier[]): FeeTier | null {
+  if (tiers.length === 0) return null;
+  for (const tier of tiers) {
+    if (tier.upToEgp === null || amountMinor <= tier.upToEgp * 100) return tier;
+  }
+  return tiers[tiers.length - 1] ?? null;
+}
+
+/** Auto commission with tiers when set; empty tiers keep the single pct/min rule. */
+export function computeTieredFeeMinor(
+  amountMinor: number,
+  tiers: readonly FeeTier[],
+  fallbackPct: number,
+  fallbackMinMinor: number
+): number {
+  const tier = feeTierForAmount(amountMinor, tiers);
+  if (!tier) return computeAutoWalletFeeMinor(amountMinor, fallbackPct, fallbackMinMinor);
+  return computeAutoWalletFeeMinor(amountMinor, tier.pct, Math.round(tier.minEgp * 100));
+}
+
+export interface CommissionUse {
+  readonly feeMinor: number;
+  readonly count: number;
+  readonly totalFeeMinor: number;
+  readonly totalAmountMinor: number;
+  /** Effective rate actually charged, percent of the amounts those fees rode on. */
+  readonly effectivePct: number;
+}
+
+/** The commissions actually charged most often (non-voided, fee > 0), top `limit` by count. */
+export function mostUsedCommissions(
+  ops: readonly WalletOp[],
+  limit = 3
+): CommissionUse[] {
+  const byFee = new Map<number, { count: number; totalAmountMinor: number }>();
+  for (const op of ops) {
+    if (op.voidedAt !== null || op.feeMinor <= 0) continue;
+    const cur = byFee.get(op.feeMinor) ?? { count: 0, totalAmountMinor: 0 };
+    cur.count += 1;
+    cur.totalAmountMinor += Math.abs(op.amountMinor);
+    byFee.set(op.feeMinor, cur);
+  }
+  return [...byFee.entries()]
+    .map(([feeMinor, v]) => ({
+      feeMinor,
+      count: v.count,
+      totalFeeMinor: feeMinor * v.count,
+      totalAmountMinor: v.totalAmountMinor,
+      effectivePct:
+        v.totalAmountMinor > 0 ? (feeMinor * v.count * 100) / v.totalAmountMinor : 0,
+    }))
+    .sort((a, b) => b.count - a.count || b.totalFeeMinor - a.totalFeeMinor)
+    .slice(0, Math.max(0, limit));
+}
+
+/** Client-side log search: customer number, note, reference, or the amount/fee typed in EGP. */
+export function filterWalletOps(ops: readonly WalletOp[], query: string): WalletOp[] {
+  const q = query.trim().toLowerCase().replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)));
+  if (!q) return [...ops];
+  const qDigits = q.replace(/\D/g, '');
+  return ops.filter((op) => {
+    const hay = [op.customerNumber ?? '', op.note ?? '', op.reference ?? '', op.serviceType ?? '']
+      .join(' ')
+      .toLowerCase();
+    if (hay.includes(q)) return true;
+    if (!qDigits) return false;
+    const amountEgp = String(Math.abs(op.amountMinor) / 100);
+    const feeEgp = String(op.feeMinor / 100);
+    return (
+      (op.customerNumber ?? '').replace(/\D/g, '').includes(qDigits) ||
+      amountEgp === qDigits ||
+      feeEgp === qDigits ||
+      String(Math.abs(op.amountMinor)) === qDigits
+    );
+  });
+}
 
 /** Compute automatic wallet commission in minor units (`max(feeMinMinor, round(amountMinor * feePct / 100))`). */
 export function computeAutoWalletFeeMinor(
@@ -83,7 +249,7 @@ export function computeAutoWalletFeeMinor(
   feeMinMinor: number
 ): number {
   if (amountMinor <= 0) return 0;
-  const pct = Math.max(0, Math.min(20, Math.floor(feePct || 0)));
+  const pct = Math.max(0, Math.min(20, feePct || 0));
   const minMinor = Math.max(0, Math.floor(feeMinMinor || 0));
   const pctFee = Math.round((amountMinor * pct) / 100);
   return Math.max(minMinor, pctFee);
@@ -216,77 +382,54 @@ export function resolveWalletMonthBounds(now: Date = new Date()): {
 
 export function resolveWalletPeriodBounds(
   period: WalletPeriodKey,
-  now: Date = new Date()
+  now: Date = new Date(),
+  custom: { readonly fromIso: string; readonly toIso: string } | null = null
 ): {
   readonly todayFromMs: number;
   readonly periodFromMs: number;
   readonly periodToMs: number;
 } {
-  const startOfToday = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-    0,
-    0,
-    0,
-    0
-  );
-  const endOfToday = new Date(
-    now.getFullYear(),
-    now.getMonth(),
-    now.getDate(),
-    23,
-    59,
-    59,
-    999
-  );
-  const todayFromMs = startOfToday.getTime();
+  // Every window runs on the shop's business day (`ui.day_start`, default 05:00):
+  // an op at 2 AM belongs to the day that is ending, exactly like the reports.
+  const todayStart = dayStart(now);
+  const todayFromMs = todayStart.getTime();
+  const todayEndMs = dayEnd(now).getTime();
+  const shiftDays = (base: Date, days: number): Date =>
+    new Date(base.getFullYear(), base.getMonth(), base.getDate() + days, base.getHours());
 
-  if (period === 'today') {
-    return {
-      todayFromMs,
-      periodFromMs: todayFromMs,
-      periodToMs: endOfToday.getTime(),
-    };
+  switch (period) {
+    case 'yesterday': {
+      const yStart = shiftDays(todayStart, -1);
+      return { todayFromMs, periodFromMs: yStart.getTime(), periodToMs: todayFromMs - 1 };
+    }
+    case 'last7':
+      return {
+        todayFromMs,
+        periodFromMs: shiftDays(todayStart, -6).getTime(),
+        periodToMs: todayEndMs,
+      };
+    case 'month':
+      return { todayFromMs, periodFromMs: monthStart(now).getTime(), periodToMs: todayEndMs };
+    case 'lastMonth': {
+      const thisMonth = monthStart(now);
+      const prev = new Date(thisMonth.getFullYear(), thisMonth.getMonth() - 1, 1, thisMonth.getHours());
+      return { todayFromMs, periodFromMs: prev.getTime(), periodToMs: thisMonth.getTime() - 1 };
+    }
+    case 'custom': {
+      const from = custom ? parseIsoDay(custom.fromIso) : null;
+      const to = custom ? parseIsoDay(custom.toIso) : null;
+      if (from && to) {
+        const [lo, hi] = from.getTime() <= to.getTime() ? [from, to] : [to, from];
+        const hiStart = shopDayStart(hi);
+        return {
+          todayFromMs,
+          periodFromMs: shopDayStart(lo).getTime(),
+          periodToMs: dayEnd(new Date(hiStart.getTime() + 3_600_000)).getTime(),
+        };
+      }
+      return { todayFromMs, periodFromMs: todayFromMs, periodToMs: todayEndMs };
+    }
+    default:
+      return { todayFromMs, periodFromMs: todayFromMs, periodToMs: todayEndMs };
   }
-  if (period === 'yesterday') {
-    const yStart = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate() - 1,
-      0,
-      0,
-      0,
-      0
-    );
-    const yEnd = new Date(
-      now.getFullYear(),
-      now.getMonth(),
-      now.getDate() - 1,
-      23,
-      59,
-      59,
-      999
-    );
-    return {
-      todayFromMs,
-      periodFromMs: yStart.getTime(),
-      periodToMs: yEnd.getTime(),
-    };
-  }
-  if (period === 'month') {
-    const mStart = new Date(now.getFullYear(), now.getMonth(), 1, 0, 0, 0, 0);
-    return {
-      todayFromMs,
-      periodFromMs: mStart.getTime(),
-      periodToMs: endOfToday.getTime(),
-    };
-  }
-  const lmStart = new Date(now.getFullYear(), now.getMonth() - 1, 1, 0, 0, 0, 0);
-  const lmEnd = new Date(now.getFullYear(), now.getMonth(), 0, 23, 59, 59, 999);
-  return {
-    todayFromMs,
-    periodFromMs: lmStart.getTime(),
-    periodToMs: lmEnd.getTime(),
-  };
 }

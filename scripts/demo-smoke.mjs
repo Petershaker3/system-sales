@@ -1737,12 +1737,14 @@ await page.click('[data-open-services]');
 await page.waitForSelector('[data-services-modal]', { timeout: 3000 });
 await sleep(150);
 check(
-  'Quick Services modal (F9) opens from POS with 3 tabs (محافظ · كروت شحن · فواتير — software moved under Maintenance per ADR-016 #35) and no customer phone input',
+  'Quick Services modal (F9) opens from POS with 3 tabs (محافظ · كروت شحن · فواتير — software moved under Maintenance per ADR-016 #35) and an optional customer number',
   (await count('[data-svc-tab]')) === 3 &&
     (await count('[data-svc-tab="software"]')) === 0 &&
     (await count('[data-svc-wallet]')) === 5 &&
-    (await count('#svc-phone')) === 0
+    (await count('[data-svc-customer]')) === 1
 );
+// Direction is the unified last-used default; this scenario is a deposit.
+await page.click('[data-svc-wallet-type="deposit"]');
 
 // In manual commission mode (default), submitting a deposit without typing commission blocks and focuses #svc-fee
 await page.type('[data-svc-amt]', '1000');
@@ -1785,9 +1787,10 @@ await clickText('.rail .nav-btn', 'المحافظ');
 await page.waitForSelector('[data-wallets-screen]', { timeout: 3000 });
 await sleep(200);
 check(
-  'Wallets screen displays the 5 shop wallet cards, period summary table, and operations log',
+  'Wallets screen displays the 5 shop wallet cards (period stats on the cards, no duplicate table) and the searchable operations log',
   (await count('[data-wal-card]')) === 5 &&
-    (await count('[data-wal-summary-row]')) === 5 &&
+    (await count('[data-wal-summary-row]')) === 0 &&
+    (await count('[data-wallets-log-search]')) === 1 &&
     (await count('[data-wal-op-row]')) >= 2
 );
 
@@ -3533,8 +3536,12 @@ check(
 );
 
 // The second number is the second row of the group; link it to the method it sits under.
+// Details are collapsed and saving is explicit now: open, pick, then «حفظ».
+await page.$$eval('.wm-wal-details', (els) => els.forEach((el) => { el.open = true; }));
 const paySelects = await page.$$('[data-wal-set-pay]');
 if (paySelects[1]) await paySelects[1].select('vf');
+const walSaveBtns = await page.$$('[data-wal-set-save]');
+if (walSaveBtns[1]) await walSaveBtns[1].click();
 await sleep(450);
 const payValues = await page.$$eval('[data-wal-set-pay]', (els) =>
   els.map((el) => el.value)

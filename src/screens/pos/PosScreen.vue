@@ -1751,6 +1751,7 @@ const KEYS: readonly [string, string][] = [
     />
     <ServicesModal
       v-if="modal === 'services'"
+      :is-manager="isOwner"
       @close="closeModal"
       @recorded="emit('shift-changed')"
     />

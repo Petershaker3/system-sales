@@ -2,8 +2,19 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { setBusinessDayStartHour } from '../sales/analytics.ts';
+import type { WalletOp } from '../../api/wallet.ts';
 import {
   computeAutoWalletFeeMinor,
+  computeTieredFeeMinor,
+  feeTierForAmount,
+  filterWalletOps,
+  formatFeeTiers,
+  mostUsedCommissions,
+  parseFeeTiers,
+  parseLastWalletDirection,
+  readLastWalletDirection,
+  rememberWalletDirection,
+  resolveWalletPeriodBounds,
   computeWalletAlertState,
   drawerCashDeltaForCustomerOp,
   resolveServiceFeeMinor,
@@ -81,3 +92,107 @@ function assertMonthOpensAtFive(): void {
     new Date(2026, 9, 1, 5, 0, 0, 0).getTime(),
   );
 }
+
+test('last-used wallet direction is one default for every door', () => {
+  assert.equal(parseLastWalletDirection('deposit'), 'deposit');
+  assert.equal(parseLastWalletDirection('withdraw'), 'withdraw');
+  assert.equal(parseLastWalletDirection(null), 'withdraw');
+  assert.equal(parseLastWalletDirection('garbage'), 'withdraw');
+  const store = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => store.get(k) ?? null,
+    setItem: (k: string, v: string) => void store.set(k, v),
+  };
+  assert.equal(readLastWalletDirection(storage), 'withdraw');
+  rememberWalletDirection('deposit', storage);
+  assert.equal(readLastWalletDirection(storage), 'deposit');
+  assert.equal(store.get('wallet-last-direction'), 'deposit');
+});
+
+test('fee tiers: empty keeps single rule, boundary 500, above, min floor', () => {
+  assert.deepEqual(parseFeeTiers(''), []);
+  assert.deepEqual(parseFeeTiers('nonsense'), []);
+  const tiers = parseFeeTiers('500:1:5,*:2:10');
+  assert.equal(formatFeeTiers(tiers), '500:1:5,*:2:10');
+  // Empty tiers = single 1% / min 5 EGP.
+  assert.equal(computeTieredFeeMinor(100_000, [], 1, 500), 1_000);
+  // 200 EGP in first tier: 1% = 2 < min 5 -> 500 minor.
+  assert.equal(computeTieredFeeMinor(20_000, tiers, 9, 9_900), 500);
+  // Boundary: exactly 500 EGP stays in the first tier (1% = 5 EGP).
+  assert.equal(feeTierForAmount(50_000, tiers)?.pct, 1);
+  assert.equal(computeTieredFeeMinor(50_000, tiers, 9, 9_900), 500);
+  // Above 500: open tier 2%, min 10 EGP. 501 EGP -> 10.02 EGP.
+  assert.equal(feeTierForAmount(50_100, tiers)?.pct, 2);
+  assert.equal(computeTieredFeeMinor(50_100, tiers, 9, 9_900), 1_002);
+  assert.equal(computeTieredFeeMinor(100_000, tiers, 9, 9_900), 2_000);
+});
+
+function fakeOp(patch: Partial<WalletOp>): WalletOp {
+  return {
+    id: 'x', walletId: 'vf', toWalletId: null, kind: 'deposit', via: null,
+    serviceType: null, reference: null, amountMinor: 100_000, feeMinor: 1_000,
+    drawerDeltaMinor: 0, note: null, customerNumber: null, requestId: null, createdBy: 'u',
+    createdAt: 0, voidedBy: null, voidedAt: null, voidReason: null, ...patch,
+  };
+}
+
+test('mostUsedCommissions ranks by count with totals and effective pct', () => {
+  const ops = [
+    fakeOp({ feeMinor: 500, amountMinor: 50_000 }),
+    fakeOp({ feeMinor: 500, amountMinor: 50_000 }),
+    fakeOp({ feeMinor: 500, amountMinor: 100_000 }),
+    fakeOp({ feeMinor: 1_000, amountMinor: 100_000 }),
+    fakeOp({ feeMinor: 1_000, amountMinor: 100_000 }),
+    fakeOp({ feeMinor: 0 }),
+    fakeOp({ feeMinor: 2_000, voidedAt: 1 }),
+  ];
+  const top = mostUsedCommissions(ops);
+  assert.equal(top.length, 2);
+  assert.equal(top[0]?.feeMinor, 500);
+  assert.equal(top[0]?.count, 3);
+  assert.equal(top[0]?.totalFeeMinor, 1_500);
+  assert.equal(top[0]?.effectivePct, 0.75);
+  assert.equal(top[1]?.feeMinor, 1_000);
+});
+
+test('filterWalletOps searches number, amount, note, reference', () => {
+  const ops = [
+    fakeOp({ id: 'a', customerNumber: '01001234567', amountMinor: 50_000, note: 'تحويل' }),
+    fakeOp({ id: 'b', customerNumber: null, amountMinor: 100_000, reference: 'ACC-9' }),
+  ];
+  assert.deepEqual(filterWalletOps(ops, '0100123').map((o) => o.id), ['a']);
+  assert.deepEqual(filterWalletOps(ops, '1000').map((o) => o.id), ['b']);
+  assert.deepEqual(filterWalletOps(ops, 'ACC-9').map((o) => o.id), ['b']);
+  assert.deepEqual(filterWalletOps(ops, '').length, 2);
+});
+
+test('period bounds run on the business day, incl. after midnight before day-start', () => {
+  setBusinessDayStartHour(5);
+  try {
+    // 2 AM on 6 Nov is still 5 Nov's business day (opens 05:00).
+    const late = new Date(2026, 10, 6, 2, 0);
+    const today = resolveWalletPeriodBounds('today', late);
+    assert.equal(today.todayFromMs, new Date(2026, 10, 5, 5).getTime());
+    assert.equal(today.periodFromMs, today.todayFromMs);
+    assert.equal(today.periodToMs, new Date(2026, 10, 6, 5).getTime() - 1);
+    const yesterday = resolveWalletPeriodBounds('yesterday', late);
+    assert.equal(yesterday.periodFromMs, new Date(2026, 10, 4, 5).getTime());
+    assert.equal(yesterday.periodToMs, today.todayFromMs - 1);
+    const last7 = resolveWalletPeriodBounds('last7', late);
+    assert.equal(last7.periodFromMs, new Date(2026, 9, 30, 5).getTime());
+    assert.equal(last7.periodToMs, today.periodToMs);
+    const month = resolveWalletPeriodBounds('month', late);
+    assert.equal(month.periodFromMs, new Date(2026, 10, 1, 5).getTime());
+    const lastMonth = resolveWalletPeriodBounds('lastMonth', late);
+    assert.equal(lastMonth.periodFromMs, new Date(2026, 9, 1, 5).getTime());
+    assert.equal(lastMonth.periodToMs, new Date(2026, 10, 1, 5).getTime() - 1);
+    const custom = resolveWalletPeriodBounds('custom', late, {
+      fromIso: '2026-11-02',
+      toIso: '2026-11-03',
+    });
+    assert.equal(custom.periodFromMs, new Date(2026, 10, 2, 5).getTime());
+    assert.equal(custom.periodToMs, new Date(2026, 10, 4, 5).getTime() - 1);
+  } finally {
+    setBusinessDayStartHour(0);
+  }
+});
