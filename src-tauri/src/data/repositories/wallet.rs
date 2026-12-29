@@ -771,6 +771,90 @@ pub async fn report_fee_events(
         .collect()
 }
 
+/// One commission value's aggregate over a period, before the service layer
+/// derives its effective percentage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletFeeAggregate {
+    pub fee_minor: i64,
+    pub count: u64,
+    pub total_fee_minor: i64,
+    pub total_amount_minor: i64,
+}
+
+/// The most-used commission values in `[from_ms, to_ms]` — the same inclusive
+/// period the overview reads (`list_wallet_ops`, period stats, services
+/// window), so the screen's bounds mean one thing everywhere. Non-voided
+/// operations that actually charged a fee, grouped by that fee, most-used
+/// first (ties: larger total fee, then smaller fee, so the order is stable).
+/// `wallet_id` narrows to one wallet's operations; without it the services
+/// ledger (bill/card/software, no wallet) counts too.
+pub async fn wallet_fee_aggregates(
+    conn: &mut SqliteConnection,
+    from_ms: i64,
+    to_ms: i64,
+    wallet_id: Option<&str>,
+    limit: u32,
+) -> Result<Vec<WalletFeeAggregate>, sqlx::Error> {
+    let rows = match wallet_id {
+        Some(wid) => {
+            sqlx::query(
+                "SELECT fee_minor,
+                        COUNT(*) AS op_count,
+                        COALESCE(SUM(fee_minor), 0) AS total_fee_minor,
+                        COALESCE(SUM(amount_minor), 0) AS total_amount_minor
+                 FROM wallet_ops
+                 WHERE voided_at IS NULL
+                   AND fee_minor > 0
+                   AND wallet_id = ?1
+                   AND created_at >= ?2
+                   AND created_at <= ?3
+                 GROUP BY fee_minor
+                 ORDER BY op_count DESC, total_fee_minor DESC, fee_minor ASC
+                 LIMIT ?4",
+            )
+            .bind(wid)
+            .bind(from_ms)
+            .bind(to_ms)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *conn)
+            .await?
+        }
+        None => {
+            sqlx::query(
+                "SELECT fee_minor,
+                        COUNT(*) AS op_count,
+                        COALESCE(SUM(fee_minor), 0) AS total_fee_minor,
+                        COALESCE(SUM(amount_minor), 0) AS total_amount_minor
+                 FROM wallet_ops
+                 WHERE voided_at IS NULL
+                   AND fee_minor > 0
+                   AND created_at >= ?1
+                   AND created_at <= ?2
+                 GROUP BY fee_minor
+                 ORDER BY op_count DESC, total_fee_minor DESC, fee_minor ASC
+                 LIMIT ?3",
+            )
+            .bind(from_ms)
+            .bind(to_ms)
+            .bind(i64::from(limit))
+            .fetch_all(&mut *conn)
+            .await?
+        }
+    };
+
+    rows.into_iter()
+        .map(|row| {
+            let count_raw: i64 = row.try_get("op_count")?;
+            Ok(WalletFeeAggregate {
+                fee_minor: row.try_get("fee_minor")?,
+                count: count_raw.max(0) as u64,
+                total_fee_minor: row.try_get("total_fee_minor")?,
+                total_amount_minor: row.try_get("total_amount_minor")?,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReportWalletFeeEvent {
     pub fee_minor: i64,

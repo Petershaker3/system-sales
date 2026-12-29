@@ -2899,6 +2899,7 @@ fn wallet_slice_preserves_layer_and_schema_invariants() {
     let lib = code_only(LIB);
     for command in [
         "commands::wallet::wallets_overview",
+        "commands::wallet::wallet_fee_stats",
         "commands::wallet::record_wallet_op",
         "commands::wallet::record_service_op",
         "commands::wallet::record_wallet_movement",

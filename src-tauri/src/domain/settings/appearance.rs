@@ -1150,4 +1150,46 @@ mod tests {
         assert!(a.set("ui.service_fee_tiers", "").is_ok(), "back to the single pair");
         assert_eq!(a.service_fee_tiers, "");
     }
+
+    #[test]
+    fn service_fee_tiers_reject_each_shape_that_breaks_the_ladder() {
+        // Each bad value breaks exactly one rule, so a loosened check cannot
+        // hide behind another rule rejecting the same string.
+        for bad in [
+            "500:1:5,500:2:10,*:3:10", // duplicate ceiling
+            "500:1:5,300:2:10,*:3:10", // descending ceilings
+            "500:1:5,*:2:10,1000:3:10", // `*` in the middle
+            "500:1:5,*:2:10,*:3:10",   // `*` twice
+            "500:1:5,1000:2:10",       // no final `*`: amounts above 1000 land nowhere
+            "10000001:1:5,*:2:10",     // ceiling past the maximum
+            "500:1:5,,*:2:10",         // empty row
+            "500:1:5,*:2:10,",         // trailing comma, empty last row
+            "500:1:10001,*:2:10",      // floor past the maximum
+            "1:1:1,2:1:1,3:1:1,4:1:1,5:1:1,6:1:1,7:1:1,8:1:1,*:1:1", // nine rows
+        ] {
+            assert_eq!(parse_service_fee_tiers(bad), None, "{bad}");
+        }
+        // The shapes that must keep working, boundaries included.
+        assert_eq!(parse_service_fee_tiers(""), Some(String::new()));
+        assert_eq!(
+            parse_service_fee_tiers("*:2:10"),
+            Some("*:2:10".to_owned()),
+            "a lone open tier is the whole ladder"
+        );
+        assert_eq!(
+            parse_service_fee_tiers("10000000:100:10000,*:0:0"),
+            Some("10000000:100:10000,*:0:0".to_owned()),
+            "ceiling, pct and floor at their maxima; zero pct/floor allowed"
+        );
+        assert_eq!(
+            parse_service_fee_tiers("1:1:1,2:1:1,3:1:1,4:1:1,5:1:1,6:1:1,7:1:1,*:1:1"),
+            Some("1:1:1,2:1:1,3:1:1,4:1:1,5:1:1,6:1:1,7:1:1,*:1:1".to_owned()),
+            "eight rows is the maximum, not past it"
+        );
+        assert_eq!(
+            parse_service_fee_tiers(" 0500 : 01 : 05 , * : 02 : 10 "),
+            Some("500:1:5,*:2:10".to_owned()),
+            "spaces and leading zeros canonicalize away"
+        );
+    }
 }
