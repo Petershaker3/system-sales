@@ -22,6 +22,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::State;
 
+use crate::domain::catalog::Disposition;
 use crate::domain::identity::Sensitivity;
 use crate::domain::supplier::SupplierName;
 use crate::domain::unit::ReceiptKind;
@@ -77,6 +78,12 @@ pub struct StockPositionDto {
     pub quantity: i64,
     pub total_cost_minor: Option<i64>,
     pub effective_cost_minor: i64,
+    /// The item's default merchant (`0060`).
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+    pub sale_price_minor: Option<i64>,
+    /// Pieces on hand carrying a registered IMEI — «منهم X برقم» (`0060`).
+    pub registered_unit_count: i64,
 }
 
 /// What the whole stock is worth at cost, and how many pieces it holds (`value`).
@@ -278,6 +285,10 @@ pub async fn get_position(
         total_cost_minor: view.total_cost_minor,
         // Zero for a product never stocked; the stored total otherwise.
         effective_cost_minor: view.effective_cost_minor().map_err(InventoryCommandError::from)?,
+        supplier_id: view.supplier_id,
+        supplier_name: view.supplier_name,
+        sale_price_minor: view.sale_price_minor,
+        registered_unit_count: view.registered_unit_count,
     })
 }
 
@@ -473,6 +484,14 @@ pub struct ReceivedDocumentDto {
     pub document_id: String,
     pub total_quantity: i64,
     pub lines: Vec<ReceivedLineDto>,
+    /// The purchase invoice this delivery was saved as (`0060`); `null` for
+    /// opening stock, which is not a purchase.
+    pub purchase_invoice_id: Option<String>,
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    /// Still owed on this invoice; zero for opening stock.
+    pub balance_minor: i64,
+    pub supplier_id: Option<String>,
 }
 
 /// One saved line: which product it landed on, and the balance afterwards.
@@ -496,9 +515,12 @@ pub async fn receive_document(
     ctx: Ctx<'_>,
     receipt_kind: String,
     supplier_name: Option<String>,
+    supplier_id: Option<String>,
+    paid_minor: Option<i64>,
     document_ref: Option<String>,
     purchase_date: Option<String>,
     note: Option<String>,
+    request_id: Option<String>,
     lines: Vec<ReceiveLineInputDto>,
 ) -> Result<ReceivedDocumentDto, InventoryCommandError> {
     let kind = ReceiptKind::parse(&receipt_kind)
@@ -507,6 +529,7 @@ pub async fn receive_document(
         .map_err(|error| InventoryCommandError { code: error.code() })?;
     let paperwork = ReceiptPaperwork {
         document_id: None,
+        request_id,
         document_ref,
         purchase_date,
         note,
@@ -540,6 +563,8 @@ pub async fn receive_document(
         ctx.tokens.as_ref(),
         kind,
         supplier,
+        supplier_id.as_deref(),
+        paid_minor,
         &paperwork,
         &mapped,
     )
@@ -559,6 +584,11 @@ pub async fn receive_document(
                 quantity: outcome.quantity,
             })
             .collect(),
+        purchase_invoice_id: saved.purchase_invoice_id,
+        total_minor: saved.total_minor,
+        paid_minor: saved.paid_minor,
+        balance_minor: saved.balance_minor,
+        supplier_id: saved.supplier_id,
     })
 }
 
@@ -630,4 +660,285 @@ pub async fn list_receipts(
             note: r.note,
         })
         .collect())
+}
+
+/// One merchant on the quick list, with what is owed to them (`0060`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierDto {
+    pub id: String,
+    pub name: String,
+    pub phone: Option<String>,
+    pub note: Option<String>,
+    pub invoice_count: i64,
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    /// Derived in Rust, never stored: `totalMinor - paidMinor`.
+    pub balance_minor: i64,
+    pub last_purchase_date: Option<String>,
+}
+
+impl From<use_cases::SupplierView> for SupplierDto {
+    fn from(view: use_cases::SupplierView) -> Self {
+        Self {
+            id: view.id,
+            name: view.name,
+            phone: view.phone,
+            note: view.note,
+            invoice_count: view.invoice_count,
+            total_minor: view.total_minor,
+            paid_minor: view.paid_minor,
+            balance_minor: view.balance_minor,
+            last_purchase_date: view.last_purchase_date,
+        }
+    }
+}
+
+/// The merchant quick list, most recently bought from first (`0060`).
+#[tauri::command]
+pub async fn list_suppliers(ctx: Ctx<'_>) -> Result<Vec<SupplierDto>, InventoryCommandError> {
+    let suppliers = use_cases::list_suppliers(&ctx.pool, ctx.tokens.as_ref()).await?;
+    Ok(suppliers.into_iter().map(SupplierDto::from).collect())
+}
+
+/// Add a merchant to the quick list (`0060`).
+///
+/// Idempotent by normalised name: adding the same merchant again returns the
+/// existing row, with its invoices and balance, rather than a duplicate.
+#[tauri::command]
+pub async fn create_supplier(
+    ctx: Ctx<'_>,
+    name: String,
+    phone: Option<String>,
+    note: Option<String>,
+) -> Result<SupplierDto, InventoryCommandError> {
+    let supplier = use_cases::create_supplier(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &name,
+        phone.as_deref(),
+        note.as_deref(),
+    )
+    .await?;
+    Ok(SupplierDto::from(supplier))
+}
+
+/// One line of a purchase invoice (`0060`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurchaseInvoiceLineDto {
+    pub product_id: String,
+    pub product_name: String,
+    pub quantity: i64,
+    pub unit_cost_minor: i64,
+    pub line_total_minor: i64,
+}
+
+/// One purchase invoice with its lines (`0060`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PurchaseInvoiceDto {
+    pub id: String,
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+    pub document_ref: Option<String>,
+    pub purchase_date: Option<String>,
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    /// Derived in Rust, never stored: `totalMinor - paidMinor`.
+    pub balance_minor: i64,
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub line_count: i64,
+    pub total_quantity: i64,
+    pub lines: Vec<PurchaseInvoiceLineDto>,
+    /// Later payments against this invoice (`0061`), oldest first.
+    pub payments: Vec<SupplierPaymentDto>,
+}
+
+/// One later payment against a purchase invoice (`0061`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SupplierPaymentDto {
+    pub id: String,
+    pub amount_minor: i64,
+    pub method: Option<String>,
+    pub note: Option<String>,
+    pub created_at: i64,
+}
+
+impl From<use_cases::PurchaseInvoiceView> for PurchaseInvoiceDto {
+    fn from(invoice: use_cases::PurchaseInvoiceView) -> Self {
+        Self {
+            id: invoice.id,
+            supplier_id: invoice.supplier_id,
+            supplier_name: invoice.supplier_name,
+            document_ref: invoice.document_ref,
+            purchase_date: invoice.purchase_date,
+            total_minor: invoice.total_minor,
+            paid_minor: invoice.paid_minor,
+            balance_minor: invoice.balance_minor,
+            note: invoice.note,
+            created_at: invoice.created_at,
+            line_count: invoice.line_count,
+            total_quantity: invoice.total_quantity,
+            lines: invoice
+                .lines
+                .into_iter()
+                .map(|line| PurchaseInvoiceLineDto {
+                    product_id: line.product_id,
+                    product_name: line.product_name,
+                    quantity: line.quantity,
+                    unit_cost_minor: line.unit_cost_minor,
+                    line_total_minor: line.line_total_minor,
+                })
+                .collect(),
+            payments: invoice
+                .payments
+                .into_iter()
+                .map(|payment| SupplierPaymentDto {
+                    id: payment.id,
+                    amount_minor: payment.amount_minor,
+                    method: payment.method,
+                    note: payment.note,
+                    created_at: payment.created_at,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Purchase invoices, newest first, each with its lines (`0060`).
+#[tauri::command]
+pub async fn list_purchase_invoices(
+    ctx: Ctx<'_>,
+    limit: Option<i64>,
+    offset: Option<i64>,
+) -> Result<Vec<PurchaseInvoiceDto>, InventoryCommandError> {
+    let invoices = use_cases::list_purchase_invoices(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        limit.unwrap_or(100),
+        offset.unwrap_or(0),
+    )
+    .await?;
+    Ok(invoices.into_iter().map(PurchaseInvoiceDto::from).collect())
+}
+
+/// Record a later payment against a purchase invoice (`0061`): the merchant
+/// is owed less from this moment, append-only, overpayment refused. No
+/// drawer and no shift are asked for.
+#[tauri::command]
+pub async fn record_supplier_payment(
+    ctx: Ctx<'_>,
+    purchase_invoice_id: String,
+    amount_minor: i64,
+    method: Option<String>,
+    note: Option<String>,
+) -> Result<PurchaseInvoiceDto, InventoryCommandError> {
+    let invoice = use_cases::record_supplier_payment(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &purchase_invoice_id,
+        amount_minor,
+        method.as_deref(),
+        note.as_deref(),
+    )
+    .await?;
+    Ok(PurchaseInvoiceDto::from(invoice))
+}
+
+/// What the owner is changing about one item (`0060`).
+///
+/// Absent means «leave it». Clearing the sale price or the merchant is an
+/// explicit flag, so `salePriceMinor: 0` (free) and `clearSalePrice: true`
+/// (no price yet) can never be confused on the wire.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerEditStockInputDto {
+    pub quantity: Option<i64>,
+    pub unit_cost_minor: Option<i64>,
+    pub sale_price_minor: Option<i64>,
+    pub clear_sale_price: Option<bool>,
+    pub supplier_id: Option<String>,
+    pub clear_supplier: Option<bool>,
+    pub reason: String,
+    /// The descriptive half of the same form, saved in the same commit.
+    pub name: Option<String>,
+    pub disposition: Option<String>,
+    /// `clear_barcode` says «take it off»; absent barcode alone is «leave».
+    pub barcode: Option<String>,
+    pub clear_barcode: Option<bool>,
+    pub category_id: Option<String>,
+    pub clear_category: Option<bool>,
+}
+
+/// The item's position after an owner edit (`0060`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnerEditStockDto {
+    pub product_id: String,
+    pub name: String,
+    pub quantity: i64,
+    pub total_cost_minor: Option<i64>,
+    pub effective_cost_minor: i64,
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+    pub sale_price_minor: Option<i64>,
+    pub registered_unit_count: i64,
+}
+
+/// The owner edits one item directly (`0060`).
+///
+/// `Sensitive`: spends one owner PIN approval inside the transaction, and
+/// `reason` is required — a hand-changed figure always says why.
+#[tauri::command]
+pub async fn owner_edit_stock(
+    ctx: Ctx<'_>,
+    product_id: String,
+    edit: OwnerEditStockInputDto,
+) -> Result<OwnerEditStockDto, InventoryCommandError> {
+    let outcome = use_cases::owner_edit_stock(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &product_id,
+        &use_cases::OwnerEditInput {
+            quantity: edit.quantity,
+            unit_cost_minor: edit.unit_cost_minor,
+            sale_price_minor: edit.sale_price_minor,
+            clear_sale_price: edit.clear_sale_price.unwrap_or(false),
+            supplier_id: edit.supplier_id,
+            clear_supplier: edit.clear_supplier.unwrap_or(false),
+            reason: edit.reason,
+            name: edit.name,
+            disposition: match edit.disposition.as_deref() {
+                Some(raw) => Some(Disposition::parse(raw).ok_or(InventoryCommandError {
+                    code: crate::domain::catalog::CatalogError::PermissionDenied.code(),
+                })?),
+                None => None,
+            },
+            barcode: if edit.clear_barcode.unwrap_or(false) {
+                Some(None)
+            } else {
+                edit.barcode.map(Some)
+            },
+            category_id: if edit.clear_category.unwrap_or(false) {
+                Some(None)
+            } else {
+                edit.category_id.map(Some)
+            },
+        },
+    )
+    .await?;
+    Ok(OwnerEditStockDto {
+        product_id: outcome.product_id,
+        name: outcome.name,
+        quantity: outcome.quantity,
+        total_cost_minor: outcome.total_cost_minor,
+        effective_cost_minor: outcome.effective_cost_minor,
+        supplier_id: outcome.supplier_id,
+        supplier_name: outcome.supplier_name,
+        sale_price_minor: outcome.sale_price_minor,
+        registered_unit_count: outcome.registered_unit_count,
+    })
 }

@@ -580,7 +580,7 @@ function readReceiptForm(): Omit<PendingReceipt, 'key' | 'productName'> | null {
     unitCost,
     supplier: receiptMode.value === 'supplier' ? receiveSupplier.value.trim() : '',
     mode: receiptMode.value,
-    imeis: selectedIsSerial.value ? [...receiveImeis.value] : [],
+    imeis: selectedIsSerial.value || (creating && newKind.value === 'phone') ? [...receiveImeis.value] : [],
     documentRef: receiptMode.value === 'supplier' ? receiveDocumentRef.value.trim() : '',
     purchaseDate: receiptMode.value === 'supplier' ? purchaseDate ?? '' : '',
     note: receiveNote.value.trim(),

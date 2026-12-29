@@ -5,4 +5,5 @@
 //! becomes arithmetic.
 
 pub mod stock;
+pub mod supplier;
 pub mod unit;

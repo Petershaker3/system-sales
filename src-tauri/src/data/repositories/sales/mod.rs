@@ -94,6 +94,12 @@ pub struct MovementRecord {
     pub purchase_date: Option<String>,
     /// One free line about the delivery (`0035`).
     pub note: Option<String>,
+    /// The merchant this receipt came from (`0060`). NULL for everything that
+    /// is not a supplier purchase; the `supplier_name` snapshot above keeps
+    /// the spelling of the day either way.
+    pub supplier_id: Option<String>,
+    /// The purchase invoice this receipt line belongs to (`0060`).
+    pub purchase_invoice_id: Option<String>,
 }
 
 /// One payment row on a sale document (`ADR-020` §2).
@@ -178,9 +184,10 @@ pub async fn insert_movement(
              (id, product_id, kind, quantity_delta, unit_cost_minor, cost_delta_minor,
               occurred_at, actor_id, sale_id, sale_line_id,
               fifo_layer_id, fifo_received_at, reverses_movement_id, supplier_name, receipt_kind,
-              document_id, document_ref, purchase_date, note)
+              document_id, document_ref, purchase_date, note,
+              supplier_id, purchase_invoice_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-                 ?16, ?17, ?18, ?19)",
+                 ?16, ?17, ?18, ?19, ?20, ?21)",
     )
     .bind(&movement.id)
     .bind(&movement.product_id)
@@ -201,6 +208,8 @@ pub async fn insert_movement(
     .bind(movement.document_ref.as_deref())
     .bind(movement.purchase_date.as_deref())
     .bind(movement.note.as_deref())
+    .bind(movement.supplier_id.as_deref())
+    .bind(movement.purchase_invoice_id.as_deref())
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -339,7 +348,8 @@ pub async fn list_movements_for_sale(
                 -- The delivery this line belongs to and the paper typed on it (`0035`).
                 -- `row_to_movement` reads all four, so a select that named columns and
                 -- left them out would fail on the missing column, not on a default.
-                document_id, document_ref, purchase_date, note
+                document_id, document_ref, purchase_date, note,
+                supplier_id, purchase_invoice_id
          FROM stock_movements
          WHERE sale_id = ?1
          ORDER BY occurred_at, id",
@@ -363,7 +373,8 @@ pub async fn list_movements_for_line(
                 -- The delivery this line belongs to and the paper typed on it (`0035`).
                 -- `row_to_movement` reads all four, so a select that named columns and
                 -- left them out would fail on the missing column, not on a default.
-                document_id, document_ref, purchase_date, note
+                document_id, document_ref, purchase_date, note,
+                supplier_id, purchase_invoice_id
          FROM stock_movements
          WHERE sale_line_id = ?1
          ORDER BY occurred_at, id",
@@ -472,6 +483,8 @@ fn row_to_movement(row: sqlx::sqlite::SqliteRow) -> MovementRecord {
         document_ref: row.get("document_ref"),
         purchase_date: row.get("purchase_date"),
         note: row.get("note"),
+        supplier_id: row.get("supplier_id"),
+        purchase_invoice_id: row.get("purchase_invoice_id"),
     }
 }
 

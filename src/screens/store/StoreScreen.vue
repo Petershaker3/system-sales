@@ -12,11 +12,10 @@ import { type DamagedStockRow, listDamagedStock } from '../../api/sales';
 import { posCatalog } from '../../api/pos';
 import { shortagesOverview } from '../../api/shortages';
 import CatalogPanel from '../../components/CatalogPanel.vue';
-import StockPanel from '../../components/StockPanel.vue';
-import { fmtDate, fmtTime, money, num } from '../../ui/format';
+import { fmtDate, fmtTime, money, moneyInputValue, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
-import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
+import { describeError } from '../../api/errors';
 import NewItemKindModal from './NewItemKindModal.vue';
 import NewItemModal from './NewItemModal.vue';
 import NewPhoneModal from './NewPhoneModal.vue';
@@ -25,7 +24,20 @@ import ImeiCheckModal from './ImeiCheckModal.vue';
 import LabelsModal from './LabelsModal.vue';
 import ShortagesPanel from './ShortagesPanel.vue';
 import { type RegisteredUsedPhone, listBrands, type BrandEntry } from '../../api/brands';
-import { listAllProductUnits, listReceipts, stockValue, type ReceiptRow, type StockValue } from '../../api/inventory';
+import {
+  listAllProductUnits,
+  listPurchaseInvoices,
+  listReceipts,
+  listSuppliers,
+  recordSupplierPayment,
+  type SupplierPaymentMethod,
+  stockValue,
+  type PurchaseInvoice,
+  type ReceiptRow,
+  type StockValue,
+  type Supplier,
+} from '../../api/inventory';
+import ReceivingWizard from './ReceivingWizard.vue';
 import {
   isDeviceProduct,
   storeFigures,
@@ -41,7 +53,7 @@ const props = defineProps<{
   incomingNonce?: number;
 }>();
 
-const activeTab = ref<'items' | 'devices' | 'receive' | 'shortages' | 'damaged'>(
+const activeTab = ref<'items' | 'devices' | 'invoices' | 'shortages' | 'damaged'>(
   'items'
 );
 const shortagesCount = ref(0);
@@ -76,15 +88,97 @@ const deviceProducts = ref<
     tracking?: string | null;
   }[]
 >([]);
-const devicePieces = ref(0);
+/** Registered IMEI pieces per model — secondary «منهم X برقم», never the count. */
+const registeredByProduct = ref<ReadonlyMap<string, number>>(new Map());
 /** Companies, for their names on the count sheet. */
 const brands = ref<readonly BrandEntry[]>([]);
 /** Cost per device in stock — absent when the session may not see cost. */
 const unitCosts = ref<readonly { unitCostMinor?: number | null }[]>([]);
 /** The whole stock at cost, in one answer from Rust. */
 const stock = ref<StockValue | null>(null);
-/** The receiving log shown under «استلام توريد». */
+/** The receiving log shown under «فواتير الشراء». */
 const receipts = ref<readonly ReceiptRow[]>([]);
+/** Purchase invoices with merchant, total, paid and balance (`0060`). */
+const purchaseInvoices = ref<readonly PurchaseInvoice[]>([]);
+/** Merchants, for «عليك للتجار» above the invoices. */
+const suppliers = ref<readonly Supplier[]>([]);
+/** The invoice whose lines are open, or null. */
+const expandedInvoice = ref<string | null>(null);
+/** How many purchase invoices are loaded; «عرض المزيد» widens the window. */
+const invoiceLimit = ref(100);
+const invoiceSearch = ref('');
+const shownInvoices = computed(() => {
+  const needle = invoiceSearch.value.trim().toLocaleLowerCase('ar');
+  if (needle === '') return purchaseInvoices.value;
+  return purchaseInvoices.value.filter(
+    (invoice) =>
+      (invoice.supplierName ?? '').toLocaleLowerCase('ar').includes(needle) ||
+      (invoice.documentRef ?? '').toLowerCase().includes(needle)
+  );
+});
+/** The later-payment form, one invoice at a time (`0061`). */
+const payingInvoice = ref<string | null>(null);
+const payAmount = ref('');
+const payMethod = ref<SupplierPaymentMethod | ''>('');
+const payNote = ref('');
+const payBusy = ref(false);
+
+function openPayment(invoice: PurchaseInvoice): void {
+  payingInvoice.value = invoice.id;
+  expandedInvoice.value = invoice.id;
+  payAmount.value = moneyInputValue(invoice.balanceMinor);
+  payMethod.value = '';
+  payNote.value = '';
+}
+
+async function savePayment(invoice: PurchaseInvoice): Promise<void> {
+  const amountMinor = parseMoney(payAmount.value);
+  if (amountMinor === null || amountMinor <= 0) {
+    toast('اكتب مبلغ السداد، أكبر من صفر.', 'err');
+    return;
+  }
+  if (amountMinor > invoice.balanceMinor) {
+    toast('السداد أكبر من الباقي على الفاتورة دي.', 'err');
+    return;
+  }
+  payBusy.value = true;
+  try {
+    const updated = await recordSupplierPayment(
+      invoice.id,
+      amountMinor,
+      payMethod.value === '' ? null : payMethod.value,
+      payNote.value.trim() || null
+    );
+    purchaseInvoices.value = purchaseInvoices.value.map((each) =>
+      each.id === updated.id ? updated : each
+    );
+    payingInvoice.value = null;
+    toast(
+      updated.balanceMinor > 0
+        ? `اتسجّل السداد: باقي على الفاتورة ${money(updated.balanceMinor)}`
+        : 'اتسجّل السداد والفاتورة بقت خالصة',
+      'ok'
+    );
+    suppliers.value = await listSuppliers().catch(() => suppliers.value);
+  } catch (err) {
+    toast(describeError(err), 'err');
+  } finally {
+    payBusy.value = false;
+  }
+}
+
+const paymentMethodLabel = (method: string | null): string =>
+  ({
+    cash: 'كاش',
+    vodafone_cash: 'فودافون كاش',
+    instapay: 'إنستاباي',
+    card: 'كارت',
+    bank: 'تحويل بنكي',
+    other: 'طريقة تانية',
+  })[method ?? ''] ?? 'من غير طريقة مكتوبة';
+const owedToSuppliers = computed(() =>
+  suppliers.value.filter((supplier) => supplier.balanceMinor > 0)
+);
 
 /** The shelf as a list: every mobile model with its pieces and its sale price. */
 const deviceRows = computed(() =>
@@ -104,6 +198,16 @@ const shownDeviceRows = computed(() =>
     : deviceRows.value
 );
 const deviceModels = computed(() => deviceProducts.value.filter(isDeviceProduct).length);
+/** Pieces on the phone shelf: the sum of quantities, IMEI or no IMEI. */
+const devicePieces = computed(() =>
+  deviceProducts.value.filter(isDeviceProduct).reduce((sum, row) => sum + row.onHand, 0)
+);
+const deviceRegistered = computed(() =>
+  deviceRows.value.reduce(
+    (sum, row) => sum + (registeredByProduct.value.get(row.id) ?? 0),
+    0
+  )
+);
 const deviceNoPrice = computed(
   () =>
     deviceProducts.value.filter((p) => isDeviceProduct(p) && p.salePriceMinor === null).length
@@ -113,7 +217,6 @@ async function loadDevices(): Promise<void> {
   try {
     const catalog = await posCatalog();
     deviceProducts.value = catalog.products;
-    devicePieces.value = (catalog.units ?? []).length;
   } catch {
     // A session without the sales read simply sees the counts empty.
   }
@@ -177,6 +280,11 @@ async function loadCosts(): Promise<void> {
   try {
     const units = await listAllProductUnits();
     unitCosts.value = units.map((u) => ({ unitCostMinor: u.unitCostMinor ?? null }));
+    const registered = new Map<string, number>();
+    for (const unit of units) {
+      registered.set(unit.productId, (registered.get(unit.productId) ?? 0) + 1);
+    }
+    registeredByProduct.value = registered;
   } catch {
     // A session that may not see cost still counts pieces; the value says «—».
     unitCosts.value = [];
@@ -188,6 +296,16 @@ async function loadReceipts(): Promise<void> {
     receipts.value = await listReceipts(100);
   } catch {
     receipts.value = [];
+  }
+  try {
+    purchaseInvoices.value = await listPurchaseInvoices(invoiceLimit.value);
+  } catch {
+    purchaseInvoices.value = [];
+  }
+  try {
+    suppliers.value = await listSuppliers();
+  } catch {
+    suppliers.value = [];
   }
 }
 
@@ -239,72 +357,57 @@ function pick(kindPicked: 'phone' | 'used' | 'item'): void {
   } else newItem.value = true;
 }
 
-/** The product «استلام توريد» should open on, set the moment one is registered. */
-const justCreated = ref('');
-
 /**
- * The receiving window (`2026-11-05`).
- *
- * «+ مخزون» on a row used to *navigate* to the «الاستلام» tab: the screen
- * changed under the shopkeeper, the product he pressed sat in a form somewhere
- * down the page, and coming back lost his place. Adding stock is one small task
- * — how many, at what cost, from whom — so it opens over the screen and closes
- * when the delivery is saved, with a toast saying it landed.
- *
- * Empty string = closed. The value is the product the window opens on.
+ * «استلام فاتورة» (`0060`): the one door stock comes in through, as a wizard
+ * over the screen. The primary button opens its menu; «+ مخزون» on a row opens
+ * the invoice step already on that product, because the row knows the product
+ * and the shopkeeper should not have to find it again.
  */
-const receiveFor = ref<string>('');
-const receiveOpen = computed(() => receiveFor.value !== '');
+const wizardOpen = ref(false);
+const wizardProduct = ref<string | null>(null);
+const wizardStep = ref<'menu' | 'invoice' | 'adjust'>('menu');
+/** Remounts the wizard per opening, so a handed-over product always lands. */
+const wizardNonce = ref(0);
 
-/**
- * Open the delivery form on a product the shopkeeper pressed «+ مخزون» on.
- *
- * The tab changes and the panel is re-keyed on the id, because a panel already open
- * on another product must not keep showing that one: the whole point of the press is
- * «this product, here».
- */
+function openWizard(step: 'menu' | 'invoice' | 'adjust', productId: string | null = null): void {
+  wizardStep.value = step;
+  wizardProduct.value = productId;
+  wizardNonce.value += 1;
+  wizardOpen.value = true;
+}
+
+/** «+ مخزون» on a row: an invoice, opened on this product. */
 function openReceive(productId: string): void {
-  justCreated.value = productId;
-  receiveFor.value = productId;
+  openWizard('invoice', productId);
 }
 
-/** The window closed without a delivery (Esc, the dim background, the close box). */
-function closeReceive(): void {
-  receiveFor.value = '';
-}
-
-/**
- * A delivery was written. The shelves behind the window are read again: the
- * balance, the shortage badge and the value the shopkeeper came here for all
- * changed in that one write.
- *
- * The window stays open (owner, 2026-11-09). It used to close after every saved
- * line, so a supplier invoice with twenty items meant opening it twenty times —
- * the exact trip the window exists to save. The shopkeeper closes it himself
- * when the invoice is done, and the panel underneath keeps the running batch.
- */
-function onReceived(productId: string): void {
+/** The wizard wrote something: every figure and list behind it is read again. */
+function onWizardSaved(): void {
   reload.value += 1;
-  toast(
-    `اتضاف المخزون${productId === '' ? '' : ' على الصنف ده'} — الرصيد اتحدّث. كمّل باقي الأصناف أو اقفل النافذة`,
-    'ok',
-    4000,
-  );
+}
+
+/** The phones shelf's «تعديل»: the items tab, with that product's edit open. */
+const editProductId = ref<string | null>(null);
+const editNonce = ref(0);
+function editFromShelf(productId: string): void {
+  editProductId.value = productId;
+  editNonce.value += 1;
+  activeTab.value = 'items';
 }
 
 function registered(name: string, productId = ''): void {
   newPhone.value = false;
   newItem.value = false;
-  justCreated.value = productId;
-  // A brand-new item goes to the «الاستلام» tab, not to the window: registering
-  // and receiving a new model is one long task, and the tab keeps the delivery
-  // log open underneath it. The window is for «خد مخزون للصنف ده» on a row.
-  if (productId !== '') activeTab.value = 'receive';
   reload.value += 1;
+  if (productId !== '') {
+    // A brand-new item goes straight into an invoice on itself: registering
+    // and receiving it is one task, not two screens.
+    openWizard('invoice', productId);
+  }
   toast(
     productId === ''
-      ? `اتسجّل «${name}». استلم الكمية بسعر الشراء من «استلام توريد»`
-      : `اتسجّل «${name}» و«استلام توريد» فتح عليه — حطّ الكمية وسعر الشراء`,
+      ? `اتسجّل «${name}». استلم الكمية من «استلام فاتورة»`
+      : `اتسجّل «${name}» — حطّ الكمية وسعر الجملة في الفاتورة`,
     'ok',
     4500,
   );
@@ -328,32 +431,62 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
   <div class="page">
     <div class="page-h">
       <h2>المخزن</h2>
-      <span class="sub">الكميات والتكلفة: التكلفة بالجملة (المتوسط المرجح) مش بسعر البيع.</span>
+      <span class="sub">الكميات وسعر الجملة والتجار وفواتير الشراء.</span>
       <span class="sp"></span>
-      <button type="button" class="btn primary" @click="kind = true"><Icon name="package-plus" /> صنف جديد</button>
+      <!-- فعل واحد أساسي، والباقي صغير جنبه: الاستلام هو شغل المخزن اليومي -->
+      <div class="store-head-actions">
+        <button
+          type="button"
+          class="btn primary lg"
+          data-open-receiving-wizard
+          title="بضاعة جديدة من تاجر، موبايل مستعمل، أو تسوية كمية"
+          @click="openWizard('menu')"
+        >
+          <Icon name="receipt-text" /> استلام فاتورة
+        </button>
+        <button type="button" class="btn soft sm" data-open-new-item @click="kind = true">
+          <Icon name="package-plus" :size="14" /> صنف جديد
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-open-used-phone
+          @click="
+            newUsedMode = 'catalog';
+            newUsed = true;
+          "
+        >
+          <Icon name="recycle" :size="14" /> شراء مستعمل
+        </button>
+        <button type="button" class="btn ghost sm" data-open-labels @click="openLabelsModal()">
+          <Icon name="tag" :size="14" /> ملصقات
+        </button>
+        <button type="button" class="btn ghost sm" data-open-imei-check @click="showImeiCheck = true">
+          <Icon name="search" :size="14" /> فحص IMEI
+        </button>
+      </div>
     </div>
 
-    <!-- أهم رقم قبل أي حاجة تانية: قيمة الرف، القطع، النواقص، اللي من غير سعر -->
-    <div class="store-figs" data-store-figs>
-      <div class="store-fig">
-        <small>قيمة المخزن بالجملة</small>
-        <b class="num" data-store-fig-value>
-          {{ stockValueMinor === null ? '—' : money(stockValueMinor) }}
-        </b>
-      </div>
-      <div class="store-fig">
-        <small>القطع في المخزن</small>
-        <b class="num" data-store-fig-pieces>{{ num(stockPieces) }}</b>
-      </div>
-      <div class="store-fig" :class="{ 'store-fig-warn': shortagesCount > 0 }">
-        <small>النواقص</small>
-        <b class="num" data-store-fig-shortages>{{ num(shortagesCount) }}</b>
-      </div>
-      <div class="store-fig" :class="{ 'store-fig-warn': figures.noPriceModels > 0 }">
-        <small>موديلات بلا سعر بيع</small>
+    <!-- ملخص سطر واحد: الأرقام اللي تهم، من غير أربع كروت كبار -->
+    <p class="store-strip" data-store-figs>
+      <span title="قيمة كل اللي على الرف بسعر الجملة، مش بسعر البيع">
+        قيمة المخزن بالجملة
+        <b class="num" data-store-fig-value>{{ stockValueMinor === null ? '—' : money(stockValueMinor) }}</b>
+      </span>
+      <span class="dot">·</span>
+      <span title="كل القطع اللي في المخزن، موبايلات وإكسسوارات">
+        القطع <b class="num" data-store-fig-pieces>{{ num(stockPieces) }}</b>
+      </span>
+      <span class="dot">·</span>
+      <span :class="{ warn: shortagesCount > 0 }" title="أصناف ناقصة أو قربت تخلص">
+        النواقص <b class="num" data-store-fig-shortages>{{ num(shortagesCount) }}</b>
+      </span>
+      <span class="dot">·</span>
+      <span :class="{ warn: figures.noPriceModels > 0 }" title="موديلات موبايل لسه من غير سعر بيع، فمش هتتباع">
+        موديلات بلا سعر بيع
         <b class="num" data-store-fig-noprice>{{ num(figures.noPriceModels) }}</b>
-      </div>
-    </div>
+      </span>
+    </p>
 
     <div class="inv-seg" role="tablist" aria-label="تبويبات المخزن" data-store-tabs style="align-self: flex-start">
       <button
@@ -362,6 +495,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
         :aria-selected="activeTab === 'items'"
         :class="{ active: activeTab === 'items' }"
         data-store-tab="items"
+        title="كل الأصناف: الكمية وسعر البيع، وتعديل الكمية وسعر الجملة والتاجر"
         @click="activeTab = 'items'"
       >
         <Icon name="boxes" /> الأصناف
@@ -383,12 +517,16 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       <button
         type="button"
         role="tab"
-        :aria-selected="activeTab === 'receive'"
-        :class="{ active: activeTab === 'receive' }"
-        data-store-tab="receive"
-        @click="activeTab = 'receive'"
+        :aria-selected="activeTab === 'invoices'"
+        :class="{ active: activeTab === 'invoices' }"
+        data-store-tab="invoices"
+        title="فواتير الشراء من التجار: الإجمالي والمدفوع والباقي على المحل"
+        @click="activeTab = 'invoices'"
       >
-        <Icon name="arrow-down-to-line" /> الاستلام
+        <Icon name="receipt-text" /> فواتير الشراء
+        <span v-if="owedToSuppliers.length > 0" class="inv-badge num" data-store-owed-badge>
+          {{ num(owedToSuppliers.length) }}
+        </span>
       </button>
       <button
         type="button"
@@ -396,6 +534,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
         :aria-selected="activeTab === 'damaged'"
         :class="{ active: activeTab === 'damaged' }"
         data-store-tab="damaged"
+        title="مرتجعات تالفة، برّه المخزن المتاح للبيع"
         @click="activeTab = 'damaged'"
       >
         <Icon name="triangle-alert" /> التالف
@@ -409,6 +548,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
         :aria-selected="activeTab === 'shortages'"
         :class="{ active: activeTab === 'shortages' }"
         data-store-tab="shortages"
+        title="اللي ناقص أو قرب يخلص، واللي اتطلب واللي وصل"
         @click="activeTab = 'shortages'"
       >
         <Icon name="clipboard-list" /> النواقص
@@ -422,60 +562,178 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       </button>
     </div>
 
-    <!-- إجراءات ثانوية، بعد المحتوى الأساسي وقبل الشغل نفسه -->
-    <div class="store-actions" data-store-actions>
-      <button
-        type="button"
-        class="btn soft"
-        data-open-used-phone
-        @click="
-          newUsedMode = 'catalog';
-          newUsed = true;
-        "
-      >
-        <Icon name="recycle" /> شراء مستعمل من عميل
-      </button>
-      <button type="button" class="btn ghost" data-open-labels @click="openLabelsModal()">
-        <Icon name="tag" /> طباعة ملصقات
-      </button>
-      <button type="button" class="btn ghost" data-open-imei-check @click="showImeiCheck = true">
-        <Icon name="search" /> فحص الـ IMEI
-      </button>
-    </div>
-
     <template v-if="activeTab === 'items'">
       <section class="card legacy-panel">
         <CatalogPanel
           :key="`c${reload}`"
+          :open-edit-id="editProductId"
+          :open-edit-nonce="editNonce"
           @print-label="openLabelsModal($event, null)"
           @receive="openReceive"
+          @changed="loadStoreMeta"
         />
       </section>
     </template>
 
-    <!-- الاستلام: الكمية وسعر الشراء، والتكلفة بالمتوسط المرجح -->
-    <template v-else-if="activeTab === 'receive'">
-      <section class="card legacy-panel">
-        <StockPanel
-          :key="`s${reload}-${justCreated}`"
-          :select-product="justCreated"
-          @new-item="kind = true"
-          @open-used="
-            newUsedMode = 'catalog';
-            newUsed = true;
-          "
-          @received="
-            loadShortagesBadge();
-            loadReceipts();
-            loadCosts();
-          "
-        />
+    <!-- فواتير الشراء: التاجر والإجمالي والمدفوع والباقي، وسجل الاستلام تحتها -->
+    <template v-else-if="activeTab === 'invoices'">
+      <section class="card" data-store-invoices>
+        <h3><Icon name="receipt-text" /> فواتير الشراء</h3>
+        <p class="sub">كل فاتورة اشتريتها من تاجر: إجماليها، دفعت منها كام، وباقي عليك كام.</p>
+        <p v-if="owedToSuppliers.length > 0" class="owed-strip" data-store-owed>
+          <span class="owed-title">عليك للتجار:</span>
+          <span v-for="supplier in owedToSuppliers" :key="supplier.id" class="tag warn">
+            <bdi dir="auto">{{ supplier.name }}</bdi>
+            <b class="num">{{ money(supplier.balanceMinor) }}</b>
+          </span>
+        </p>
+        <label class="field" style="max-width: 320px">
+          <span class="label">ابحث بالتاجر أو رقم الفاتورة</span>
+          <input
+            v-model="invoiceSearch"
+            autocomplete="off"
+            placeholder="مثال: النور أو 442"
+            data-invoices-search
+          />
+        </label>
+        <div v-if="purchaseInvoices.length === 0" class="muted" data-invoices-empty>
+          لسه مفيش فواتير شراء متسجلة. أول فاتورة من «استلام فاتورة» فوق.
+        </div>
+        <div v-else class="table-wrap">
+          <table class="t" data-invoices-table>
+            <thead>
+              <tr>
+                <th>التاجر</th>
+                <th>رقم الفاتورة</th>
+                <th>تاريخ الشراء</th>
+                <th class="ta-n">الأصناف</th>
+                <th class="ta-n">الإجمالي</th>
+                <th class="ta-n">المدفوع</th>
+                <th class="ta-n">الباقي</th>
+                <th></th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="invoice in shownInvoices" :key="invoice.id">
+                <tr :data-invoice-row="invoice.id">
+                  <td><b><bdi dir="auto">{{ invoice.supplierName ?? 'من غير تاجر' }}</bdi></b></td>
+                  <td><bdi dir="ltr" class="mono">{{ invoice.documentRef ?? '—' }}</bdi></td>
+                  <td class="muted">
+                    {{ invoice.purchaseDate ?? fmtDate(new Date(invoice.createdAt)) }}
+                  </td>
+                  <td class="ta-n num">
+                    {{ num(invoice.lineCount) }} · {{ num(invoice.totalQuantity) }} قطعة
+                  </td>
+                  <td class="ta-n num"><b>{{ money(invoice.totalMinor) }}</b></td>
+                  <td class="ta-n num">{{ money(invoice.paidMinor) }}</td>
+                  <td class="ta-n num">
+                    <b v-if="invoice.balanceMinor > 0" class="danger-t">{{ money(invoice.balanceMinor) }}</b>
+                    <span v-else class="tag ok">خالصة</span>
+                  </td>
+                  <td>
+                    <button
+                      v-if="invoice.balanceMinor > 0"
+                      type="button"
+                      class="btn sm soft"
+                      :data-invoice-pay="invoice.id"
+                      @click="openPayment(invoice)"
+                    >
+                      سدّد للتاجر
+                    </button>
+                    <button
+                      type="button"
+                      class="btn sm ghost"
+                      :data-invoice-expand="invoice.id"
+                      :aria-expanded="expandedInvoice === invoice.id"
+                      @click="expandedInvoice = expandedInvoice === invoice.id ? null : invoice.id"
+                    >
+                      {{ expandedInvoice === invoice.id ? 'اقفل السطور' : 'سطور الفاتورة' }}
+                      <Icon :name="expandedInvoice === invoice.id ? 'chevron-up' : 'chevron-down'" :size="13" />
+                    </button>
+                  </td>
+                </tr>
+                <tr v-if="expandedInvoice === invoice.id" class="sub" :data-invoice-lines="invoice.id">
+                  <td colspan="8">
+                    <table class="t invoice-lines">
+                      <tbody>
+                        <tr v-for="(line, lineIndex) in invoice.lines" :key="lineIndex">
+                          <td><bdi dir="auto">{{ line.productName }}</bdi></td>
+                          <td class="ta-n num">{{ num(line.quantity) }} × {{ money(line.unitCostMinor) }}</td>
+                          <td class="ta-n num"><b>{{ money(line.lineTotalMinor) }}</b></td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <small v-if="invoice.note" class="muted"><bdi dir="auto">{{ invoice.note }}</bdi></small>
+                    <div v-if="invoice.payments.length > 0" :data-invoice-payments="invoice.id">
+                      <p class="sub">دفعات بعد الاستلام:</p>
+                      <ul class="pay-list">
+                        <li v-for="payment in invoice.payments" :key="payment.id">
+                          <b class="num">{{ money(payment.amountMinor) }}</b>
+                          · {{ paymentMethodLabel(payment.method) }}
+                          · {{ fmtDate(new Date(payment.createdAt)) }}
+                          <template v-if="payment.note"> · <bdi dir="auto">{{ payment.note }}</bdi></template>
+                        </li>
+                      </ul>
+                    </div>
+                    <form
+                      v-if="payingInvoice === invoice.id"
+                      class="pay-form"
+                      :data-invoice-pay-form="invoice.id"
+                      @submit.prevent="savePayment(invoice)"
+                    >
+                      <label class="field">
+                        <span class="label">مبلغ السداد</span>
+                        <input
+                          v-model="payAmount"
+                          inputmode="decimal"
+                          autocomplete="off"
+                          data-pay-amount
+                        />
+                      </label>
+                      <label class="field">
+                        <span class="label">طريقة الدفع (اختياري)</span>
+                        <select v-model="payMethod" data-pay-method>
+                          <option value="">من غير طريقة مكتوبة</option>
+                          <option value="cash">كاش</option>
+                          <option value="vodafone_cash">فودافون كاش</option>
+                          <option value="instapay">إنستاباي</option>
+                          <option value="card">كارت</option>
+                          <option value="bank">تحويل بنكي</option>
+                          <option value="other">طريقة تانية</option>
+                        </select>
+                      </label>
+                      <label class="field grow">
+                        <span class="label">ملاحظة (اختياري)</span>
+                        <input v-model="payNote" autocomplete="off" data-pay-note />
+                      </label>
+                      <button type="submit" class="btn sm primary" :disabled="payBusy" data-pay-save>
+                        سجّل السداد
+                      </button>
+                      <button type="button" class="btn sm ghost" @click="payingInvoice = null">
+                        إلغاء
+                      </button>
+                    </form>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+        <button
+          v-if="purchaseInvoices.length >= invoiceLimit"
+          type="button"
+          class="btn sm ghost"
+          data-invoices-more
+          @click="invoiceLimit += 100; void loadReceipts()"
+        >
+          عرض فواتير أقدم
+        </button>
       </section>
 
       <!-- سجل التوريدات: اللي دخل المحل فعلاً، من مين، بكام -->
       <section class="card" data-store-receipts>
-        <h3><Icon name="receipt-text" /> سجل التوريدات</h3>
-        <p class="sub">آخر {{ num(receipts.length) }} استلام، الأحدث الأول.</p>
+        <h3><Icon name="history" /> سجل الاستلامات</h3>
+        <p class="sub">كل صنف دخل المخزن سطر لوحده، الأحدث الأول — و«أول المدة» يعني كان موجود أصلًا على الرف.</p>
         <div v-if="receipts.length === 0" class="muted" data-receipts-empty>
           لسه مفيش توريدات متسجلة.
         </div>
@@ -530,32 +788,31 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       <section class="card" data-store-devices>
         <h3><Icon name="smartphone" /> رف الموبايلات</h3>
         <p class="sub">
-          الموبايلات اللي عندك دلوقتي: كل موديل، عنده كام قطعة، وسعره كام. الجهاز الواحد
-          برقمه (IMEI) وتكلفته مكانه قسم <b>«الهواتف»</b>، والموديل الجديد بيتسجّل من
-          <b>«صنف جديد ← موبايل»</b>.
+          الموبايلات اللي عندك دلوقتي: كل موديل، عنده كام قطعة، وسعره كام. القطع هي
+          الكمية المعتمدة، و«منهم برقم» اللي اتسجّل لهم IMEI. الجهاز الواحد برقمه
+          وتكلفته مكانه قسم <b>«الهواتف»</b>.
         </p>
-        <div class="device-figs">
-          <div>
-            <small>الموديلات</small>
-            <b class="num" data-store-device-models>{{ num(deviceModels) }}</b>
-          </div>
-          <div>
-            <small>القطع</small>
-            <b class="num" data-store-device-pieces>{{ num(devicePieces) }}</b>
-          </div>
-          <div>
-            <small>موديلات بلا سعر بيع</small>
-            <b class="num" :class="{ 'danger-t': deviceNoPrice > 0 }" data-store-device-noprice>
-              {{ num(deviceNoPrice) }}
-            </b>
-          </div>
-        </div>
+        <p class="store-strip">
+          <span>الموديلات <b class="num" data-store-device-models>{{ num(deviceModels) }}</b></span>
+          <span class="dot">·</span>
+          <span title="مجموع كميات الموديلات، برقم IMEI أو من غير">
+            القطع <b class="num" data-store-device-pieces>{{ num(devicePieces) }}</b>
+            <small v-if="deviceRegistered > 0" data-store-device-registered>
+              (منهم {{ num(deviceRegistered) }} برقم IMEI)
+            </small>
+          </span>
+          <span class="dot">·</span>
+          <span :class="{ warn: deviceNoPrice > 0 }">
+            موديلات بلا سعر بيع
+            <b class="num" data-store-device-noprice>{{ num(deviceNoPrice) }}</b>
+          </span>
+        </p>
 
         <p v-if="deviceNoPrice > 0" class="note warn">
           <Icon name="triangle-alert" />
           <span>
             الموديلات اللي من غير سعر بيع مش هتقدر تتباع في واجهة البيع لحد ما تحط سعرها —
-            اضغط «من غير سعر بس» تحت وحدّدها من «تعديل».
+            اضغط «من غير سعر بس» تحت، ودوس «تعديل» على الموديل وحط سعر البيع.
           </span>
         </p>
 
@@ -604,7 +861,16 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
               <tr v-for="row in shownDeviceRows" :key="row.id" :data-store-device-row="row.id">
                 <td><b><bdi dir="auto">{{ row.name }}</bdi></b></td>
                 <td>{{ companyOf(row.brandId ?? null) }}</td>
-                <td class="ta-n num"><b>{{ num(row.onHand) }}</b></td>
+                <td class="ta-n num">
+                  <b>{{ num(row.onHand) }}</b>
+                  <small
+                    v-if="(registeredByProduct.get(row.id) ?? 0) > 0"
+                    class="registered-line"
+                    :data-store-device-registered-row="row.id"
+                  >
+                    منهم {{ num(registeredByProduct.get(row.id) ?? 0) }} برقم
+                  </small>
+                </td>
                 <td class="ta-n num">
                   <span v-if="row.salePriceMinor === null" class="danger-t" data-device-no-price>
                     بدون سعر
@@ -612,15 +878,26 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
                   <span v-else>{{ money(row.salePriceMinor) }}</span>
                 </td>
                 <td>
-                  <button
-                    type="button"
-                    class="btn sm soft"
-                    :data-store-device-receive="row.id"
-                    title="استلام كمية جديدة من الموديل ده"
-                    @click="openReceive(row.id)"
-                  >
-                    <Icon name="plus" /> مخزون
-                  </button>
+                  <div class="row-actions">
+                    <button
+                      type="button"
+                      class="btn sm"
+                      :data-store-device-edit="row.id"
+                      title="تعديل الكمية وسعر الجملة والتاجر وسعر البيع"
+                      @click="editFromShelf(row.id)"
+                    >
+                      <Icon name="pencil" :size="13" /> تعديل
+                    </button>
+                    <button
+                      type="button"
+                      class="btn sm soft"
+                      :data-store-device-receive="row.id"
+                      title="استلام كمية جديدة من الموديل ده في فاتورة"
+                      @click="openReceive(row.id)"
+                    >
+                      <Icon name="plus" :size="13" /> مخزون
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
@@ -737,43 +1014,21 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       @receive="openReceive"
     />
 
-    <!--
-      نافذة إضافة المخزون (2026-11-05): الكمية وسعر الشراء والورق في نافذة فوق
-      الشاشة، وبتقفل لوحدها لما الاستلام يتم — بدل ما الشاشة كلها تتغيّر وتضيّع
-      مكان اللي بيسجّل.
-    -->
-    <Modal
-      v-if="receiveOpen"
-      size="wide"
-      title="إضافة مخزون"
-      sub="الكمية وسعر الشراء والورق — النافذة تفضل مفتوحة لحد ما تخلّص الفاتورة"
-      @close="closeReceive"
-    >
-      <div data-store-receive-modal>
-        <StockPanel
-          :key="`m-${justCreated}`"
-          embedded
-          :select-product="justCreated"
-          @new-item="
-            closeReceive();
-            kind = true;
-          "
-          @open-used="
-            closeReceive();
-            newUsedMode = 'catalog';
-            newUsed = true;
-          "
-          @received="onReceived"
-        />
-      </div>
-      <template #foot>
-        <span class="muted small">كل صنف اتسجّل هنا اتحفظ على طول في المخزن.</span>
-        <span class="sp"></span>
-        <button type="button" class="btn primary" data-store-receive-done @click="closeReceive">
-          <Icon name="check" /> خلصت — اقفل النافذة
-        </button>
-      </template>
-    </Modal>
+    <!-- «استلام فاتورة»: الباب الوحيد لدخول المخزون (`0060`) -->
+    <ReceivingWizard
+      v-if="wizardOpen"
+      :key="wizardNonce"
+      :initial-product-id="wizardProduct"
+      :initial-step="wizardStep"
+      :user-id="session?.userId ?? null"
+      @close="wizardOpen = false"
+      @saved="onWizardSaved"
+      @open-used="
+        wizardOpen = false;
+        newUsedMode = 'catalog';
+        newUsed = true;
+      "
+    />
 
     <NewItemKindModal v-if="kind" @close="kind = false" @pick="pick" />
     <NewPhoneModal v-if="newPhone" @close="newPhone = false" @created="registered" />
@@ -813,40 +1068,82 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
   font-size: 0.76rem;
 }
 
-/* أهم رقم قبل المحتوى: قيمة الرف، القطع، النواقص، اللي من غير سعر */
-.store-figs {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 10px;
-}
-
-.store-fig {
-  display: grid;
-  gap: 2px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-m);
-  background: var(--surface-2, var(--surface));
-}
-
-.store-fig small {
-  color: var(--muted);
-  font-size: 0.78rem;
-}
-
-.store-fig b {
-  font-size: 1.1rem;
-}
-
-.store-fig-warn b {
-  color: var(--danger, #c0392b);
-}
-
-/* إجراءات ثانوية: بعد التبويبات، مش فوقها */
-.store-actions {
+/* ملخص سطر واحد بدل أربع كروت: الرقم المهم يبان من غير ما ياكل الشاشة */
+.store-head-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
+  align-items: center;
+}
+.store-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 10px;
+  align-items: baseline;
+  margin: 0;
+  padding: 8px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-m);
+  background: var(--surface-2, var(--surface));
+  color: var(--text-2);
+  font-size: 0.9rem;
+}
+.store-strip b {
+  color: var(--text);
+  font-size: 1.02rem;
+}
+.store-strip .warn,
+.store-strip .warn b {
+  color: var(--danger, #c0392b);
+}
+.store-strip .dot {
+  color: var(--muted);
+}
+.owed-strip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: center;
+}
+.owed-title {
+  font-weight: 700;
+}
+.invoice-lines {
+  width: 100%;
+}
+.invoice-lines td:first-child {
+  width: 55%;
+}
+.invoice-lines td:last-child {
+  width: 18%;
+}
+.pay-list {
+  margin: 4px 0 8px;
+  padding-inline-start: 18px;
+  display: grid;
+  gap: 2px;
+  font-size: 0.88rem;
+}
+.pay-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  align-items: end;
+  margin-top: 8px;
+}
+.pay-form .grow {
+  flex: 1 1 180px;
+}
+.registered-line {
+  display: block;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 400;
+}
+.row-actions {
+  display: flex;
+  gap: 6px;
+  justify-content: flex-end;
 }
 
 .count-figs {

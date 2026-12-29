@@ -214,5 +214,8 @@ async fn the_supplier_list_is_derived_from_history_rather_than_stored_twice() {
     .fetch_one(&pool)
     .await
     .expect("sqlite_master");
-    assert_eq!(has_table, 0, "V1 has no counterparty entity (`spec:29`)");
+    // Superseded by the owner's stock redesign (`0060`): merchants are a
+    // quick list now, and a delivery is a purchase invoice with a balance.
+    // The derived list above still reads history exactly as before.
+    assert_eq!(has_table, 1, "0060 adds the merchant quick list");
 }

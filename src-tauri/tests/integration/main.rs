@@ -860,3 +860,7 @@ mod untracked_imei;
 
 
 
+// Stock redesign (`0060`): merchant quick list, purchase invoices with a
+// balance, the owner's direct stock edit, optional IMEI on a whole delivery,
+// and pre-0060 history keeping its figures through the backfill.
+mod stock_redesign;

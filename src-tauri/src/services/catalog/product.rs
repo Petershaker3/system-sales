@@ -263,8 +263,6 @@ pub async fn update(
     id: ProductId,
     patch: ProductPatch,
 ) -> Result<Product, CatalogError> {
-    authorize(session)?;
-
     // The catalogue's first transaction (`plan` Task 10): the row edit and its
     // price history commit together or not at all — history written outside
     // the edit's transaction would outlive a failed edit and lie. Opened on
@@ -277,8 +275,27 @@ pub async fn update(
         .begin()
         .await
         .map_err(|_| CatalogError::NoProductWithThisId)?;
+    let product = update_in_tx(&mut tx, session, id, patch).await?;
+    tx.commit()
+        .await
+        .map_err(|_| CatalogError::NoProductWithThisId)?;
+    Ok(product)
+}
 
-    let mut product = repo::find_by_id(&mut tx, id)
+/// The same edit inside a transaction the caller owns, so the owner's stock
+/// edit (`0060`) can carry the descriptive half — name, barcode, disposition,
+/// category — in the SAME commit as quantity, cost, price and merchant. A
+/// form that saved in two commits could leave the money moved and the name
+/// refused, with the operator told only that something failed.
+pub async fn update_in_tx(
+    conn: &mut SqliteConnection,
+    session: &Session,
+    id: ProductId,
+    patch: ProductPatch,
+) -> Result<Product, CatalogError> {
+    authorize(session)?;
+
+    let mut product = repo::find_by_id(conn, id)
         .await
         .map_err(|_| CatalogError::NoProductWithThisId)?
         .ok_or(CatalogError::NoProductWithThisId)?;
@@ -305,14 +322,15 @@ pub async fn update(
         product.sale_price = build_price(&price)?;
     }
     if let Some(category) = patch.category {
-        product.department = live_category(&mut tx, category).await?;
+        product.department = live_category(conn, category).await?;
     }
 
     product.updated_by = session.user_id();
     product.updated_at = now.as_millis();
 
-    if let Err(error) = repo::update(&mut tx, &product).await {
-        // Dropping `tx` rolls back, so the earlier reads leave nothing behind.
+    if let Err(error) = repo::update(conn, &product).await {
+        // The caller's transaction rolls back, so the earlier reads leave
+        // nothing behind.
         return Err(match error {
             sqlx::Error::Database(ref e) if is_unique_violation(&e.to_string()) => {
                 CatalogError::BarcodeAlreadyExists
@@ -327,7 +345,7 @@ pub async fn update(
     let new_price = product.sale_price.map(|price| price.as_minor());
     if old_price != new_price {
         repo::insert_price_history(
-            &mut tx,
+            conn,
             product.id,
             old_price,
             new_price,
@@ -338,9 +356,6 @@ pub async fn update(
         .map_err(|_| CatalogError::NoProductWithThisId)?;
     }
 
-    tx.commit()
-        .await
-        .map_err(|_| CatalogError::NoProductWithThisId)?;
     Ok(product)
 }
 

@@ -773,6 +773,8 @@ pub async fn record_sale_with_line_prices_and_surcharge(
                     document_ref: None,
                     purchase_date: None,
                     note: None,
+                    supplier_id: None,
+                    purchase_invoice_id: None,
                 },
             )
             .await
@@ -1181,6 +1183,8 @@ async fn write_reversal_movement(
             document_ref: None,
             purchase_date: None,
             note: None,
+            supplier_id: None,
+            purchase_invoice_id: None,
         },
     )
     .await
@@ -1815,6 +1819,8 @@ async fn execute_return_core_in_tx(
                         document_ref: None,
                         purchase_date: None,
                         note: None,
+                        supplier_id: None,
+                        purchase_invoice_id: None,
                     },
                 )
                 .await
@@ -2504,6 +2510,8 @@ pub async fn record_sale_exchange_with_extras(
                     document_ref: None,
                     purchase_date: None,
                     note: None,
+                    supplier_id: None,
+                    purchase_invoice_id: None,
                 },
             )
             .await

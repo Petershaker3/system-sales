@@ -67,6 +67,10 @@ export interface ProductPatch {
   readonly disposition?: Disposition;
   readonly barcode?: string | null;
   readonly salePriceMinor?: number | null;
+  /** Category in the same save; `clearCategory` takes the item out of it. */
+  readonly categoryId?: string | null;
+  readonly clearCategory?: boolean;
+  readonly clearBarcode?: boolean;
 }
 
 export async function createProduct(input: NewProduct): Promise<Product> {
@@ -198,6 +202,9 @@ export async function updateProduct(id: string, patch: ProductPatch): Promise<Pr
     disposition: patch.disposition ?? null,
     barcode: patch.barcode ?? null,
     salePriceMinor: patch.salePriceMinor ?? null,
+    categoryId: patch.categoryId ?? null,
+    clearCategory: patch.clearCategory ?? false,
+    clearBarcode: patch.clearBarcode ?? false,
   });
 }
 

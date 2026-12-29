@@ -438,6 +438,8 @@ pub async fn create_used_phone(
             document_ref: None,
             purchase_date: None,
             note: None,
+            supplier_id: None,
+            purchase_invoice_id: None,
         },
     )
     .await

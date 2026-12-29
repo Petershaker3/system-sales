@@ -21,9 +21,10 @@ import { describeError } from '../../api/errors';
 import { listUsers, type Session, type UserSummary } from '../../api/identity';
 import {
   listAllProductUnits,
-  receiveStock,
+  receiveDocument,
   type ProductUnit,
 } from '../../api/inventory';
+import SupplierPicker from '../store/SupplierPicker.vue';
 import { setProductImage } from '../../api/images';
 import { posCatalog, type PosProduct } from '../../api/pos';
 import { repairsOverview, type RepairsOverview } from '../../api/repairs';
@@ -89,6 +90,12 @@ const lastScan = ref<{ name: string; imei?: string | undefined; code: string } |
 const recvMode = ref<'imei' | 'qty'>('imei');
 const selectedRecvProductId = ref('');
 const recvQty = ref(1);
+/** Who delivered it — optional, picked from the same merchant list (`0060`). */
+const recvSupplierId = ref<string | null>(null);
+/** Paid in full on the spot, or the balance stays owed to the merchant. */
+const recvPaidFull = ref(true);
+/** One identity per save attempt, kept across a retry (`0061`). */
+const recvRequestId = ref('');
 const recvImeis = ref<string[]>([]);
 const recvImeiDraft = ref('');
 const capturedPhotoBadge = ref<string | null>(null);
@@ -395,18 +402,42 @@ function addTypedRecvImei(): void {
   addRecvImei(recvImeiDraft.value);
 }
 
+async function saveReceiveDocument(
+  productId: string,
+  count: number,
+  imeis: readonly string[]
+): Promise<void> {
+  if (recvRequestId.value === '') {
+    recvRequestId.value =
+      globalThis.crypto?.randomUUID?.() ?? `req-${Date.now()}-${Math.random()}`;
+  }
+  const totalMinor = count * selectedRecvCostMinor.value;
+  await receiveDocument(
+    'supplier',
+    {
+      supplierId: recvSupplierId.value,
+      paidMinor: recvPaidFull.value ? totalMinor : 0,
+      note: 'من الموبايل',
+      requestId: recvRequestId.value,
+    },
+    [
+      {
+        productId,
+        quantity: count,
+        unitCostMinor: selectedRecvCostMinor.value,
+        imeis: [...imeis],
+      },
+    ]
+  );
+  recvRequestId.value = '';
+}
+
 async function saveReceiveByImei(): Promise<void> {
   const p = selectedRecvProduct.value;
   if (!p || recvImeis.value.length === 0) return;
   try {
     const count = recvImeis.value.length;
-    await receiveStock(
-      p.id,
-      count,
-      selectedRecvCostMinor.value,
-      'شركة النور (من الموبايل)',
-      recvImeis.value,
-    );
+    await saveReceiveDocument(p.id, count, recvImeis.value);
     recvImeis.value = [];
     await loadAll();
     emit('changed');
@@ -421,12 +452,7 @@ async function saveReceiveByQty(): Promise<void> {
   if (!p || recvQty.value <= 0) return;
   try {
     const count = recvQty.value;
-    await receiveStock(
-      p.id,
-      count,
-      selectedRecvCostMinor.value,
-      'شركة النور (من الموبايل)',
-    );
+    await saveReceiveDocument(p.id, count, []);
     recvQty.value = 1;
     await loadAll();
     emit('changed');
@@ -1049,9 +1075,20 @@ onUnmounted(() => {
             <div class="ph-body">
               <div v-if="selectedRecvProduct" class="ph-card">
                 <div class="r">
-                  <span class="muted">المورد</span>
-                  <b>شركة النور</b>
+                  <span class="muted">التاجر (اختياري)</span>
                 </div>
+                <SupplierPicker
+                  :model-value="recvSupplierId"
+                  @update:model-value="recvSupplierId = $event"
+                />
+                <label class="r" style="cursor: pointer">
+                  <span class="muted">مدفوعة بالكامل</span>
+                  <input
+                    v-model="recvPaidFull"
+                    type="checkbox"
+                    data-mobile-recv-paid-full
+                  />
+                </label>
                 <div class="r">
                   <span class="muted">الصنف</span>
                   <select
