@@ -644,7 +644,7 @@ pub async fn set_backup_folder_authorized(
     folder: &str,
 ) -> Result<BackupLocation, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageSettings)?;
+    session.authorize(Permission::ManageCatalog)?;
     let chosen = PathBuf::from(folder.trim());
     if !chosen.is_absolute() || !chosen.is_dir() {
         return Err(BackupError::UnsafePath.into());
