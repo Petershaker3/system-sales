@@ -779,7 +779,7 @@ async fn automatic_backup_copies_to_mshop_backup_usb_and_rotates_oldest_files() 
     .await
     .expect("backup 1");
     assert!(b1.usb_copied);
-    assert_eq!(b1.reason, "دوري (كل ساعتين)");
+    assert_eq!(b1.reason, "دوري");
     assert!(usb_mount.join(USB_BACKUPS_SUBDIR).join(&b1.file_name).is_file());
 
     let b2 = backup::auto::create_auto_backup_with_limit(
@@ -1000,4 +1000,159 @@ async fn encrypted_backup_restores_cash_observations_handover_and_wallet_provena
     assert_eq!(integrity, "ok");
     let fk: Vec<String> = sqlx::query_scalar("PRAGMA foreign_key_check").fetch_all(&restored).await.expect("foreign keys");
     assert!(fk.is_empty());
+}
+
+// --- Backup redesign: integrity/schema gate, key safety, overwrite refusal ---
+
+#[tokio::test]
+async fn an_older_schema_backup_restores_and_migrates_forward() {
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    // Simulate a backup from an older build: ledger stops at 58.
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version > 58")
+        .execute(&pool)
+        .await
+        .expect("older ledger");
+    let path = dir.path().join("old.msb1");
+    backup::create_backup(&pool, dir.path(), &path, BACKUP_PASSWORD)
+        .await
+        .expect("old backup");
+    pool.close().await;
+    backup::restore_backup(dir.path(), &path, BACKUP_PASSWORD).expect("old restore");
+    let reopened = db::open(&dir.path().join("shop.db")).await.expect("reopen+migrate");
+    assert_eq!(marker_notes(&reopened).await, vec!["original".to_string()]);
+    let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
+        .fetch_one(&reopened)
+        .await
+        .expect("version");
+    assert_eq!(version, 65);
+    reopened.close().await;
+}
+
+#[tokio::test]
+async fn a_newer_schema_backup_is_refused_and_live_data_untouched() {
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    sqlx::query(
+        "INSERT INTO _sqlx_migrations (version, description, installed_on, success, checksum, execution_time)
+         VALUES (999, 'future', CURRENT_TIMESTAMP, 1, X'00', 0)",
+    )
+    .execute(&pool)
+    .await
+    .expect("future ledger");
+    let path = dir.path().join("future.msb1");
+    backup::create_backup(&pool, dir.path(), &path, BACKUP_PASSWORD)
+        .await
+        .expect("future backup");
+    pool.close().await;
+    let before = fs::read(dir.path().join("shop.db")).expect("live db");
+    let error = backup::restore_backup(dir.path(), &path, BACKUP_PASSWORD)
+        .expect_err("too new");
+    assert_eq!(error, BackupError::SchemaTooNew);
+    assert_eq!(fs::read(dir.path().join("shop.db")).expect("live db"), before);
+}
+
+#[tokio::test]
+async fn a_corrupt_database_inside_a_valid_envelope_is_refused() {
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    pool.close().await;
+    let garbage = b"SQLite format 3\0not-a-real-database-body".to_vec();
+    let digest = crypto::sha256_hex(&garbage);
+    let manifest = format!(
+        r#"{{"format_version":1,"created_at_unix_ms":0,"database":{{"path":"shop.db","len":{},"sha256":"{digest}"}},"images":[],"uncompressed_len":{}}}"#,
+        garbage.len(),
+        garbage.len()
+    );
+    let plaintext = container_bytes(&manifest, &[("shop.db", &garbage)]);
+    let bytes = craft_envelope(BACKUP_PASSWORD, &plaintext);
+    restore_expects(dir.path(), &bytes, BackupError::DatabaseInvalid);
+}
+
+#[tokio::test]
+async fn wrong_password_and_overwrite_refusals_leave_everything_untouched() {
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    let path = dir.path().join("chosen.msb1");
+    backup::create_backup(&pool, dir.path(), &path, BACKUP_PASSWORD)
+        .await
+        .expect("create");
+    // Never overwrite an existing file.
+    let error = backup::create_backup(&pool, dir.path(), &path, BACKUP_PASSWORD)
+        .await
+        .expect_err("overwrite");
+    assert_eq!(error, BackupError::OutputExists);
+    // Manual output policy: live DB and key are refused, chosen folder works.
+    assert_eq!(
+        backup::resolve_manual_output(dir.path(), &dir.path().join("shop.db").to_string_lossy()),
+        Err(BackupError::UnsafePath)
+    );
+    assert_eq!(
+        backup::resolve_manual_output(
+            dir.path(),
+            &dir.path().join("backups").join(".auto-key.msb1").to_string_lossy()
+        ),
+        Err(BackupError::UnsafePath)
+    );
+    assert!(backup::resolve_manual_output(
+        dir.path(),
+        &dir.path().join("elsewhere.msb1").to_string_lossy()
+    )
+    .is_ok());
+    pool.close().await;
+    let before = fs::read(dir.path().join("shop.db")).expect("live");
+    let error = backup::restore_backup(dir.path(), &path, "wrong password entirely")
+        .expect_err("wrong password");
+    assert_eq!(error, BackupError::DecryptionFailed);
+    assert_eq!(fs::read(dir.path().join("shop.db")).expect("live"), before);
+}
+
+#[tokio::test]
+async fn a_missing_auto_key_never_regenerates_over_old_backups() {
+    use mobile_shop_system_lib::domain::backup::policy::BackupTriggerKind;
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    backup::auto::create_auto_backup(&pool, dir.path(), BackupTriggerKind::Manual, None)
+        .await
+        .expect("first auto backup");
+    let key = dir.path().join("backups").join(".auto-key");
+    assert!(key.is_file());
+    fs::remove_file(&key).expect("lose key");
+    let error = backup::auto::create_auto_backup(
+        &pool,
+        dir.path(),
+        BackupTriggerKind::Manual,
+        None,
+    )
+    .await
+    .expect_err("must fail closed");
+    assert_eq!(error, BackupError::AutoKeyMissing);
+    assert!(!key.exists(), "no silent regeneration");
+    pool.close().await;
+}
+
+#[tokio::test]
+async fn the_auto_key_is_not_copied_to_usb() {
+    use mobile_shop_system_lib::domain::backup::policy::{
+        BackupTriggerKind, USB_BACKUPS_SUBDIR, USB_VOLUME_NAME,
+    };
+    let dir = TempDir::new().expect("temp dir");
+    let pool = shop_with_data(dir.path()).await;
+    let usb_mount = dir.path().join(USB_VOLUME_NAME);
+    fs::create_dir_all(&usb_mount).expect("usb");
+    let entry = backup::auto::create_auto_backup(
+        &pool,
+        dir.path(),
+        BackupTriggerKind::Manual,
+        None,
+    )
+    .await
+    .expect("auto backup");
+    assert!(entry.usb_copied);
+    assert!(usb_mount.join(USB_BACKUPS_SUBDIR).join(&entry.file_name).is_file());
+    assert!(
+        !usb_mount.join(USB_BACKUPS_SUBDIR).join(".auto-key").exists(),
+        "key must not travel beside the backups"
+    );
+    pool.close().await;
 }

@@ -92,6 +92,7 @@ pub async fn update(
         AppearanceKey::BillFee => validated.bill_fee,
         AppearanceKey::BackupOnShift => validated.backup_on_shift,
         AppearanceKey::BackupEvery2h => validated.backup_every_2h,
+        AppearanceKey::BackupIntervalHours => validated.backup_interval_hours,
         AppearanceKey::BackupUsbAuto => validated.backup_usb_auto,
         AppearanceKey::BackupVerify => validated.backup_verify,
         AppearanceKey::NavOrder => validated.nav_order,

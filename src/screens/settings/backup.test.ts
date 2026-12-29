@@ -14,6 +14,10 @@ import {
   retainBackups,
   suggestedBackupFileName,
   USB_VOLUME_NAME,
+  backupIntervalMs,
+  joinBackupPath,
+  parentFolder,
+  visibleBackups,
 } from './backup.ts';
 
 test('formats backup sizes and locations matching the approved mockup', () => {
@@ -98,18 +102,32 @@ test('only a restore that closed the pool asks for a restart', () => {
   ]) {
     assert.equal(restoreNeedsRestart(code), false, code);
   }
-  // Everything the engine can answer after the pool is closed needs the restart.
+  // Package failures verify before the pool closes: app stays usable.
   for (const code of [
     'BACKUP_DECRYPT_FAILED',
     'BACKUP_FILE_TRUNCATED',
     'BACKUP_HEADER_INVALID',
     'BACKUP_NOT_A_BACKUP_FILE',
     'BACKUP_UNSUPPORTED_VERSION',
-    'BACKUP_RESTORE_FAILED',
+    'BACKUP_DATABASE_INVALID',
+    'BACKUP_SCHEMA_TOO_NEW',
   ]) {
-    assert.equal(restoreNeedsRestart(code), true, code);
+    assert.equal(restoreNeedsRestart(code), false, code);
   }
+  assert.equal(restoreNeedsRestart('BACKUP_RESTORE_FAILED'), true);
   // Unknown fails closed, exactly like the backend.
   assert.equal(restoreNeedsRestart(undefined), true);
   assert.equal(restoreNeedsRestart(null), true);
+});
+
+test('small list shows first 3 and interval choices gate the schedule', () => {
+  const list = [1, 2, 3, 4, 5];
+  assert.deepEqual(visibleBackups(list, false), [1, 2, 3]);
+  assert.deepEqual(visibleBackups(list, true), list);
+  assert.equal(backupIntervalMs('off'), null);
+  assert.equal(backupIntervalMs('4'), 4 * 60 * 60 * 1000);
+  assert.equal(isPeriodicBackupDue(0, 10 ** 12, null), false);
+  assert.equal(joinBackupPath('D:\\backups', 'a.msb1'), 'D:\\backups\\a.msb1');
+  assert.equal(joinBackupPath('/home/shop/backups/', 'a.msb1'), '/home/shop/backups/a.msb1');
+  assert.equal(parentFolder('D:\\backups\\a.msb1'), 'D:\\backups');
 });

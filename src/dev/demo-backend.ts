@@ -368,6 +368,7 @@ const appearance = {
   billFee: '5',
   backupOnShift: 'on',
   backupEvery2h: 'on',
+  backupIntervalHours: '2',
   backupUsbAuto: 'on',
   backupVerify: 'on',
   // Empty: the till shows every quick action, and the expense chips come from
@@ -1296,7 +1297,7 @@ const demoSavedBackups: DemoSavedBackup[] = [
     fileName: 'backup-1792324800000-d004.msb',
     createdAtUnixMs: Date.now() - 30 * 60_000,
     triggerKind: 'periodic',
-    reason: 'دوري (كل ساعتين)',
+    reason: 'دوري',
     totalLen: Math.round(14.2 * 1024 * 1024),
     databaseLen: Math.round(11.8 * 1024 * 1024),
     imageCount: 18,
@@ -1308,7 +1309,7 @@ const demoSavedBackups: DemoSavedBackup[] = [
     fileName: 'backup-1792317600000-d003.msb',
     createdAtUnixMs: Date.now() - 150 * 60_000,
     triggerKind: 'periodic',
-    reason: 'دوري (كل ساعتين)',
+    reason: 'دوري',
     totalLen: Math.round(14.1 * 1024 * 1024),
     databaseLen: Math.round(11.7 * 1024 * 1024),
     imageCount: 18,
@@ -1341,6 +1342,7 @@ const demoSavedBackups: DemoSavedBackup[] = [
   },
 ];
 
+let demoBackupDir = 'C:\\Users\\shop\\AppData\\Local\\mobile-shop\\backups';
 function recordDemoBackup(
   triggerKind: DemoSavedBackup['triggerKind'],
   reason: string,
@@ -2798,6 +2800,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       'ui.bill_fee': 'billFee',
       'ui.backup_on_shift': 'backupOnShift',
       'ui.backup_every_2h': 'backupEvery2h',
+      'ui.backup_interval_hours': 'backupIntervalHours',
       'ui.backup_usb_auto': 'backupUsbAuto',
       'ui.backup_verify': 'backupVerify',
       'ui.pos_hidden_buttons': 'posHiddenButtons',
@@ -2829,6 +2832,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       key === 'billFee' ||
       key === 'backupOnShift' ||
       key === 'backupEvery2h' ||
+      key === 'backupIntervalHours' ||
       key === 'backupUsbAuto' ||
       key === 'backupVerify' ||
       key === 'posHiddenButtons' ||
@@ -2896,6 +2900,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
       const lower = val.toLowerCase();
       if (!['on', 'off'].includes(lower)) fail('SETTING_VALUE_INVALID');
       appearance[key] = lower;
+    } else if (key === 'backupIntervalHours') {
+      if (!['off', '1', '2', '4', '8', '24'].includes(val)) fail('SETTING_VALUE_INVALID');
+      appearance[key] = val;
     } else if (key === 'receiptPaper') {
       if (!['80', '58'].includes(val)) fail('SETTING_VALUE_INVALID');
       appearance[key] = val;
@@ -6101,17 +6108,13 @@ const handlers: Record<string, (args: Args) => unknown> = {
   create_backup: (args) => {
     requireManager(true);
     const output = str(args, 'output').trim();
-    const leavesTheDataDir =
-      output === '' ||
-      output.startsWith('/') ||
-      output.startsWith('\\') ||
-      /^[A-Za-z]:/.test(output) ||
-      output.split(/[\\/]/).includes('..');
-    if (leavesTheDataDir) fail('BACKUP_UNSAFE_PATH');
+    if (output === '' || !/\.msb1?$/i.test(output) || /(^|[\\/])shop\.db/i.test(output)) {
+      fail('BACKUP_UNSAFE_PATH');
+    }
     const password = str(args, 'password');
     if (password === '') fail('BACKUP_PASSWORD_REQUIRED');
     if (password.length < 8) fail('BACKUP_PASSWORD_TOO_WEAK');
-    return { databaseLen: 1_482_752, imageCount: 12 };
+    return { databaseLen: 1_482_752, imageCount: 12, path: output, totalLen: 1_500_000 };
   },
   restore_backup: (args) => {
     // Same order as Rust: resolve the path, then authorize — both before anything
@@ -6176,16 +6179,55 @@ const handlers: Record<string, (args: Args) => unknown> = {
       imageCount: found.imageCount,
     };
   },
+  backup_location: () => {
+    requireManager(false);
+    return {
+      autoDir: demoBackupDir,
+      defaultDir: 'C:\\Users\\shop\\AppData\\Local\\mobile-shop\\backups',
+      autoKeyPresent: true,
+    };
+  },
+  set_backup_folder: (args) => {
+    requireManager(true);
+    demoBackupDir = str(args, 'folder');
+    return {
+      autoDir: demoBackupDir,
+      defaultDir: 'C:\\Users\\shop\\AppData\\Local\\mobile-shop\\backups',
+      autoKeyPresent: true,
+    };
+  },
+  open_backup_folder: () => {
+    requireManager(false);
+    return true;
+  },
+  inspect_backup: (args) => {
+    requireManager(true);
+    const backupPath = str(args, 'backupPath').trim();
+    if (backupPath === '') fail('BACKUP_NOT_FOUND');
+    const password = typeof args?.['password'] === 'string' ? (args['password'] as string) : '';
+    if (password !== '' && password.length < 8) fail('BACKUP_DECRYPT_FAILED');
+    const fileName = backupPath.split(/[\\/]/).pop() ?? backupPath;
+    return {
+      path: backupPath,
+      fileName,
+      totalLen: 1_500_000,
+      createdAtUnixMs: password ? Date.now() - 60 * 60_000 : null,
+      databaseLen: password ? 1_482_752 : null,
+      imageCount: password ? 12 : null,
+      verified: password !== '',
+    };
+  },
   run_periodic_backup_tick: () => {
     requireUser();
     if (appearance.backupUsbAuto === 'on' && demoSavedBackups[0] && !demoSavedBackups[0].usbCopied) {
       demoSavedBackups[0].usbCopied = true;
       return { ...demoSavedBackups[0] };
     }
-    if (appearance.backupEvery2h === 'on') {
+    if (appearance.backupEvery2h === 'on' && appearance.backupIntervalHours !== 'off') {
       const lastTs = demoSavedBackups[0]?.createdAtUnixMs ?? 0;
-      if (now() - lastTs >= 2 * 60 * 60 * 1000) {
-        return recordDemoBackup('periodic', 'دوري (كل ساعتين)');
+      const intervalMs = Number(appearance.backupIntervalHours || '2') * 60 * 60 * 1000;
+      if (now() - lastTs >= intervalMs) {
+        return recordDemoBackup('periodic', 'دوري');
       }
     }
     return null;

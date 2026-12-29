@@ -20,6 +20,43 @@ import type { CommandError } from './errors';
 export interface BackupReport {
   readonly databaseLen: number;
   readonly imageCount: number;
+  readonly path: string;
+  readonly totalLen: number;
+}
+
+export interface BackupLocation {
+  readonly autoDir: string;
+  readonly defaultDir: string;
+  readonly autoKeyPresent: boolean;
+}
+
+export interface BackupFileInfo {
+  readonly path: string;
+  readonly fileName: string;
+  readonly totalLen: number;
+  readonly createdAtUnixMs: number | null;
+  readonly databaseLen: number | null;
+  readonly imageCount: number | null;
+  readonly verified: boolean;
+}
+
+export async function backupLocation(): Promise<BackupLocation> {
+  return invoke<BackupLocation>('backup_location');
+}
+export async function setBackupFolder(folder: string): Promise<BackupLocation> {
+  return invoke<BackupLocation>('set_backup_folder', { folder });
+}
+export async function openBackupFolder(folder: string): Promise<boolean> {
+  return invoke<boolean>('open_backup_folder', { folder });
+}
+export async function inspectBackup(
+  backupPath: string,
+  password?: string,
+): Promise<BackupFileInfo> {
+  return invoke<BackupFileInfo>('inspect_backup', {
+    backupPath,
+    password: password ?? null,
+  });
 }
 
 /** What restoring a backup applied. */

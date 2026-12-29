@@ -47,6 +47,108 @@ pub struct RestoreOutcome {
     pub image_count: usize,
 }
 
+/// Validate the database inside a package before anything live is touched:
+/// SQLite integrity, the shop tables this build needs, and schema version.
+/// Older schema is accepted (migrations run on restart — backward
+/// compatibility); newer schema is refused with a clear error.
+pub fn validate_database_bytes(bytes: &[u8]) -> Result<i64, BackupError> {
+    use std::ffi::CString;
+    use std::os::raw::{c_char, c_int, c_uchar};
+    if !bytes.starts_with(b"SQLite format 3\0") {
+        return Err(BackupError::DatabaseInvalid);
+    }
+    // Deserialize a read-only copy in memory; the caller's bytes stay alive
+    // for the whole check and SQLite never writes into them.
+    let mut owned = bytes.to_vec();
+    unsafe {
+        let mut db: *mut libsqlite3_sys::sqlite3 = std::ptr::null_mut();
+        let name = CString::new(":memory:").map_err(|_| BackupError::DatabaseInvalid)?;
+        if libsqlite3_sys::sqlite3_open(name.as_ptr(), &mut db) != libsqlite3_sys::SQLITE_OK
+            || db.is_null()
+        {
+            if !db.is_null() {
+                libsqlite3_sys::sqlite3_close(db);
+            }
+            return Err(BackupError::DatabaseInvalid);
+        }
+        struct Db(*mut libsqlite3_sys::sqlite3);
+        impl Drop for Db {
+            fn drop(&mut self) {
+                unsafe { libsqlite3_sys::sqlite3_close(self.0) };
+            }
+        }
+        let db = Db(db);
+        let schema = CString::new("main").map_err(|_| BackupError::DatabaseInvalid)?;
+        let rc = libsqlite3_sys::sqlite3_deserialize(
+            db.0,
+            schema.as_ptr(),
+            owned.as_mut_ptr() as *mut c_uchar,
+            owned.len() as i64,
+            owned.len() as i64,
+            libsqlite3_sys::SQLITE_DESERIALIZE_READONLY as c_int,
+        );
+        if rc != libsqlite3_sys::SQLITE_OK {
+            return Err(BackupError::DatabaseInvalid);
+        }
+        let query_text = |sql: &str| -> Option<String> {
+            let c_sql = CString::new(sql).ok()?;
+            let mut stmt: *mut libsqlite3_sys::sqlite3_stmt = std::ptr::null_mut();
+            if libsqlite3_sys::sqlite3_prepare_v2(
+                db.0,
+                c_sql.as_ptr(),
+                -1,
+                &mut stmt,
+                std::ptr::null_mut(),
+            ) != libsqlite3_sys::SQLITE_OK
+                || stmt.is_null()
+            {
+                return None;
+            }
+            let out = if libsqlite3_sys::sqlite3_step(stmt) == libsqlite3_sys::SQLITE_ROW {
+                let ptr = libsqlite3_sys::sqlite3_column_text(stmt, 0) as *const c_char;
+                if ptr.is_null() {
+                    None
+                } else {
+                    Some(
+                        std::ffi::CStr::from_ptr(ptr)
+                            .to_string_lossy()
+                            .into_owned(),
+                    )
+                }
+            } else {
+                None
+            };
+            libsqlite3_sys::sqlite3_finalize(stmt);
+            out
+        };
+        let query_int = |sql: &str| -> Option<i64> {
+            query_text(sql).and_then(|v| v.trim().parse::<i64>().ok())
+        };
+        if query_text("PRAGMA integrity_check").as_deref() != Some("ok") {
+            return Err(BackupError::DatabaseInvalid);
+        }
+        // The shop shape: a random valid SQLite file is not a shop backup.
+        let tables = query_int(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name IN ('users','products','app_settings')",
+        )
+        .unwrap_or(0);
+        if tables < 3 {
+            return Err(BackupError::DatabaseInvalid);
+        }
+        // No migration ledger (very old package): shape+integrity already
+        // passed, and startup migrations are forward-only from any state
+        // they recognise; treat as schema 0 rather than refusing outright.
+        let schema_version = query_int(
+            "SELECT COALESCE(MAX(version),0) FROM _sqlx_migrations",
+        )
+        .unwrap_or(0);
+        if schema_version > crate::data::migrations::CURRENT_SCHEMA_VERSION {
+            return Err(BackupError::SchemaTooNew);
+        }
+        Ok(schema_version)
+    }
+}
+
 /// Decrypt, authenticate and parse the package, touching nothing on the device.
 fn open_envelope(backup_path: &Path, secret: &[u8]) -> Result<Unpacked, BackupError> {
     let file = fs::read(backup_path).map_err(|_| BackupError::RestoreFailed)?;
@@ -75,7 +177,12 @@ fn open_envelope(backup_path: &Path, secret: &[u8]) -> Result<Unpacked, BackupEr
         header.parallelism,
     )?;
     let plaintext = crypto::open(&key, &nonce, aad, ciphertext)?;
-    container::unpack(&plaintext)
+    let unpacked = container::unpack(&plaintext)?;
+    // Integrity + schema gate: a package that decrypts but carries a
+    // corrupt or too-new database is refused here, before any live file
+    // (or the connection pool) is touched.
+    validate_database_bytes(&unpacked.database)?;
+    Ok(unpacked)
 }
 
 /// Write one staged component and confirm the disk kept the bytes.

@@ -10,9 +10,9 @@ use sqlx::SqlitePool;
 use crate::data::repositories::settings::app_settings as settings_repo;
 use crate::domain::backup::error::BackupError;
 use crate::domain::backup::policy::{
-    is_periodic_backup_due, partition_retained_backups, validate_saved_backup_id,
-    BackupTriggerKind, SavedBackupEntry, MAX_RETAINED_BACKUPS, USB_BACKUPS_SUBDIR,
-    USB_VOLUME_NAME,
+    is_periodic_backup_due_with_interval, parse_backup_interval_hours,
+    partition_retained_backups, validate_saved_backup_id, BackupTriggerKind, SavedBackupEntry,
+    MAX_RETAINED_BACKUPS, USB_BACKUPS_SUBDIR, USB_VOLUME_NAME,
 };
 use crate::domain::identity::{DomainError, Permission, Sensitivity, Timestamp};
 use crate::services::identity::approval as approval_service;
@@ -34,8 +34,36 @@ const AUTO_KEY_FILE: &str = ".auto-key";
 const INDEX_FILE: &str = "index.json";
 const INDEX_TMP_FILE: &str = ".index.json.tmp";
 
-fn backups_dir(data_dir: &Path) -> PathBuf {
+/// Pointer file naming the owner-chosen automatic-backup folder.
+/// The key never lives there: a chosen folder may be a USB stick.
+const LOCATION_FILE: &str = "backup-location.txt";
+
+fn default_backups_dir(data_dir: &Path) -> PathBuf {
     data_dir.join(BACKUPS_DIR)
+}
+
+/// Where automatic backups are written: the owner's chosen folder when the
+/// pointer names an existing directory, else `<data_dir>/backups`.
+pub fn backups_dir(data_dir: &Path) -> PathBuf {
+    if let Ok(raw) = fs::read_to_string(data_dir.join(LOCATION_FILE)) {
+        let chosen = PathBuf::from(raw.trim());
+        if chosen.is_absolute() && chosen.is_dir() {
+            return chosen;
+        }
+    }
+    default_backups_dir(data_dir)
+}
+
+/// The device key always stays in the app's own data dir, never in a
+/// chosen/USB folder beside the backups it can open.
+fn key_path(data_dir: &Path) -> PathBuf {
+    default_backups_dir(data_dir).join(AUTO_KEY_FILE)
+}
+
+pub fn auto_key_present(data_dir: &Path) -> bool {
+    fs::read_to_string(key_path(data_dir))
+        .map(|k| k.trim().len() >= 16)
+        .unwrap_or(false)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
@@ -165,30 +193,38 @@ fn find_unix_usb_volume(target_label: &str) -> Option<PathBuf> {
     None
 }
 
-/// Load or generate the 256-bit automatic backup key (`<data_dir>/backups/.auto-key`).
+/// Load the automatic backup key, creating it ONLY when no saved backup
+/// exists yet. If backups exist and the key is missing/corrupt, fail closed
+/// with `AutoKeyMissing`: silently regenerating would strand every old
+/// backup undecryptable. A legacy key found on the MSHOP-BACKUP USB (older
+/// builds copied it there) is imported once and never copied back.
 fn load_or_create_auto_key(data_dir: &Path) -> Result<String, BackupError> {
-    let dir = backups_dir(data_dir);
-    let key_path = dir.join(AUTO_KEY_FILE);
-    if let Ok(existing) = fs::read_to_string(&key_path) {
+    let key_file = key_path(data_dir);
+    if let Ok(existing) = fs::read_to_string(&key_file) {
         let trimmed = existing.trim();
         if trimmed.len() >= 16 {
             return Ok(trimmed.to_string());
         }
+        // Present but corrupt: never overwrite it silently.
+        if !list_saved_backups(data_dir).is_empty() {
+            return Err(BackupError::AutoKeyMissing);
+        }
     }
-
     if let Some(usb_dir) = detect_usb_backup_dir(data_dir) {
         if let Ok(usb_key) = fs::read_to_string(usb_dir.join(AUTO_KEY_FILE)) {
             let trimmed = usb_key.trim();
             if trimmed.len() >= 16 {
-                let _ = atomic_write(&key_path, ".auto-key.tmp", trimmed.as_bytes());
+                let _ = atomic_write(&key_file, ".auto-key.tmp", trimmed.as_bytes());
                 return Ok(trimmed.to_string());
             }
         }
     }
-
+    if !list_saved_backups(data_dir).is_empty() {
+        return Err(BackupError::AutoKeyMissing);
+    }
     let raw = crypto::random_bytes::<32>()?;
     let hex_key = hex_encode(&raw);
-    atomic_write(&key_path, ".auto-key.tmp", hex_key.as_bytes())?;
+    atomic_write(&key_file, ".auto-key.tmp", hex_key.as_bytes())?;
     Ok(hex_key)
 }
 
@@ -201,6 +237,19 @@ pub fn list_saved_backups(data_dir: &Path) -> Vec<SavedBackupEntry> {
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
         .unwrap_or_default();
+    // Backups made before the owner chose a different folder stay listed.
+    let default_dir = default_backups_dir(data_dir);
+    if default_dir != dir {
+        if let Ok(bytes) = fs::read(default_dir.join(INDEX_FILE)) {
+            if let Ok(old) = serde_json::from_slice::<Vec<SavedBackupEntry>>(&bytes) {
+                for entry in old {
+                    if !entries.iter().any(|e| e.id == entry.id) {
+                        entries.push(entry);
+                    }
+                }
+            }
+        }
+    }
 
     if entries.is_empty() {
         if let Some(ref usb) = usb_dir {
@@ -215,7 +264,8 @@ pub fn list_saved_backups(data_dir: &Path) -> Vec<SavedBackupEntry> {
         if validate_saved_backup_id(&entry.file_name).is_err() {
             return false;
         }
-        let local_exists = dir.join(&entry.file_name).is_file();
+        let local_exists = dir.join(&entry.file_name).is_file()
+            || default_backups_dir(data_dir).join(&entry.file_name).is_file();
         let usb_exists = usb_dir
             .as_ref()
             .map(|u| u.join(&entry.file_name).is_file())
@@ -252,10 +302,9 @@ fn copy_file_to_usb(data_dir: &Path, usb_dir: &Path, file_name: &str) -> Result<
     let tmp_name = format!(".{file_name}.partial");
     atomic_write(&dst, &tmp_name, &bytes)?;
 
-    let key_src = backups_dir(data_dir).join(AUTO_KEY_FILE);
-    if let Ok(key_bytes) = fs::read(&key_src) {
-        let _ = atomic_write(&usb_dir.join(AUTO_KEY_FILE), ".auto-key.tmp", &key_bytes);
-    }
+    // The device key is deliberately NOT copied beside the backups: anyone
+    // holding the stick would hold every backup open. Moving to another
+    // device is what the manual password backup is for.
     Ok(())
 }
 
@@ -378,7 +427,7 @@ pub async fn trigger_shift_backup(
 /// 1. If `ui.backup_usb_auto == "on"` and `MSHOP-BACKUP` is connected, copies the
 ///    latest backup onto the USB drive if it has not been copied yet.
 /// 2. If `ui.backup_every_2h == "on"` and at least 2 hours have elapsed since the
-///    last backup, creates a new `"دوري (كل ساعتين)"` backup.
+///    last backup, creates a new `"دوري"` backup.
 pub async fn run_periodic_backup_tick(
     pool: &SqlitePool,
     data_dir: &Path,
@@ -410,9 +459,15 @@ pub async fn run_periodic_backup_tick(
         }
     }
 
+    // Owner-chosen interval; the legacy on/off toggle still gates it, so a
+    // shop that turned periodic backups off is not re-enabled by the new
+    // interval default. The settings UI keeps the two in sync.
+    let interval = parse_backup_interval_hours(&appearance.backup_interval_hours)
+        .unwrap_or(Some(crate::domain::backup::policy::AUTO_BACKUP_INTERVAL_MS));
     if appearance.backup_every_2h == "on" {
-        let last_ts = entries.first().map(|e| e.created_at_unix_ms);
-        if is_periodic_backup_due(last_ts, now_ms()) {
+        if let Some(interval_ms) = interval {
+            let last_ts = entries.first().map(|e| e.created_at_unix_ms);
+            if is_periodic_backup_due_with_interval(last_ts, now_ms(), interval_ms) {
             let created =
                 create_auto_backup(pool, data_dir, BackupTriggerKind::Periodic, None).await?;
             return Ok(Some(created));
@@ -485,8 +540,11 @@ pub async fn restore_saved_backup_authorized(
 
     let clean_id = validate_saved_backup_id(backup_id)?;
     let local_path = backups_dir(data_dir).join(clean_id);
+    let legacy_path = default_backups_dir(data_dir).join(clean_id);
     let backup_path = if local_path.is_file() {
         local_path
+    } else if legacy_path.is_file() {
+        legacy_path
     } else if let Some(usb_dir) = detect_usb_backup_dir(data_dir) {
         let usb_path = usb_dir.join(clean_id);
         if usb_path.is_file() {
@@ -501,6 +559,9 @@ pub async fn restore_saved_backup_authorized(
     let auto_key = load_or_create_auto_key(data_dir)?;
     // Verify integrity BEFORE spending the approval or closing the live pool.
     super::verify_backup(&backup_path, &auto_key)?;
+    // Safety backup of the current data before it is replaced. If this
+    // fails, the restore does not proceed and nothing has changed.
+    create_safety_backup(pool, data_dir).await?;
 
     let mut tx = pool
         .begin()
@@ -528,4 +589,118 @@ pub async fn run_periodic_backup_tick_authorized(
     session.authorize(Permission::Sell)?;
     let res = run_periodic_backup_tick(pool, data_dir).await?;
     Ok(res)
+}
+
+/// Pre-restore safety backup: a fresh automatic backup of the CURRENT data,
+/// taken before any restore replaces it. Retention is widened by one so
+/// rotation can never prune the very backup being restored.
+pub async fn create_safety_backup(
+    pool: &SqlitePool,
+    data_dir: &Path,
+) -> Result<SavedBackupEntry, BackupError> {
+    create_auto_backup_with_limit(
+        pool,
+        data_dir,
+        BackupTriggerKind::Manual,
+        None,
+        MAX_RETAINED_BACKUPS + 1,
+    )
+    .await
+}
+
+/// Where backups live, for the settings screen to show plainly.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupLocation {
+    pub auto_dir: String,
+    pub default_dir: String,
+    pub auto_key_present: bool,
+}
+
+pub async fn backup_location_authorized(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    data_dir: &Path,
+) -> Result<BackupLocation, BackupServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::ManageCatalog)?;
+    let auto_dir = backups_dir(data_dir);
+    let _ = fs::create_dir_all(&auto_dir);
+    Ok(BackupLocation {
+        auto_dir: auto_dir.to_string_lossy().into_owned(),
+        default_dir: default_backups_dir(data_dir).to_string_lossy().into_owned(),
+        auto_key_present: auto_key_present(data_dir),
+    })
+}
+
+/// Owner chooses the automatic-backup folder (native folder picker).
+/// Existing backups stay where they are and remain listed; the device key
+/// does not move.
+pub async fn set_backup_folder_authorized(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    data_dir: &Path,
+    folder: &str,
+) -> Result<BackupLocation, BackupServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::ManageSettings)?;
+    let chosen = PathBuf::from(folder.trim());
+    if !chosen.is_absolute() || !chosen.is_dir() {
+        return Err(BackupError::UnsafePath.into());
+    }
+    // Never inside the live images tree, and never the data dir itself
+    // (backups beside shop.db invite exactly the overwrite we refuse).
+    if chosen == data_dir || chosen.starts_with(data_dir.join("images")) {
+        return Err(BackupError::UnsafePath.into());
+    }
+    atomic_write(
+        &data_dir.join(LOCATION_FILE),
+        ".backup-location.tmp",
+        chosen.to_string_lossy().as_bytes(),
+    )?;
+    backup_location_authorized(pool, tokens, data_dir).await
+}
+
+/// Open a folder in the OS file explorer. Only an existing directory the
+/// operator named; spawned without a shell.
+pub async fn open_backup_folder_authorized(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    folder: &str,
+) -> Result<bool, BackupServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::ManageCatalog)?;
+    let dir = PathBuf::from(folder.trim());
+    if !dir.is_absolute() || !dir.is_dir() {
+        return Err(BackupError::UnsafePath.into());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        std::process::Command::new("explorer")
+            .arg(&dir)
+            .spawn()
+            .map_err(|_| BackupError::CreateFailed)?;
+        Ok(true)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|_| BackupError::CreateFailed)?;
+        Ok(true)
+    }
+    #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&dir)
+            .spawn()
+            .map_err(|_| BackupError::CreateFailed)?;
+        Ok(true)
+    }
+    #[cfg(target_os = "android")]
+    {
+        // No desktop explorer on the companion; the UI shows the path.
+        Ok(false)
+    }
 }

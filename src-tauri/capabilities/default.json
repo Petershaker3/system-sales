@@ -3,5 +3,5 @@
   "identifier": "default",
   "description": "Desktop capability. Intentionally minimal: the WebView gets named capabilities, never generic database access.",
   "windows": ["main"],
-  "permissions": ["core:default"]
+  "permissions": ["core:default", "dialog:allow-open", "dialog:allow-save"]
 }

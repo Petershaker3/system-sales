@@ -53,6 +53,8 @@ impl From<BackupServiceError> for BackupCommandError {
 pub struct BackupReportDto {
     pub database_len: u64,
     pub image_count: usize,
+    pub path: String,
+    pub total_len: u64,
 }
 
 /// What a completed restore did.
@@ -84,7 +86,7 @@ pub async fn create_backup(
             code: BackupError::CreateFailed.code(),
         })?;
     let resolved =
-        use_cases::resolve_inside(&data_dir, &output).map_err(BackupServiceError::from)?;
+        use_cases::resolve_manual_output(&data_dir, &output).map_err(BackupServiceError::from)?;
     let report = use_cases::authorized_create(
         &ctx.pool,
         ctx.tokens.as_ref(),
@@ -96,6 +98,8 @@ pub async fn create_backup(
     Ok(BackupReportDto {
         database_len: report.database_len,
         image_count: report.image_count,
+        path: report.path.to_string_lossy().into_owned(),
+        total_len: report.total_len,
     })
 }
 
@@ -132,6 +136,15 @@ pub async fn restore_backup(
 
     // Authorize first: this needs the live pool, which is closed below.
     use_cases::authorize(&ctx.pool, ctx.tokens.as_ref()).await?;
+    // Verify the whole package (decrypt, integrity, schema) BEFORE closing
+    // the pool: a wrong password or corrupt file now refuses with the app
+    // still usable, instead of forcing a restart.
+    use_cases::verify_backup(&resolved, password.as_str())
+        .map_err(BackupServiceError::from)?;
+    // Safety backup of the current data; abort the restore if it fails.
+    use_cases::auto::create_safety_backup(&ctx.pool, &data_dir)
+        .await
+        .map_err(BackupServiceError::from)?;
 
     // The engine replaces `shop.db` on disk; every pooled connection must be
     // gone before it starts. From here on the pool does not reopen, whatever the
@@ -275,4 +288,68 @@ pub async fn run_periodic_backup_tick(
     )
     .await?;
     Ok(res)
+}
+
+fn data_dir_of(app: &AppHandle) -> Result<std::path::PathBuf, BackupCommandError> {
+    app.path()
+        .app_local_data_dir()
+        .map_err(|_| BackupCommandError {
+            code: BackupError::CreateFailed.code(),
+        })
+}
+
+/// Where backups live, shown plainly in settings.
+#[tauri::command]
+pub async fn backup_location(
+    ctx: Ctx<'_>,
+    app: AppHandle,
+) -> Result<use_cases::auto::BackupLocation, BackupCommandError> {
+    let data_dir = data_dir_of(&app)?;
+    Ok(use_cases::auto::backup_location_authorized(&ctx.pool, ctx.tokens.as_ref(), &data_dir).await?)
+}
+
+/// Owner chooses the automatic-backup folder (native folder picker).
+#[tauri::command]
+pub async fn set_backup_folder(
+    ctx: Ctx<'_>,
+    app: AppHandle,
+    folder: String,
+) -> Result<use_cases::auto::BackupLocation, BackupCommandError> {
+    let data_dir = data_dir_of(&app)?;
+    Ok(use_cases::auto::set_backup_folder_authorized(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &data_dir,
+        &folder,
+    )
+    .await?)
+}
+
+/// Open a backup folder in the OS file explorer.
+#[tauri::command]
+pub async fn open_backup_folder(
+    ctx: Ctx<'_>,
+    folder: String,
+) -> Result<bool, BackupCommandError> {
+    Ok(use_cases::auto::open_backup_folder_authorized(&ctx.pool, ctx.tokens.as_ref(), &folder).await?)
+}
+
+/// Inspect a chosen backup file for the restore confirmation summary.
+#[tauri::command]
+pub async fn inspect_backup(
+    ctx: Ctx<'_>,
+    app: AppHandle,
+    backup_path: String,
+    password: Option<String>,
+) -> Result<use_cases::BackupFileInfo, BackupCommandError> {
+    let data_dir = data_dir_of(&app)?;
+    let password = password.map(Zeroizing::new);
+    Ok(use_cases::inspect_backup_authorized(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &data_dir,
+        &backup_path,
+        password.as_ref().map(|p| p.as_str()),
+    )
+    .await?)
 }

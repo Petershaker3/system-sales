@@ -36,6 +36,7 @@ const DB_FILENAME: &str = "shop.db";
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
         // The camera is how a barcode and an IMEI are read (`ADR-043`). A WebView
         // refuses `getUserMedia` unless the host answers its permission request:
         // on Android the answer is JNI to `WebChromeClient.onPermissionRequest`,
@@ -211,6 +212,10 @@ pub fn run() {
             commands::backup::copy_latest_backup_to_usb,
             commands::backup::restore_saved_backup,
             commands::backup::run_periodic_backup_tick,
+            commands::backup::backup_location,
+            commands::backup::set_backup_folder,
+            commands::backup::open_backup_folder,
+            commands::backup::inspect_backup,
             // The window's own command: after a restore the pool is closed for
             // good, and only a new process can open the restored database.
             commands::shell::restart_app,

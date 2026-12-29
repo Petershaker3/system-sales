@@ -24,12 +24,13 @@ pub mod restore;
 pub mod authorized;
 
 pub use authorized::{
-    authorize, authorized_create, resolve_inside, resolve_readable, BackupServiceError,
+    authorize, authorized_create, inspect_backup_authorized, resolve_inside,
+    resolve_manual_output, resolve_readable, BackupFileInfo, BackupServiceError,
 };
 
 pub use create::{create_backup, snapshot_database, BackupReport};
 pub use journal::{recover_interrupted, RecoveryOutcome};
-pub use restore::{restore_backup, verify_backup, RestoreOutcome};
+pub use restore::{restore_backup, validate_database_bytes, verify_backup, RestoreOutcome};
 
 use crate::domain::backup::error::BackupError;
 

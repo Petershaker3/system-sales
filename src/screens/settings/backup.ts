@@ -61,14 +61,51 @@ export function formatBackupTime(
   return `${yyyy}-${mm}-${dd} ${clock}`;
 }
 
+export const BACKUP_INTERVAL_OPTIONS: ReadonlyArray<{
+  readonly value: string;
+  readonly label: string;
+}> = [
+  { value: 'off', label: 'مقفول' },
+  { value: '1', label: 'كل ساعة' },
+  { value: '2', label: 'كل ساعتين' },
+  { value: '4', label: 'كل 4 ساعات' },
+  { value: '8', label: 'كل 8 ساعات' },
+  { value: '24', label: 'كل يوم' },
+];
+
+export function backupIntervalMs(value: string): number | null {
+  if (value === 'off') return null;
+  const hours = Number(value);
+  return [1, 2, 4, 8, 24].includes(hours) ? hours * 60 * 60 * 1000 : AUTO_BACKUP_INTERVAL_MS;
+}
+
 export function isPeriodicBackupDue(
   lastCreatedAtUnixMs: number | null | undefined,
   nowMs: number,
+  intervalMs: number | null = AUTO_BACKUP_INTERVAL_MS,
 ): boolean {
+  if (intervalMs === null) return false;
   if (lastCreatedAtUnixMs === null || lastCreatedAtUnixMs === undefined) {
     return true;
   }
-  return nowMs - lastCreatedAtUnixMs >= AUTO_BACKUP_INTERVAL_MS;
+  return nowMs - lastCreatedAtUnixMs >= intervalMs;
+}
+
+/** The small list: first 3, the rest behind one click. */
+export const VISIBLE_BACKUPS = 3;
+export function visibleBackups<T>(entries: readonly T[], expanded: boolean): T[] {
+  return expanded ? [...entries] : entries.slice(0, VISIBLE_BACKUPS);
+}
+
+/** Join a chosen folder and file name with the folder's own separator. */
+export function joinBackupPath(folder: string, fileName: string): string {
+  const sep = folder.includes('\\') ? '\\' : '/';
+  return folder.endsWith(sep) ? `${folder}${fileName}` : `${folder}${sep}${fileName}`;
+}
+
+export function parentFolder(path: string): string {
+  const idx = Math.max(path.lastIndexOf('/'), path.lastIndexOf('\\'));
+  return idx > 0 ? path.slice(0, idx) : path;
 }
 
 export function retainBackups<
@@ -136,6 +173,20 @@ export function suggestedBackupFileName(at: Date): string {
  * from `authorize`, which is the last thing that runs before `pool.close()`.
  */
 const RESTORE_REFUSED_WHILE_STILL_OPEN: ReadonlySet<string> = new Set([
+  // Verified before the pool closes now: wrong password / corrupt / too-new
+  // refuse with the app still usable.
+  'BACKUP_DECRYPT_FAILED',
+  'BACKUP_FILE_TRUNCATED',
+  'BACKUP_HEADER_INVALID',
+  'BACKUP_NOT_A_BACKUP_FILE',
+  'BACKUP_UNSUPPORTED_VERSION',
+  'BACKUP_UNSUPPORTED_ALGORITHM',
+  'BACKUP_MANIFEST_INVALID',
+  'BACKUP_CONTENT_INVALID',
+  'BACKUP_DATABASE_INVALID',
+  'BACKUP_SCHEMA_TOO_NEW',
+  'BACKUP_NOT_FOUND',
+  'BACKUP_AUTO_KEY_MISSING',
   'REAUTHENTICATION_REQUIRED',
   'PERMISSION_DENIED',
   'NO_ACTIVE_SESSION',

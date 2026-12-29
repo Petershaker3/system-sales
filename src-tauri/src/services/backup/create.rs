@@ -120,10 +120,12 @@ fn write_output(output: &Path, bytes: &[u8]) -> Result<(), BackupError> {
         file.write_all(bytes).map_err(|_| BackupError::CreateFailed)?;
         file.sync_all().map_err(|_| BackupError::CreateFailed)?;
     }
-    // Windows rename fails if the destination exists, so clear it first. A
-    // crash in this window cannot corrupt anything that is not this output
-    // file, and the backup is written again on the next attempt.
-    let _ = fs::remove_file(output);
+    // The destination was refused if it existed; rename onto a fresh name
+    // only. If something appeared meanwhile, fail rather than replace it.
+    if output.exists() {
+        let _ = fs::remove_file(&tmp);
+        return Err(BackupError::OutputExists);
+    }
     fs::rename(&tmp, output).map_err(|_| BackupError::CreateFailed)?;
     Ok(())
 }
@@ -139,6 +141,11 @@ pub async fn create_backup(
     password: &str,
 ) -> Result<BackupReport, BackupError> {
     check_password(password)?;
+    // A backup never overwrites an existing file — least of all the live
+    // database a mistyped save path could name.
+    if output.exists() {
+        return Err(BackupError::OutputExists);
+    }
     // The password is copied once, used, and wiped. The caller's `&str` is
     // borrowed and cannot be wiped here; callers should drop it promptly.
     let secret = Zeroizing::new(password.as_bytes().to_vec());

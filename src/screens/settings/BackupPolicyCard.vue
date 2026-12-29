@@ -2,12 +2,15 @@
 // «النسخ الاحتياطي التلقائي» settings card (`docs/ui/mockup-v1/views/settings.js` `setBackup()`,
 // `docs/PLAN.md` §17, §19; `ADR-016` #14, #31; `ADR-027`).
 
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import {
+  backupLocation,
   copyLatestBackupToUsb,
   createAutoBackupNow,
   listSavedBackups,
+  openBackupFolder,
   restoreSavedBackup,
+  setBackupFolder,
   type SavedBackupEntry,
 } from '../../api/backup';
 import { describeError } from '../../api/errors';
@@ -16,10 +19,12 @@ import { appearance, setAppearance } from '../../ui/appearance';
 import Icon from '../../ui/Icon.vue';
 import { toast } from '../../ui/toast';
 import {
+  BACKUP_INTERVAL_OPTIONS,
   formatBackupLocation,
   formatBackupSize,
   formatBackupTime,
   formatBackupVerifyBadge,
+  visibleBackups,
 } from './backup';
 
 type BackupToggleKey =
@@ -39,11 +44,6 @@ const POLICY_ROWS: ReadonlyArray<{
     subtitle: 'نسخة أوتوماتيك في أول وآخر كل يوم',
   },
   {
-    key: 'backupEvery2h',
-    title: 'نسخة كل ساعتين أثناء الشغل',
-    subtitle: 'تدوير تلقائي — يحتفظ بآخر 30 نسخة',
-  },
-  {
     key: 'backupUsbAuto',
     title: 'نسخة أوتوماتيك على فلاشة MSHOP-BACKUP',
     subtitle: 'أول ما تركّب الفلاشة بالاسم ده، ينسخ عليها لوحده',
@@ -60,6 +60,62 @@ const loading = ref(false);
 const creatingNow = ref(false);
 const copyingUsb = ref(false);
 const restoringId = ref<string | null>(null);
+const expanded = ref(false);
+const shownBackups = computed(() => visibleBackups(savedBackups.value, expanded.value));
+const autoDir = ref('');
+const autoKeyPresent = ref(true);
+const isDemo = import.meta.env.VITE_DEMO === '1';
+
+async function loadLocation(): Promise<void> {
+  try {
+    const loc = await backupLocation();
+    autoDir.value = loc.autoDir;
+    autoKeyPresent.value = loc.autoKeyPresent;
+  } catch { /* path row stays hidden */ }
+}
+
+async function onIntervalChange(event: Event): Promise<void> {
+  const value = (event.target as HTMLSelectElement).value;
+  try {
+    await setAppearance({
+      backupIntervalHours: value,
+      backupEvery2h: value === 'off' ? 'off' : 'on',
+    });
+    toast(value === 'off' ? 'النسخ الدوري اتقفل' : 'اتحفظت مدة النسخ التلقائي', 'ok');
+  } catch (err) {
+    toast(describeError(err), 'err');
+  }
+}
+
+async function chooseAutoFolder(): Promise<void> {
+  if (isDemo) {
+    autoDir.value = 'D:\\نسخ المحل التلقائية';
+    toast('في الديمو: ده مكان تجريبي، على الجهاز هيفتح مستكشف الملفات.', 'ok');
+    return;
+  }
+  try {
+    const { open } = await import('@tauri-apps/plugin-dialog');
+    const chosen = await open({ title: 'اختار مجلد النسخ التلقائية', directory: true, multiple: false });
+    if (typeof chosen === 'string' && chosen) {
+      const loc = await setBackupFolder(chosen);
+      autoDir.value = loc.autoDir;
+      toast('اتحفظ مجلد النسخ التلقائية — النسخ القديمة لسه في مكانها وباينة في القائمة', 'ok');
+      await refreshBackups();
+    }
+  } catch (err) {
+    toast(describeError(err), 'err');
+  }
+}
+
+async function openAutoFolder(): Promise<void> {
+  if (!autoDir.value) return;
+  try {
+    const opened = await openBackupFolder(autoDir.value);
+    if (!opened) toast(`المكان: ${autoDir.value}`, 'ok');
+  } catch (err) {
+    toast(describeError(err), 'err');
+  }
+}
 
 async function refreshBackups(): Promise<void> {
   loading.value = true;
@@ -140,6 +196,7 @@ async function onRestoreBackup(entry: SavedBackupEntry): Promise<void> {
 
 onMounted(() => {
   void refreshBackups();
+  void loadLocation();
 });
 </script>
 
@@ -175,6 +232,45 @@ onMounted(() => {
         </div>
       </div>
 
+      <div class="s-row" data-backup-interval-row>
+        <div class="t">
+          <b>نسخة تلقائية كل</b>
+          <small>أثناء الشغل — بيحتفظ بآخر 30 نسخة</small>
+        </div>
+        <select
+          data-backup-interval
+          :value="appearance.backupEvery2h === 'off' ? 'off' : appearance.backupIntervalHours"
+          @change="onIntervalChange"
+        >
+          <option v-for="o in BACKUP_INTERVAL_OPTIONS" :key="o.value" :value="o.value">
+            {{ o.label }}
+          </option>
+        </select>
+      </div>
+      <div class="s-row" data-backup-folder-row>
+        <div class="t">
+          <b>مكان النسخ التلقائية</b>
+          <small dir="ltr"><bdi>{{ autoDir || '…' }}</bdi></small>
+        </div>
+        <div class="backup-head-actions">
+          <button type="button" class="btn sm" data-backup-choose-folder @click="chooseAutoFolder">
+            اختار المجلد
+          </button>
+          <button type="button" class="btn sm ghost" data-backup-open-auto-folder @click="openAutoFolder">
+            افتح المكان
+          </button>
+        </div>
+      </div>
+      <p v-if="!autoKeyPresent && savedBackups.length" class="error" role="alert">
+        مفتاح النسخ التلقائية مش موجود: النسخ القديمة ما هتتفتحش، والنظام مش هيعمل
+        مفتاح جديد من نفسه عشان ما يضيّعهاش. راجع المسؤول الفني.
+      </p>
+      <p class="hint">
+        مفتاح النسخ التلقائية بيقعد على الجهاز ده بس ومش بيتنسخ مع النسخ على
+        الفلاشة. للنقل لجهاز تاني اعمل نسخة يدوية بكلمة مرور.
+      </p>
+      <details data-backup-more>
+        <summary>باقي التفاصيل</summary>
       <div
         v-for="row in POLICY_ROWS"
         :key="row.key"
@@ -194,6 +290,7 @@ onMounted(() => {
           <span />
         </label>
       </div>
+      </details>
     </section>
 
     <section class="card" data-saved-backups-card>
@@ -220,7 +317,7 @@ onMounted(() => {
               </td>
             </tr>
             <tr
-              v-for="b in savedBackups"
+              v-for="b in shownBackups"
               :key="b.id"
               class="hov"
               :data-saved-backup-row="b.id"
@@ -253,6 +350,15 @@ onMounted(() => {
           </tbody>
         </table>
       </div>
+      <button
+        v-if="savedBackups.length > 3"
+        type="button"
+        class="btn ghost"
+        data-backup-show-more
+        @click="expanded = !expanded"
+      >
+        {{ expanded ? 'اعرض أول 3 بس' : `اعرض الباقي (${savedBackups.length - 3})` }}
+      </button>
     </section>
   </div>
 </template>

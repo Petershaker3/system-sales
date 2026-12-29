@@ -2,7 +2,7 @@
 //!
 //! Pure domain rules for:
 //! - Trigger classification and Arabic reason labels (`يدوي`, `فتح وردية #N`,
-//!   `تقفيل وردية #N`, `دوري (كل ساعتين)`),
+//!   `تقفيل وردية #N`, `دوري`),
 //! - Periodic 2-hour schedule check (`AUTO_BACKUP_INTERVAL_MS`),
 //! - Retention and rotation (`MAX_RETAINED_BACKUPS = 30`),
 //! - Saved backup identifier validation (preventing path traversal).
@@ -61,7 +61,7 @@ impl BackupTriggerKind {
             (BackupTriggerKind::ShiftOpen, None) => "فتح وردية".to_string(),
             (BackupTriggerKind::ShiftClose, Some(n)) => format!("تقفيل وردية #{n}"),
             (BackupTriggerKind::ShiftClose, None) => "تقفيل وردية".to_string(),
-            (BackupTriggerKind::Periodic, _) => "دوري (كل ساعتين)".to_string(),
+            (BackupTriggerKind::Periodic, _) => "دوري".to_string(),
         }
     }
 }
@@ -84,9 +84,32 @@ pub struct SavedBackupEntry {
 
 /// Whether the 2-hour periodic backup is due at `now_ms`.
 pub fn is_periodic_backup_due(last_backup_at_ms: Option<i64>, now_ms: i64) -> bool {
+    is_periodic_backup_due_with_interval(last_backup_at_ms, now_ms, AUTO_BACKUP_INTERVAL_MS)
+}
+
+/// Owner-chosen periodic interval (`ui.backup_interval_hours`).
+/// `None` means periodic backups are off.
+pub fn parse_backup_interval_hours(raw: &str) -> Option<Option<i64>> {
+    match raw.trim() {
+        "off" => Some(None),
+        "1" => Some(Some(60 * 60 * 1000)),
+        "2" => Some(Some(AUTO_BACKUP_INTERVAL_MS)),
+        "4" => Some(Some(4 * 60 * 60 * 1000)),
+        "8" => Some(Some(8 * 60 * 60 * 1000)),
+        "24" => Some(Some(24 * 60 * 60 * 1000)),
+        _ => None,
+    }
+}
+
+/// Whether a periodic backup with `interval_ms` is due at `now_ms`.
+pub fn is_periodic_backup_due_with_interval(
+    last_backup_at_ms: Option<i64>,
+    now_ms: i64,
+    interval_ms: i64,
+) -> bool {
     match last_backup_at_ms {
         None => true,
-        Some(last) => now_ms.saturating_sub(last) >= AUTO_BACKUP_INTERVAL_MS,
+        Some(last) => now_ms.saturating_sub(last) >= interval_ms,
     }
 }
 
@@ -138,7 +161,7 @@ mod tests {
             file_name: id.to_string(),
             created_at_unix_ms: ts,
             trigger_kind: "periodic".to_string(),
-            reason: "دوري (كل ساعتين)".to_string(),
+            reason: "دوري".to_string(),
             total_len: 1024,
             database_len: 512,
             image_count: 1,
@@ -160,7 +183,7 @@ mod tests {
         );
         assert_eq!(
             BackupTriggerKind::Periodic.arabic_reason(None),
-            "دوري (كل ساعتين)"
+            "دوري"
         );
     }
 
@@ -175,6 +198,17 @@ mod tests {
             Some(1_000),
             1_000 + AUTO_BACKUP_INTERVAL_MS
         ));
+    }
+
+    #[test]
+    fn interval_choices_parse_and_gate_the_schedule() {
+        assert_eq!(parse_backup_interval_hours("off"), Some(None));
+        assert_eq!(parse_backup_interval_hours("2"), Some(Some(AUTO_BACKUP_INTERVAL_MS)));
+        assert_eq!(parse_backup_interval_hours("24"), Some(Some(24 * 60 * 60 * 1000)));
+        assert_eq!(parse_backup_interval_hours("3"), None);
+        let hour = 60 * 60 * 1000;
+        assert!(!is_periodic_backup_due_with_interval(Some(0), 3 * hour, 4 * hour));
+        assert!(is_periodic_backup_due_with_interval(Some(0), 4 * hour, 4 * hour));
     }
 
     #[test]
