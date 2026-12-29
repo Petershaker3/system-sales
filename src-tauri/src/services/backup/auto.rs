@@ -468,9 +468,10 @@ pub async fn run_periodic_backup_tick(
         if let Some(interval_ms) = interval {
             let last_ts = entries.first().map(|e| e.created_at_unix_ms);
             if is_periodic_backup_due_with_interval(last_ts, now_ms(), interval_ms) {
-            let created =
-                create_auto_backup(pool, data_dir, BackupTriggerKind::Periodic, None).await?;
-            return Ok(Some(created));
+                let created =
+                    create_auto_backup(pool, data_dir, BackupTriggerKind::Periodic, None).await?;
+                return Ok(Some(created));
+            }
         }
     }
 

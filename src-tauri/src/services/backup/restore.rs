@@ -85,7 +85,7 @@ pub fn validate_database_bytes(bytes: &[u8]) -> Result<i64, BackupError> {
             owned.as_mut_ptr() as *mut c_uchar,
             owned.len() as i64,
             owned.len() as i64,
-            libsqlite3_sys::SQLITE_DESERIALIZE_READONLY as c_int,
+            libsqlite3_sys::SQLITE_DESERIALIZE_READONLY,
         );
         if rc != libsqlite3_sys::SQLITE_OK {
             return Err(BackupError::DatabaseInvalid);
