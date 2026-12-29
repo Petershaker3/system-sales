@@ -1844,7 +1844,7 @@ await sleep(150);
 
 // --- Plan item 1.11 (ADR-026): Partial Returns, Damaged Stock, and Single-Operation Exchange ---
 await clickText('.rail .nav-btn', 'البيع');
-await page.waitForSelector('[data-open-returns]', { timeout: 3000 });
+await page.waitForSelector('[data-open-correction]', { timeout: 3000 });
 await sleep(150);
 
 // Sell 3 units of a product via exact cash so we can test partial damaged return + intact exchange
@@ -1855,12 +1855,12 @@ await sleep(100);
 await page.click('#pos-exact-cash-btn');
 await sleep(250);
 
-// Open ReturnModal via F10 button (`[data-open-returns]`)
-await page.click('[data-open-returns]');
+// Open «تصحيح فاتورة» via the F10 button (`[data-open-correction]`)
+await page.click('[data-open-correction]');
 await page.waitForSelector('[data-return-modal]', { timeout: 3000 });
 await sleep(200);
 check(
-  'Return / Exchange modal (F10) opens and displays the most recent invoice with line quantities',
+  '«تصحيح فاتورة» modal (F10) opens on today and displays the most recent invoice with line quantities',
   (await count('[data-return-inspection]')) === 1 &&
     (await count('[data-return-line-row="1"]')) === 1
 );
@@ -1870,8 +1870,9 @@ await page.click('[data-return-qty-inc="1"]');
 await page.click('[data-return-cond-damaged="1"]');
 await sleep(150);
 check(
-  'Selecting 1 damaged unit in ReturnModal previews refund total and damaged tag',
+  'Selecting 1 damaged unit previews refund total, damaged tag, and a «مرتجع» decision',
   (await text('[data-return-summary-box]')).includes('تالف (مخزون تالف): 1 قطعة') &&
+    (await text('[data-correction-decision]')).includes('اللي هيتسجل: مرتجع') &&
     !(await text('[data-return-refund-total]')).startsWith('0'),
   await text('[data-return-summary-box]')
 );
@@ -1892,7 +1893,7 @@ check(
 // Add a replacement product to the POS cart and open ReturnModal to execute a single-operation exchange
 await clickText('.tiles .tile', 'جراب شفاف');
 await sleep(100);
-await page.click('[data-open-returns]');
+await page.click('[data-open-correction]');
 await page.waitForSelector('[data-return-modal]', { timeout: 3000 });
 await sleep(200);
 
@@ -1904,9 +1905,11 @@ await page.click('[data-return-qty-inc="1"]');
 await page.click('[data-return-cond-intact="1"]');
 await sleep(150);
 check(
-  'When POS cart has replacement items, ReturnModal displays exchange net difference preview and exchange submit button',
+  'When POS cart has replacement items, the correction summary decides «استبدال» and shows the net difference',
   (await count('[data-return-exchange-box]')) === 1 &&
-    (await count('[data-exchange-submit]')) === 1,
+    (await text('[data-correction-decision]')).includes('اللي هيتسجل: استبدال') &&
+    (await count('[data-exchange-submit]')) === 1 &&
+    (await count('[data-correction-submit]')) === 1,
   await text('[data-return-exchange-box]')
 );
 await shot('46-pos-exchange-modal');
@@ -2199,7 +2202,9 @@ check(
   'Invoice detail modal displays lines, total, and profit for the owner',
   (await count('[data-sales-detail-total]')) === 1 &&
     (await count('[data-sales-detail-profit]')) === 1 &&
-    (await count('[data-sales-detail-cancel-open]')) === 1
+    (await count('[data-sales-detail-correction]')) === 1 &&
+    (await count('[data-sales-detail-cancel-open]')) === 0 &&
+    (await count('[data-sales-detail-return]')) === 0
 );
 if ((await count('[data-sales-detail-wa-phone]')) > 0) {
   await page.type('[data-sales-detail-wa-phone]', '01001234567');
@@ -3621,15 +3626,15 @@ check(
 
 // The refund asks the same question, and stops asking it for cash.
 await clickText('.rail .nav-btn', 'البيع');
-await page.waitForSelector('[data-open-returns]', { timeout: 3000 });
+await page.waitForSelector('[data-open-correction]', { timeout: 3000 });
 await sleep(150);
-await page.click('[data-open-returns]');
+await page.click('[data-open-correction]');
 await page.waitForSelector('[data-return-modal]', { timeout: 3000 });
 await sleep(250);
 await page.click('[data-return-method="vf"]');
 await sleep(250);
 check(
-  'the return modal names the number that pays the refund out',
+  'the correction modal names the number that pays the refund out',
   (await count('[data-wallet-choice]')) === 2,
   `choices=${await count('[data-wallet-choice]')}`
 );

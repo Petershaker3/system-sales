@@ -1055,6 +1055,7 @@ pub async fn list_recent_sales_for_return(
     query: Option<&str>,
     limit: u32,
     offset: u32,
+    only_seller_id: Option<&str>,
 ) -> Result<Vec<ReturnableSaleSummaryRow>, sqlx::Error> {
     let clean_q = query.map(str::trim).unwrap_or("");
     let rows = sqlx::query(
@@ -1072,6 +1073,7 @@ pub async fn list_recent_sales_for_return(
          FROM sales s
          LEFT JOIN customers c ON c.id = s.customer_id
          WHERE s.kind = 'sale'
+           AND (?4 IS NULL OR s.sold_by = ?4)
            AND (
                ?1 = ''
                OR lower(s.reference) LIKE '%' || lower(?1) || '%'
@@ -1090,6 +1092,7 @@ pub async fn list_recent_sales_for_return(
     .bind(clean_q)
     .bind(i64::from(limit))
     .bind(i64::from(offset))
+    .bind(only_seller_id)
     .fetch_all(&mut *conn)
     .await?;
 

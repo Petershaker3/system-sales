@@ -1,21 +1,26 @@
 <script setup lang="ts">
 /**
- * Partial/full line return, damaged stock routing, and single-operation exchange modal
- * (Plan item 1.11, `ADR-026`, `PLAN.md` §10, §19).
+ * «تصحيح فاتورة» — one door for cancel / return / exchange (owner,
+ * 2026-12-29). The cashier picks the day, the invoice, what comes back and
+ * its condition (سليم / تالف / محجوز ضمن التالف لحين الفحص), and whether the cart is the
+ * replacement; `decideInvoiceCorrection` names the accounting path in the
+ * summary, and the confirm calls the existing backend operation for it
+ * (`cancelSale` / `recordSaleReturn` / `recordSaleExchange`, ADR-026).
  */
 import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
 
 import { describeError } from '../../api/errors';
 import WalletNumberChips from './WalletNumberChips.vue';
 import {
+  cancelSale,
   inspectSaleForReturn,
   listRecentSalesForReturn,
   recordSaleExchange,
   recordSaleReturn,
   type ReturnableSaleInspection,
   type ReturnableSaleSummary,
-  type ReturnCondition,
   type SaleExchangeOutcome,
+  type SaleOutcome,
   type SaleLine,
   type SalePaymentInput,
   type SaleReturnLineInput,
@@ -27,12 +32,19 @@ import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
 import { PAY_METHODS, type PayMethodId } from './payments';
+import { paymentWalletCandidates } from '../../api/wallet';
 import {
   allocateDefaultRefundPayments,
-  computeExchangeDifference,
+  buildExchangeMovements,
   computePartialLineReturn,
   computeReturnSummaryPreview,
+  correctionReasonWithInspection,
+  decideInvoiceCorrection,
+  toBackendCondition,
+  INSPECTION_CONDITION_LABEL,
   RETURN_REASON_PRESETS,
+  type CorrectionCondition,
+  type InvoiceCorrectionDecision,
 } from './returns';
 
 const props = withDefaults(
@@ -58,9 +70,45 @@ const emit = defineEmits<{
   close: [];
   returned: [outcome: SaleReturnOutcome];
   exchanged: [outcome: SaleExchangeOutcome];
+  cancelled: [outcome: SaleOutcome];
 }>();
 
 const searchQuery = ref(props.initialSaleReference ?? '');
+
+/**
+ * Step ١: the day first, then the invoice. «النهارده» is the default door;
+ * opened from a specific invoice in «المبيعات» the day starts at «الكل» so
+ * that invoice is in the list whatever day it was sold. A typed search
+ * (number / customer / phone) looks across all days on purpose.
+ */
+type DayFilter = 'today' | 'yesterday' | 'all' | 'date';
+const dayFilter = ref<DayFilter>(props.initialSaleReference ? 'all' : 'today');
+
+function localDayKey(ts: number): string {
+  const d = new Date(ts);
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${d.getFullYear()}-${m}-${day}`;
+}
+
+const pickedDate = ref(localDayKey(Date.now()));
+
+const visibleSales = computed<readonly ReturnableSaleSummary[]>(() => {
+  if (searchQuery.value.trim() || dayFilter.value === 'all') {
+    return recentSales.value;
+  }
+  const wanted =
+    dayFilter.value === 'today'
+      ? localDayKey(Date.now())
+      : dayFilter.value === 'yesterday'
+        ? localDayKey(Date.now() - 24 * 60 * 60 * 1000)
+        : pickedDate.value;
+  return recentSales.value.filter((s) => localDayKey(s.occurredAt) === wanted);
+});
+
+function pickDay(filter: DayFilter): void {
+  dayFilter.value = filter;
+}
 const searchInput = ref<HTMLInputElement | null>(null);
 const recentSales = ref<readonly ReturnableSaleSummary[]>([]);
 const loadingList = ref(false);
@@ -73,7 +121,7 @@ const busy = ref(false);
 
 const inspection = ref<ReturnableSaleInspection | null>(null);
 const lineDrafts = reactive<
-  Record<string, { quantity: number; condition: ReturnCondition }>
+  Record<string, { quantity: number; condition: CorrectionCondition }>
 >({});
 const reasonText = ref<string>(RETURN_REASON_PRESETS[0] ?? 'عدول العميل');
 const refundMode = ref<'default' | PayMethodId>('default');
@@ -81,6 +129,12 @@ const refundMode = ref<'default' | PayMethodId>('default');
 const refundWalletId = ref<string | null>(null);
 
 const hasCartItems = computed<boolean>(() => props.cartLines.length > 0);
+/**
+ * The cart is the replacement by default when it holds something; the
+ * cashier can untick it when the cart is the next customer's sale and this
+ * correction is a plain return/cancel.
+ */
+const useCartAsReplacement = ref(true);
 
 function payMethodLabel(method: string): string {
   const m = PAY_METHODS.find((x) => x.id === method);
@@ -181,7 +235,7 @@ function setLineQty(lineId: string, maxQty: number, nextQty: number): void {
   };
 }
 
-function setLineCondition(lineId: string, condition: ReturnCondition): void {
+function setLineCondition(lineId: string, condition: CorrectionCondition): void {
   const cur = lineDrafts[lineId];
   lineDrafts[lineId] = {
     quantity: cur?.quantity ?? 0,
@@ -203,8 +257,25 @@ const summary = computed(() => {
       damagedCostMinor: 0,
     };
   }
-  return computeReturnSummaryPreview(inspection.value, lineDrafts);
+  const mapped: Record<string, { quantity: number; condition: 'intact' | 'damaged' }> = {};
+  for (const [lineId, draft] of Object.entries(lineDrafts)) {
+    mapped[lineId] = {
+      quantity: draft.quantity,
+      condition: toBackendCondition(draft.condition),
+    };
+  }
+  return computeReturnSummaryPreview(inspection.value, mapped);
 });
+
+/** Held-for-inspection units: recorded as damaged (not sellable), counted on their own. */
+const inspectionQty = computed<number>(() =>
+  Object.values(lineDrafts)
+    .filter((d) => d.condition === 'inspection')
+    .reduce((sum, d) => sum + Math.max(0, d.quantity), 0)
+);
+const damagedOnlyQty = computed<number>(() =>
+  Math.max(0, summary.value.damagedQty - inspectionQty.value)
+);
 
 const defaultRefundAllocation = computed<readonly SalePaymentInput[]>(() => {
   if (!inspection.value) return [];
@@ -214,9 +285,88 @@ const defaultRefundAllocation = computed<readonly SalePaymentInput[]>(() => {
   );
 });
 
-const exchangeDiff = computed(() =>
-  computeExchangeDifference(summary.value.refundMinor, props.cartTotalMinor)
+/**
+ * Wallet names/numbers by id, so the summary names the actual wallet each
+ * movement uses. Original payments carry their wallet name from inspection;
+ * a wallet the cashier picks here is resolved from the candidates.
+ */
+const walletLabels = ref<Record<string, string>>({});
+
+async function loadWalletLabels(): Promise<void> {
+  try {
+    const [vf, instapay] = await Promise.all([
+      paymentWalletCandidates('vf'),
+      paymentWalletCandidates('instapay'),
+    ]);
+    const labels: Record<string, string> = {};
+    for (const w of [...vf, ...instapay]) {
+      labels[w.id] = w.number ? `${w.name} ${w.number}` : w.name;
+    }
+    walletLabels.value = labels;
+  } catch {
+    // The movements still show amount and method; a failed label lookup
+    // must not block the correction itself.
+  }
+}
+
+function walletLabel(walletId: string | null | undefined): string | null {
+  if (!walletId) return null;
+  const known = walletLabels.value[walletId];
+  if (known) return known;
+  const original = inspection.value?.payments.find((p) => p.walletId === walletId);
+  if (original?.walletName) {
+    return original.walletNumber
+      ? `${original.walletName} ${original.walletNumber}`
+      : original.walletName;
+  }
+  return 'محفظة مسجلة على الفاتورة';
+}
+
+/** Both real exchange movements plus the net, exactly as they will be sent. */
+const exchangeMovements = computed(() =>
+  buildExchangeMovements({
+    refundMinor: summary.value.refundMinor,
+    refundMode: refundMode.value,
+    refundWalletId: refundWalletId.value,
+    defaultRefundAllocation: defaultRefundAllocation.value,
+    cartTotalMinor: props.cartTotalMinor,
+  })
 );
+
+/**
+ * Which accounting path this correction takes, named in the summary before
+ * the owner PIN. Whole = every remaining unit of every line; a prior return
+ * blocks cancel by its existence, even when it refunded zero.
+ */
+const decision = computed<InvoiceCorrectionDecision>(() => {
+  const info = inspection.value;
+  const wholeInvoice =
+    info !== null &&
+    summary.value.totalQty > 0 &&
+    info.lines.every(
+      (l) => (lineDrafts[l.lineId]?.quantity ?? 0) >= l.remainingQty
+    );
+  const decided = decideInvoiceCorrection({
+    sameDay: info !== null && localDayKey(info.occurredAt) === localDayKey(Date.now()),
+    wholeInvoice,
+    hasPriorReturn: info !== null && info.returns.length > 0,
+    hasReplacement: hasCartItems.value && useCartAsReplacement.value && summary.value.totalQty > 0,
+    anyNonIntact: summary.value.damagedQty > 0,
+  });
+  // Cancelling needs the manager's own permission (`CancelTransaction`);
+  // a seller correcting the same invoice whole records a full return
+  // instead — same money and stock, still under the owner PIN.
+  if (decided.kind === 'cancel' && !props.isOwner) {
+    return {
+      kind: 'return',
+      label: 'مرتجع كلي',
+      explanation:
+        'فاتورة النهارده وراجعة كلها سليمة، والإلغاء محتاج حساب المالك، فهتتسجل مرتجع كلي بنفس النتيجة وبـPIN المالك.',
+      confirmLabel: 'تأكيد المرتجع (بـPIN المالك)',
+    };
+  }
+  return decided;
+});
 
 const canSubmit = computed<boolean>(() => {
   const info = inspection.value;
@@ -232,36 +382,61 @@ function buildReturnLinesInput(): SaleReturnLineInput[] {
   }));
 }
 
+function reasonForRecord(): string {
+  return correctionReasonWithInspection(reasonText.value, inspectionQty.value);
+}
+
 function buildRefundPaymentsInput(): SalePaymentInput[] | null {
-  if (refundMode.value === 'default') {
-    return null;
+  // Which number pays it out. Under «بنفس طريقة الدفع» this stays null on purpose: the
+  // backend sends every refund row back out of the wallet the sale put it in (`ADR-041`).
+  return exchangeMovements.value.refundPaymentsInput
+    ? [...exchangeMovements.value.refundPaymentsInput]
+    : null;
+}
+
+async function submitCorrection(): Promise<void> {
+  if (decision.value.kind === 'exchange') return submitExchange();
+  if (decision.value.kind === 'cancel') return submitCancel();
+  return submitReturn();
+}
+
+async function submitCancel(): Promise<void> {
+  const info = inspection.value;
+  if (!info || !canSubmit.value) return;
+  busy.value = true;
+  try {
+    const approval = await withOwnerApproval(
+      () => cancelSale(info.saleId, reasonForRecord()),
+      `موافقة المالك على إلغاء فاتورة ${info.reference}`
+    );
+    if (approval.status === 'cancelled') return;
+    toast(
+      `اتلغت الفاتورة ${info.reference} ورجعت البضاعة للمخزن والفلوس بنفس طريقة الدفع`,
+      'ok'
+    );
+    emit('cancelled', approval.value);
+    emit('close');
+  } catch (err) {
+    toast(describeError(err), 'err');
+  } finally {
+    busy.value = false;
   }
-  return [
-    {
-      method: refundMode.value,
-      amountMinor: summary.value.refundMinor,
-      reference: null,
-      // Which number pays it out. Under «بنفس طريقة الدفع» this stays null on purpose: the
-      // backend sends every refund row back out of the wallet the sale put it in (`ADR-041`).
-      walletId: refundWalletId.value,
-    },
-  ];
 }
 
 async function submitReturn(): Promise<void> {
   const info = inspection.value;
   if (!info || !canSubmit.value) {
     if (summary.value.totalQty <= 0) {
-      toast('اختار صنف واحد على الأقل للمرتجع', 'err');
+      toast('اختار صنف واحد على الأقل راجع من الفاتورة', 'err');
     } else if (!reasonText.value.trim()) {
-      toast('اكتب سبب المرتجع قبل الحفظ', 'err');
+      toast('اكتب سبب تصحيح الفاتورة قبل الحفظ', 'err');
     }
     return;
   }
 
   const returnLines = buildReturnLinesInput();
   const refundPayments = buildRefundPaymentsInput();
-  const cleanReason = reasonText.value.trim();
+  const cleanReason = reasonForRecord();
 
   busy.value = true;
   try {
@@ -296,14 +471,10 @@ async function submitExchange(): Promise<void> {
 
   const returnLines = buildReturnLinesInput();
   const refundPayments = buildRefundPaymentsInput();
-  const cleanReason = reasonText.value.trim();
-  const newPayments: SalePaymentInput[] = [
-    {
-      method: refundMode.value === 'default' ? 'cash' : refundMode.value,
-      amountMinor: props.cartTotalMinor,
-      reference: null,
-    },
-  ];
+  const cleanReason = reasonForRecord();
+  // The new sale is its own movement: full cart total, same chosen method,
+  // and the chosen wallet named on it too — not dropped.
+  const newPayments: SalePaymentInput[] = [...exchangeMovements.value.newPayments];
 
   busy.value = true;
   try {
@@ -344,14 +515,15 @@ async function submitExchange(): Promise<void> {
 }
 
 onMounted(async () => {
+  void loadWalletLabels();
   await loadRecentSales();
   if (props.initialSaleReference?.trim()) {
     await selectSale(props.initialSaleReference.trim());
-  } else if (recentSales.value.length > 0) {
+  } else if (visibleSales.value.length > 0) {
     const firstOpen =
-      recentSales.value.find(
+      visibleSales.value.find(
         (s) => !s.isCancelled && s.alreadyRefundedMinor < s.totalMinor
-      ) ?? recentSales.value[0];
+      ) ?? visibleSales.value[0];
     if (firstOpen) {
       await selectSale(firstOpen.saleId);
     }
@@ -363,19 +535,64 @@ onMounted(async () => {
 
 <template>
   <Modal
-    title="مرتجع / استبدال"
-    sub="مرتجع جزئي أو كلي بتكلفة السطر الأصلية · سليم للمخزن أو تالف لمخزون تالف · بـPIN المالك"
+    title="تصحيح فاتورة"
+    sub="باب واحد: اختار اليوم والفاتورة وإيه راجع وحالته، والنظام يقرر إلغاء ولا مرتجع ولا استبدال ويوريك الملخص قبل PIN المالك"
     size="wide"
     @close="emit('close')"
   >
-    <div data-return-modal>
+    <div data-return-modal data-correction-modal>
+      <ol class="correction-steps" data-correction-steps>
+        <li>١ اليوم والفاتورة</li>
+        <li>٢ الأصناف وحالتها</li>
+        <li>٣ البديل والفلوس</li>
+        <li>٤ الملخص</li>
+      </ol>
+
+      <h3 class="correction-step-title">١ اليوم والفاتورة</h3>
+      <div class="row" style="gap: 8px; margin-bottom: 10px; flex-wrap: wrap">
+        <div class="chips" data-correction-day-chips>
+          <button
+            type="button"
+            class="chip"
+            :class="{ on: dayFilter === 'today' }"
+            data-correction-day="today"
+            @click="pickDay('today')"
+          >النهارده</button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ on: dayFilter === 'yesterday' }"
+            data-correction-day="yesterday"
+            @click="pickDay('yesterday')"
+          >امبارح</button>
+          <button
+            type="button"
+            class="chip"
+            :class="{ on: dayFilter === 'all' }"
+            data-correction-day="all"
+            @click="pickDay('all')"
+          >الكل</button>
+        </div>
+        <input
+          v-model="pickedDate"
+          type="date"
+          class="in"
+          style="width: auto"
+          aria-label="يوم الفاتورة"
+          data-correction-date
+          @change="pickDay('date')"
+        />
+        <small v-if="searchQuery.trim()" class="hint">
+          البحث برقم الفاتورة أو العميل أو التليفون بيجيب من كل الأيام
+        </small>
+      </div>
       <!-- Search & Invoice Picker -->
       <form
         class="row"
         style="gap: 8px; margin-bottom: 12px"
         @submit.prevent="
           loadRecentSales().then(() => {
-            if (recentSales[0]) selectSale(recentSales[0].saleId);
+            if (visibleSales[0]) selectSale(visibleSales[0].saleId);
           })
         "
       >
@@ -385,7 +602,7 @@ onMounted(async () => {
           class="in"
           :class="{ mono: searchQuery !== '' }"
           :dir="searchQuery ? 'ltr' : 'rtl'"
-          placeholder="ابحث برقم الفاتورة أو اسم العميل أو الصنف أو IMEI..."
+          placeholder="ابحث برقم الفاتورة أو اسم العميل أو التليفون أو الصنف أو IMEI..."
           data-return-search
           @input="scheduleRecentSalesSearch()"
         />
@@ -395,7 +612,7 @@ onMounted(async () => {
           data-return-search-btn
           @click="
             loadRecentSales().then(() => {
-              if (recentSales[0]) selectSale(recentSales[0].saleId);
+              if (visibleSales[0]) selectSale(visibleSales[0].saleId);
             })
           "
         >
@@ -405,14 +622,14 @@ onMounted(async () => {
       </form>
 
       <!-- Recent Sales Strip -->
-      <div v-if="recentSales.length > 0 || loadingList" class="return-sales-picker">
+      <div v-if="visibleSales.length > 0 || loadingList || recentSales.length > 0" class="return-sales-picker">
       <div
-        v-if="recentSales.length > 0"
+        v-if="visibleSales.length > 0"
         class="chips return-sales-list"
         data-return-recent-list
       >
         <button
-          v-for="s in recentSales"
+          v-for="s in visibleSales"
           :key="s.saleId"
           type="button"
           class="chip"
@@ -440,7 +657,12 @@ onMounted(async () => {
         </button>
       </div>
       <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
-        <span class="muted small">الفواتير الظاهرة: {{ recentSales.length }}</span>
+        <span class="muted small">الفواتير الظاهرة: {{ visibleSales.length }}</span>
+        <span
+          v-if="!loadingList && visibleSales.length === 0 && recentSales.length > 0"
+          class="muted small"
+          data-correction-day-empty
+        >مفيش فواتير في اليوم ده — جرّب «الكل» أو ابحث برقم الفاتورة</span>
         <button
           v-if="hasMoreSales"
           type="button"
@@ -522,35 +744,13 @@ onMounted(async () => {
               data-return-select-all
               @click="selectAllRemaining"
             >
-              تحديد كل المتبقي للمرتجع
+              رجّع كل المتبقي من الفاتورة
             </button>
           </div>
         </div>
 
-        <section class="card return-reason" aria-labelledby="ret-reason-title">
-          <div class="field">
-            <label id="ret-reason-title" class="lbl" for="ret-reason">سبب المرتجع / الاستبدال *</label>
-            <div class="chips" style="margin-bottom: 6px">
-              <button
-                v-for="preset in RETURN_REASON_PRESETS"
-                :key="preset"
-                type="button"
-                class="chip"
-                :class="{ on: reasonText === preset }"
-                :data-return-reason-chip="preset"
-                @click="reasonText = preset"
-              >{{ preset }}</button>
-            </div>
-            <input
-              id="ret-reason"
-              v-model="reasonText"
-              class="in"
-              placeholder="اكتب سبب المرتجع..."
-              data-return-reason
-            />
-          </div>
-        </section>
 
+        <h3 class="correction-step-title">٢ الأصناف وحالتها</h3>
         <!-- Invoice Lines Table -->
         <div class="table-wrap" style="margin-bottom: 12px">
           <table class="t">
@@ -558,11 +758,11 @@ onMounted(async () => {
               <tr>
                 <th>الصنف</th>
                 <th class="ta-n">المباع</th>
-                <th class="ta-n">المتاح للمرتجع</th>
+                <th class="ta-n">المتاح يرجع</th>
                 <th class="ta-n">سعر الوحدة</th>
-                <th class="ta-n">كمية المرتجع</th>
-                <th>حالة المرتجع</th>
-                <th class="ta-n">قيمة المرتجع</th>
+                <th class="ta-n">الكمية الراجعة</th>
+                <th>حالة الصنف الراجع</th>
+                <th class="ta-n">قيمة الراجع</th>
               </tr>
             </thead>
             <tbody>
@@ -658,7 +858,7 @@ onMounted(async () => {
                       :data-return-cond-intact="l.lineNo"
                       @click="setLineCondition(l.lineId, 'intact')"
                     >
-                      سليم (للمخزن)
+                      سليم
                     </button>
                     <button
                       type="button"
@@ -668,7 +868,17 @@ onMounted(async () => {
                       :data-return-cond-damaged="l.lineNo"
                       @click="setLineCondition(l.lineId, 'damaged')"
                     >
-                      تالف (مخزون تالف)
+                      تالف
+                    </button>
+                    <button
+                      type="button"
+                      :class="{
+                        on: lineDrafts[l.lineId]?.condition === 'inspection',
+                      }"
+                      :data-return-cond-inspection="l.lineNo"
+                      @click="setLineCondition(l.lineId, 'inspection')"
+                    >
+                      {{ INSPECTION_CONDITION_LABEL }}
                     </button>
                   </div>
                   <span v-else class="muted">—</span>
@@ -680,7 +890,7 @@ onMounted(async () => {
                         computePartialLineReturn(
                           l,
                           lineDrafts[l.lineId]?.quantity ?? 0,
-                          lineDrafts[l.lineId]?.condition ?? 'intact'
+                          toBackendCondition(lineDrafts[l.lineId]?.condition ?? 'intact')
                         )?.lineTotalMinor ?? 0
                       )
                     }}
@@ -692,8 +902,58 @@ onMounted(async () => {
           </table>
         </div>
 
-        <!-- Reason & Refund Method -->
-        <div class="g2" style="margin-bottom: 12px">
+        <h3 class="correction-step-title">٣ البديل والفلوس</h3>
+        <div
+          v-if="hasCartItems"
+          class="card"
+          style="padding: 10px 14px; margin-bottom: 12px"
+          data-correction-replacement
+        >
+          <label class="row" style="gap: 8px; cursor: pointer">
+            <input
+              v-model="useCartAsReplacement"
+              type="checkbox"
+              data-correction-use-cart
+            />
+            <span>
+              السلة الحالية ({{ money(cartTotalMinor) }}) هي البديل — استبدال
+              <small class="muted" style="display: block">
+                شيل العلامة لو السلة دي بيعة عميل تاني والتصحيح مرتجع أو إلغاء بس
+              </small>
+            </span>
+          </label>
+        </div>
+        <p v-else class="hint" style="margin-bottom: 12px" data-correction-exchange-hint>
+          للاستبدال ضيف البديل في سلة البيع الأول، وبعدين افتح «تصحيح فاتورة» تاني
+        </p>
+<section class="card return-reason" aria-labelledby="ret-reason-title">
+          <div class="field">
+            <label id="ret-reason-title" class="lbl" for="ret-reason">سبب تصحيح الفاتورة *</label>
+            <div class="chips" style="margin-bottom: 6px">
+              <button
+                v-for="preset in RETURN_REASON_PRESETS"
+                :key="preset"
+                type="button"
+                class="chip"
+                :class="{ on: reasonText === preset }"
+                :data-return-reason-chip="preset"
+                @click="reasonText = preset"
+              >{{ preset }}</button>
+            </div>
+            <input
+              id="ret-reason"
+              v-model="reasonText"
+              class="in"
+              placeholder="اكتب سبب تصحيح الفاتورة..."
+              data-return-reason
+            />
+          </div>
+        </section>
+        <!-- Refund method: a cancel reverses the original payments itself -->
+        <div v-if="decision.kind === 'cancel'" class="hint" style="margin-bottom: 12px">
+          الفلوس هترجع بنفس طريقة الدفع الأصلية تلقائيًا مع الإلغاء
+        </div>
+        <div v-else style="margin-bottom: 12px">
           <div class="field">
             <span class="lbl">طريقة رد الفلوس</span>
             <div class="chips" style="margin-bottom: 6px">
@@ -763,56 +1023,113 @@ onMounted(async () => {
           </div>
         </div>
 
-        <!-- Return & Exchange Totals Box -->
+        <h3 class="correction-step-title">٤ الملخص</h3>
         <div
           class="due-box"
           style="justify-content: space-between; flex-wrap: wrap; gap: 12px"
           data-return-summary-box
         >
-          <div>
-            <small>إجمالي المرتجع للعميل</small>
-            <b
-              class="num"
-              style="font-size: 1.35rem"
-              data-return-refund-total
-            >
-              {{ money(summary.refundMinor) }}
-            </b>
-            <div style="margin-top: 4px; font-size: 0.85rem">
+          <div style="flex: 1; min-width: 260px">
+            <div data-correction-decision>
+              <b style="font-size: 1.1rem">اللي هيتسجل: {{ decision.label }}</b>
+              <div style="font-size: 0.88rem; margin-top: 2px">
+                {{ summary.totalQty > 0 ? decision.explanation : 'اختار الأصناف الراجعة وحالتها، وهنا هيبان إلغاء ولا مرتجع ولا استبدال وليه.' }}
+              </div>
+            </div>
+            <div style="margin-top: 8px; font-size: 0.85rem">
               <span v-if="summary.intactQty > 0" class="tag ok">
                 سليم للمخزن: {{ num(summary.intactQty) }} قطعة
               </span>
               <span
-                v-if="summary.damagedQty > 0"
+                v-if="damagedOnlyQty > 0"
                 class="tag danger"
                 style="margin-inline-start: 6px"
               >
-                تالف (مخزون تالف): {{ num(summary.damagedQty) }} قطعة
+                تالف (مخزون تالف): {{ num(damagedOnlyQty) }} قطعة
               </span>
+              <span
+                v-if="inspectionQty > 0"
+                class="tag warn"
+                style="margin-inline-start: 6px"
+                data-correction-inspection-qty
+              >
+                {{ INSPECTION_CONDITION_LABEL }}: {{ num(inspectionQty) }} قطعة
+              </span>
+            </div>
+            <div
+              v-if="summary.totalQty > 0 && decision.kind !== 'exchange'"
+              style="margin-top: 6px; font-size: 0.88rem"
+              data-correction-wallet
+            >
+              <template v-if="decision.kind === 'cancel'">
+                الفلوس ترجع بنفس طريقة الدفع الأصلية
+              </template>
+              <template v-else-if="refundMode === 'default'">
+                رد الفلوس بنفس طريقة الدفع:
+                <span
+                  v-for="(rp, idx) in defaultRefundAllocation"
+                  :key="idx"
+                  style="margin-inline-end: 8px"
+                >{{ payMethodLabel(rp.method) }}<template v-if="walletLabel(rp.walletId)"> ({{ walletLabel(rp.walletId) }})</template>: <b class="num">{{ money(rp.amountMinor) }}</b></span>
+              </template>
+              <template v-else>
+                رد الفلوس: {{ payMethodLabel(refundMode) }}<template v-if="walletLabel(refundWalletId)"> ({{ walletLabel(refundWalletId) }})</template>
+              </template>
             </div>
           </div>
 
-          <div
-            v-if="hasCartItems && summary.totalQty > 0"
-            style="text-align: end"
-            data-return-exchange-box
-          >
+          <div style="text-align: end">
             <small>
-              استبدال مع السلة الحالية ({{ money(cartTotalMinor) }})
+              {{ decision.kind === 'cancel' ? 'إجمالي الفاتورة يرجع للعميل' : 'قيمة الراجع للعميل' }}
             </small>
             <b
               class="num"
               style="font-size: 1.35rem; display: block"
-              data-return-exchange-diff
+              data-return-refund-total
             >
-              <template v-if="exchangeDiff.direction === 'customer_pays'">
-                تحصّل من العميل فرق: {{ money(exchangeDiff.absDifferenceMinor) }}
-              </template>
-              <template v-else-if="exchangeDiff.direction === 'customer_receives'">
-                ترد للعميل فرق: {{ money(exchangeDiff.absDifferenceMinor) }}
-              </template>
-              <template v-else>استبدال بدون فرق ({{ money(0) }})</template>
+              {{ money(decision.kind === 'cancel' ? inspection.totalMinor : summary.refundMinor) }}
             </b>
+            <div
+              v-if="decision.kind === 'exchange'"
+              style="margin-top: 6px; font-size: 0.92rem"
+              data-return-exchange-box
+            >
+              <div data-exchange-refund-movement>
+                <small>حركة ١ — رد للعميل (مرتجع):</small>
+                <span
+                  v-for="(rp, idx) in exchangeMovements.refundMovements"
+                  :key="idx"
+                  style="display: block"
+                >
+                  <b class="num">{{ money(rp.amountMinor) }}</b>
+                  {{ payMethodLabel(rp.method) }}<template v-if="walletLabel(rp.walletId)"> — {{ walletLabel(rp.walletId) }}</template>
+                </span>
+              </div>
+              <div data-exchange-new-sale-movement style="margin-top: 4px">
+                <small>حركة ٢ — بيع البديل من السلة:</small>
+                <span
+                  v-for="(np, idx) in exchangeMovements.newPayments"
+                  :key="idx"
+                  style="display: block"
+                >
+                  <b class="num">{{ money(np.amountMinor) }}</b>
+                  {{ payMethodLabel(np.method) }}<template v-if="walletLabel(np.walletId)"> — {{ walletLabel(np.walletId) }}</template>
+                </span>
+              </div>
+              <b
+                class="num"
+                style="font-size: 1.15rem; display: block; margin-top: 6px"
+                data-return-exchange-diff
+              >
+                <template v-if="exchangeMovements.direction === 'customer_pays'">
+                  الفرق الصافي لوحده — تحصّل من العميل: {{ money(exchangeMovements.absDifferenceMinor) }}
+                </template>
+                <template v-else-if="exchangeMovements.direction === 'customer_receives'">
+                  الفرق الصافي لوحده — ترد للعميل: {{ money(exchangeMovements.absDifferenceMinor) }}
+                </template>
+                <template v-else>الفرق الصافي لوحده — استبدال بدون فرق ({{ money(0) }})</template>
+              </b>
+            </div>
           </div>
         </div>
 
@@ -843,28 +1160,20 @@ onMounted(async () => {
 
     <template #foot>
       <button type="button" class="btn ghost" @click="emit('close')">
-        إلغاء
-      </button>
-      <button
-        v-if="hasCartItems"
-        type="button"
-        class="btn primary lg"
-        :disabled="!canSubmit"
-        data-exchange-submit
-        @click="submitExchange"
-      >
-        <Icon name="arrow-left-right" />
-        <span>تأكيد الاستبدال مع السلة (بـPIN المالك)</span>
+        اقفل
       </button>
       <button
         type="button"
         class="btn primary lg"
         :disabled="!canSubmit"
-        data-return-submit
-        @click="submitReturn"
+        data-correction-submit
+        :data-return-submit="decision.kind === 'return' ? '' : undefined"
+        :data-exchange-submit="decision.kind === 'exchange' ? '' : undefined"
+        :data-cancel-submit="decision.kind === 'cancel' ? '' : undefined"
+        @click="submitCorrection"
       >
         <Icon name="check" />
-        <span>تأكيد المرتجع (بـPIN المالك)</span>
+        <span>{{ decision.confirmLabel }}</span>
       </button>
     </template>
   </Modal>
@@ -883,6 +1192,22 @@ onMounted(async () => {
   display: grid;
   gap: 0.5rem;
   margin-block: 0.75rem;
+}
+
+.correction-steps {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 18px;
+  margin: 0 0 14px;
+  padding: 0;
+  list-style: none;
+  font-weight: 700;
+  font-size: 0.92rem;
+}
+
+.correction-step-title {
+  margin: 16px 0 10px;
+  font-size: 1rem;
 }
 
 .chip.on .tag {

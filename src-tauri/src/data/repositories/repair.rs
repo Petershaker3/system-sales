@@ -1848,6 +1848,34 @@ pub async fn list_fault_presets(
         .collect())
 }
 
+/// Insert a default preset only when missing: seeding/syncing defaults must
+/// never un-hide a chip the shop deliberately hid.
+pub async fn insert_fault_preset_if_missing(
+    conn: &mut SqliteConnection,
+    id: &str,
+    label: &str,
+    service_kind: &str,
+    sort_order: i64,
+    created_by: &str,
+    created_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO repair_fault_presets \
+            (id, label, service_kind, sort_order, hidden, created_by, created_at) \
+         VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6) \
+         ON CONFLICT(label, service_kind) DO NOTHING",
+    )
+    .bind(id)
+    .bind(label)
+    .bind(service_kind)
+    .bind(sort_order)
+    .bind(created_by)
+    .bind(created_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// Insert a preset, or un-hide the existing one with the same label/kind
 /// (adding a chip the shop hid before brings it back instead of erroring).
 pub async fn upsert_fault_preset(
@@ -1941,6 +1969,8 @@ pub struct RepairPatchRow<'a> {
     pub part_supplier: &'a str,
     pub imei: Option<&'a str>,
     pub device_lock: &'a str,
+    pub warranty_days: i64,
+    pub service_kind: &'a str,
 }
 
 pub async fn apply_repair_patch(
@@ -1960,7 +1990,8 @@ pub async fn apply_repair_patch(
             waiting_reason = CASE WHEN status = 'waiting' THEN ?24 \
                                   ELSE waiting_reason END, \
             part_name = ?25, part_supplier = ?26, \
-            imei = ?27, device_lock = ?28 \
+            imei = ?27, device_lock = ?28, warranty_days = ?29, \
+            service_kind = ?30 \
           WHERE id = ?1",
     )
     .bind(row.id)
@@ -1991,6 +2022,8 @@ pub async fn apply_repair_patch(
     .bind(row.part_supplier)
     .bind(row.imei)
     .bind(row.device_lock)
+    .bind(row.warranty_days)
+    .bind(row.service_kind)
     .execute(&mut *conn)
     .await?;
     find_raw_by_id(conn, row.id)

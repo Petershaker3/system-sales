@@ -121,3 +121,144 @@ test('allocateDefaultRefundPayments and computeExchangeDifference handle split p
   assert.equal(even.direction, 'even');
   assert.equal(even.absDifferenceMinor, 0);
 });
+
+import {
+  buildExchangeMovements,
+  correctionReasonWithInspection,
+  decideInvoiceCorrection,
+  toBackendCondition,
+  INSPECTION_CONDITION_LABEL,
+} from './returns.ts';
+
+test('decideInvoiceCorrection: replacement in cart is always an exchange', () => {
+  for (const sameDay of [true, false]) {
+    const d = decideInvoiceCorrection({
+      sameDay,
+      wholeInvoice: true,
+      hasPriorReturn: false,
+      hasReplacement: true,
+      anyNonIntact: false,
+    });
+    assert.equal(d.kind, 'exchange');
+    assert.equal(d.label, 'استبدال');
+  }
+});
+
+test('decideInvoiceCorrection: same-day whole intact invoice cancels', () => {
+  const d = decideInvoiceCorrection({
+    sameDay: true,
+    wholeInvoice: true,
+    hasPriorReturn: false,
+    hasReplacement: false,
+    anyNonIntact: false,
+  });
+  assert.equal(d.kind, 'cancel');
+  assert.equal(d.label, 'إلغاء فاتورة');
+  assert.ok(d.explanation.includes('النهارده'));
+});
+
+test('decideInvoiceCorrection: part, past day, or non-intact is a return', () => {
+  const cases = [
+    { sameDay: true, wholeInvoice: false, hasPriorReturn: false, hasReplacement: false, anyNonIntact: false },
+    { sameDay: false, wholeInvoice: true, hasPriorReturn: false, hasReplacement: false, anyNonIntact: false },
+    { sameDay: true, wholeInvoice: true, hasPriorReturn: false, hasReplacement: false, anyNonIntact: true },
+    { sameDay: false, wholeInvoice: false, hasPriorReturn: false, hasReplacement: false, anyNonIntact: true },
+    // A prior return blocks cancel by existence, even if it refunded zero:
+    // the whole remainder coming back today is a return, never a cancel.
+    { sameDay: true, wholeInvoice: true, hasPriorReturn: true, hasReplacement: false, anyNonIntact: false },
+  ] as const;
+  for (const input of cases) {
+    const d = decideInvoiceCorrection(input);
+    assert.equal(d.kind, 'return', JSON.stringify(input));
+    assert.equal(d.label, 'مرتجع');
+    assert.ok(d.explanation.length > 0);
+  }
+  // The past-day and damaged explanations name their own reason.
+  assert.ok(
+    decideInvoiceCorrection(cases[1]).explanation.includes('مش من النهارده')
+  );
+  assert.ok(
+    decideInvoiceCorrection(cases[2]).explanation.includes(
+      `تالف أو ${INSPECTION_CONDITION_LABEL}`
+    )
+  );
+  assert.ok(
+    decideInvoiceCorrection(cases[4]).explanation.includes('مرتجع سابق')
+  );
+});
+
+test('toBackendCondition: inspection maps to damaged (not sellable)', () => {
+  assert.equal(toBackendCondition('intact'), 'intact');
+  assert.equal(toBackendCondition('damaged'), 'damaged');
+  assert.equal(toBackendCondition('inspection'), 'damaged');
+});
+
+test('inspection label is one name in summary and recorded reason', () => {
+  assert.equal(INSPECTION_CONDITION_LABEL, 'محجوز ضمن التالف لحين الفحص');
+  assert.equal(
+    correctionReasonWithInspection('عيب صناعة', 2),
+    'عيب صناعة — محجوز ضمن التالف لحين الفحص'
+  );
+  // Already named: never appended twice; no held units: reason untouched.
+  assert.equal(
+    correctionReasonWithInspection('عيب — محجوز ضمن التالف لحين الفحص', 1),
+    'عيب — محجوز ضمن التالف لحين الفحص'
+  );
+  assert.equal(correctionReasonWithInspection('رغبة العميل', 0), 'رغبة العميل');
+});
+
+test('allocateDefaultRefundPayments keeps the wallet each refund row leaves', () => {
+  const alloc = allocateDefaultRefundPayments(
+    [
+      { method: 'vf', amountMinor: 20_000, reference: null, walletId: 'vf-2', alreadyRefundedMinor: 0, remainingMinor: 20_000 },
+      { method: 'cash', amountMinor: 10_000, reference: null, walletId: null, alreadyRefundedMinor: 0, remainingMinor: 10_000 },
+    ],
+    25_000
+  );
+  assert.deepEqual(
+    alloc.map((p) => [p.method, p.amountMinor, p.walletId]),
+    [
+      ['vf', 20_000, 'vf-2'],
+      ['cash', 5_000, null],
+    ]
+  );
+});
+
+test('buildExchangeMovements: two full movements, wallet on both, net separate', () => {
+  const custom = buildExchangeMovements({
+    refundMinor: 20_000,
+    refundMode: 'vf',
+    refundWalletId: 'vf-2',
+    defaultRefundAllocation: [],
+    cartTotalMinor: 35_000,
+  });
+  assert.deepEqual(custom.refundMovements, [
+    { method: 'vf', amountMinor: 20_000, reference: null, walletId: 'vf-2' },
+  ]);
+  assert.deepEqual(custom.refundPaymentsInput, custom.refundMovements);
+  // The chosen wallet is named on the new sale too, not dropped.
+  assert.deepEqual(custom.newPayments, [
+    { method: 'vf', amountMinor: 35_000, reference: null, walletId: 'vf-2' },
+  ]);
+  assert.equal(custom.netDifferenceMinor, 15_000);
+  assert.equal(custom.direction, 'customer_pays');
+
+  const byDefault = buildExchangeMovements({
+    refundMinor: 35_000,
+    refundMode: 'default',
+    refundWalletId: 'vf-2',
+    defaultRefundAllocation: [
+      { method: 'instapay', amountMinor: 35_000, reference: null, walletId: 'ip-1' },
+    ],
+    cartTotalMinor: 20_000,
+  });
+  // Default: backend allocates the refund (null input), summary still shows
+  // the actual original wallet; the new sale is cash with no wallet.
+  assert.equal(byDefault.refundPaymentsInput, null);
+  assert.equal(byDefault.refundMovements[0]?.walletId, 'ip-1');
+  assert.deepEqual(byDefault.newPayments, [
+    { method: 'cash', amountMinor: 20_000, reference: null, walletId: null },
+  ]);
+  assert.equal(byDefault.netDifferenceMinor, -15_000);
+  assert.equal(byDefault.direction, 'customer_receives');
+});

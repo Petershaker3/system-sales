@@ -406,6 +406,9 @@ pub struct ReturnableSalePaymentDto {
     pub method: String,
     pub amount_minor: i64,
     pub reference: Option<String>,
+    pub wallet_id: Option<String>,
+    pub wallet_name: Option<String>,
+    pub wallet_number: Option<String>,
     pub already_refunded_minor: i64,
     pub remaining_minor: i64,
 }
@@ -488,6 +491,9 @@ impl From<ReturnableSaleInspection> for ReturnableSaleInspectionDto {
                     method: p.method,
                     amount_minor: p.amount_minor,
                     reference: p.reference,
+                    wallet_id: p.wallet_id,
+                    wallet_name: p.wallet_name,
+                    wallet_number: p.wallet_number,
                     already_refunded_minor: p.already_refunded_minor,
                     remaining_minor: p.remaining_minor,
                 })

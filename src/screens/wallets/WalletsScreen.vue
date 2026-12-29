@@ -1069,6 +1069,7 @@ onBeforeUnmount(() => {
               id="wm-note"
               v-model="wmNoteText"
               class="in"
+              style="height: 48px"
               placeholder="مندوب فوري / تحويل بنك..."
               data-wm-note
             />

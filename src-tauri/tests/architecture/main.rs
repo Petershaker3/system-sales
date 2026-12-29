@@ -3075,7 +3075,7 @@ fn sales_history_screen_slice_preserves_layer_and_permission_invariants() {
         "كل مبيعات المحل",
         "مبيعاتك انت بس",
         "ابعت الإيصال تاني واتساب",
-        "إلغاء الفاتورة",
+        "تصحيح فاتورة",
         "تصدير Excel",
     ] {
         assert!(
@@ -4464,11 +4464,11 @@ fn reports_cover_every_section_and_rate_the_day_in_one_word() {
 #[test]
 fn a_return_opens_where_the_invoice_is() {
     for required in [
-        "data-sales-return",
-        "data-sales-detail-return",
+        "data-sales-correction",
+        "data-sales-detail-correction",
         "data-sales-inv-returned",
         "ReturnModal",
-        ":initial-sale-reference=\"returnReference\"",
+        ":initial-sale-reference=\"correctionReference\"",
     ] {
         assert!(
             SALES_SCREEN_VUE.contains(required),
@@ -4476,7 +4476,7 @@ fn a_return_opens_where_the_invoice_is() {
         );
     }
     assert!(
-        POS_SCREEN_VUE.contains("data-open-returns") && POS_SCREEN_VUE.contains("data-pos-tradein"),
+        POS_SCREEN_VUE.contains("data-open-correction") && POS_SCREEN_VUE.contains("data-pos-tradein"),
         "the till keeps exchange and the used-handset credit, because both need the cart (`ADR-052`)"
     );
     assert!(

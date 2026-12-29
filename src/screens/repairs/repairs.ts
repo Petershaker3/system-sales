@@ -6,7 +6,7 @@ import type {
   RepairTicket,
 } from '../../api/repairs.ts';
 import { normalize as normalizeArabic } from '../../ui/arabic.ts';
-import { money } from '../../ui/format.ts';
+import { fmtDate, money } from '../../ui/format.ts';
 
 export interface RepairStatusMeta {
   readonly id: RepairStatusId;
@@ -155,12 +155,16 @@ export function repairPeriodRange(
   };
 }
 
-export function nextKanbanStatus(status: RepairStatusId): RepairStatusId | null {
+export function nextKanbanStatus(
+  status: RepairStatusId,
+  serviceKind?: RepairServiceKind,
+): RepairStatusId | null {
   switch (status) {
     case 'received':
       return 'diagnosing';
     case 'diagnosing':
-      return 'waiting';
+      // Software has no part to wait for: diagnosis goes straight to ready.
+      return serviceKind === 'software' ? 'ready' : 'waiting';
     case 'waiting':
       return 'ready';
     default:
@@ -243,10 +247,12 @@ export function buildRepairWhatsAppUrl(
   const depTxt = money(ticket.depositMinor);
   const remTxt = money(remMinor);
 
+  const name = ticket.customerName.trim();
+  const greeting = name ? `أهلاً أ/ ${name}، ` : 'أهلاً، ';
   let text = '';
   if (kind === 'intake') {
     text =
-      `أهلاً أ/ ${ticket.customerName}، تم استلام جهازك (${ticket.deviceName}) في ${shopName} — قسم ${track}.\n` +
+      `${greeting}تم استلام جهازك (${ticket.deviceName}) في ${shopName} — قسم ${track}.\n` +
       `رقم التذكرة: ${ticket.ticketNo}\n` +
       `البيان: ${ticket.issue}\n` +
       `التكلفة المتوقعة: ${estTxt}` +
@@ -255,16 +261,21 @@ export function buildRepairWhatsAppUrl(
       `\nالموعد المتوقع: ${ticket.dueLabel}`;
   } else if (kind === 'ready') {
     text =
-      `أهلاً أ/ ${ticket.customerName}، جهازك (${ticket.deviceName}) بقى جاهز للاستلام في ${shopName}!\n` +
+      `${greeting}جهازك (${ticket.deviceName}) بقى جاهز للاستلام في ${shopName}!\n` +
       `رقم التذكرة: ${ticket.ticketNo}\n` +
       `المطلوب عند الاستلام: ${remTxt}\n` +
       `تنورنا في أي وقت.`;
   } else {
+    const warrantyEnd = new Date(
+      (ticket.deliveredAt ?? Date.now()) + ticket.warrantyDays * 86_400_000,
+    );
     text =
-      `شكراً لزيارتك ${shopName} أ/ ${ticket.customerName}!\n` +
+      `شكراً لزيارتك ${shopName}${name ? ` أ/ ${name}` : ''}!\n` +
       `تم تسليم جهاز (${ticket.deviceName}) — تذكرة ${ticket.ticketNo} (${track}).\n` +
       `إجمالي الحساب: ${finalTxt}` +
-      (ticket.warrantyDays > 0 ? `\nضمان ${track}: ${ticket.warrantyDays} يوم.` : '');
+      (ticket.warrantyDays > 0
+        ? `\nضمان ${track}: ${ticket.warrantyDays} يوم، ينتهي ${fmtDate(warrantyEnd)}.`
+        : '');
   }
   return `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
 }

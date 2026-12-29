@@ -164,6 +164,13 @@ pub struct UpdateRepairInput {
     /// requires the owner's PIN, like a money/part edit. The value is
     /// never returned or audited — only that it changed.
     pub device_lock: Option<Option<String>>,
+    pub warranty_days: Option<i64>,
+    /// Legacy part name / software source-server and its supplier.
+    pub part_name: Option<String>,
+    pub part_supplier: Option<String>,
+    /// Track correction (hardware <-> software): moves the ticket between
+    /// the two accounts, so a change is sensitive (owner PIN).
+    pub service_kind: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -692,32 +699,30 @@ const DEFAULT_FAULT_PRESETS: &[(&str, &str)] = &[
     ("hardware", "بطارية"),
     ("hardware", "سوكت شحن"),
     ("hardware", "فلاتة شحن"),
+    ("hardware", "فلاتة باور"),
     ("hardware", "كاميرا"),
     ("hardware", "بصمة"),
+    ("hardware", "سماعة / مايك"),
     ("hardware", "مياه"),
     ("software", "فورمات وتحديث"),
     ("software", "تخطي حساب جوجل FRP"),
     ("software", "فك رمز / باسورد"),
     ("software", "تفليش كامل / روم"),
     ("software", "نقل بيانات ونسخ احتياطي"),
+    ("software", "تعريب وتطبيقات"),
+    ("software", "حساب آي كلاود / أبل ID"),
 ];
 
-/// Seed the shop's fault chips on first use; afterwards the table is the
-/// shop's own list and is never re-seeded over their edits.
+/// Seed the shop's fault chips and sync in any default added since the
+/// table was first seeded (e.g. «تعريب وتطبيقات»). Insert-or-ignore only:
+/// a chip the shop hid stays hidden, and their own chips are untouched.
 async fn ensure_fault_presets_seeded(
     conn: &mut sqlx::SqliteConnection,
     actor: &str,
     now_ms: i64,
 ) -> Result<(), RepairServiceError> {
-    if repair_repo::fault_preset_count(conn)
-        .await
-        .map_err(|_| storage_err())?
-        > 0
-    {
-        return Ok(());
-    }
     for (index, (kind, label)) in DEFAULT_FAULT_PRESETS.iter().enumerate() {
-        repair_repo::upsert_fault_preset(
+        repair_repo::insert_fault_preset_if_missing(
             conn,
             &uuid::Uuid::now_v7().to_string(),
             label,
@@ -1001,8 +1006,8 @@ pub async fn create_repair(
     let due_label =
         validate_default_text(input.due_label.as_deref(), "بكره", MAX_REPAIR_DUE_CHARS)?;
     let estimated_price_minor = validate_money_minor(input.estimated_price_minor)?;
-    let parts_cost_minor = validate_money_minor(input.parts_cost_minor.unwrap_or(0))?;
-    let part_name = validate_default_text(input.part_name.as_deref(), "", MAX_REPAIR_PART_CHARS)?;
+    let mut parts_cost_minor = validate_money_minor(input.parts_cost_minor.unwrap_or(0))?;
+    let mut part_name = validate_default_text(input.part_name.as_deref(), "", MAX_REPAIR_PART_CHARS)?;
     let part_supplier =
         validate_default_text(input.part_supplier.as_deref(), "", MAX_REPAIR_PART_CHARS)?;
     let deposit_minor = validate_money_minor(input.deposit_minor)?;
@@ -1021,9 +1026,31 @@ pub async fn create_repair(
     if input.due_at.is_some_and(|due| due < 0) {
         return Err(RepairError::AmountInvalid.into());
     }
+    // Software has no part lines: an expected part sent for a software
+    // ticket is the credit/share source, folded into the legacy fields
+    // («المصدر/السيرفر» + «تكلفة كريدت/شير») instead of creating a line
+    // nobody will ever confirm.
+    let software_expected = if service_kind.as_str() == "software" {
+        input.expected_part.as_ref()
+    } else {
+        None
+    };
+    if let Some(part) = software_expected {
+        if part_name.is_empty() {
+            part_name = validate_default_text(
+                Some(part.part_name.as_str()),
+                "",
+                MAX_REPAIR_PART_CHARS,
+            )?;
+        }
+        if parts_cost_minor == 0 {
+            parts_cost_minor = validate_money_minor(part.price_minor)?;
+        }
+    }
     // An expected part line and legacy part fields are two truths for one
     // part; refuse the mixture instead of double-counting later.
     let expected_part = match &input.expected_part {
+        Some(_) if software_expected.is_some() => None,
         Some(part) => {
             if parts_cost_minor != 0 || !part_name.is_empty() || !part_supplier.is_empty() {
                 return Err(RepairError::AmountInvalid.into());
@@ -1075,6 +1102,24 @@ pub async fn create_repair(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     let include_cost = can_view_cost(&mut tx, session.role()).await?;
+    // A seller who may not view cost cannot set it either: typed cost is
+    // ignored (never stored), so the counter flow still works and the
+    // owner records the real cost later.
+    let (parts_cost_minor, expected_part) = if include_cost {
+        (parts_cost_minor, expected_part)
+    } else {
+        (
+            0,
+            expected_part.map(|(name, _price, supplier_id, supplier_name)| {
+                (name, 0, supplier_id, supplier_name)
+            }),
+        )
+    };
+    let effective_parts_cost_minor = if include_cost {
+        effective_parts_cost_minor
+    } else {
+        0
+    };
     let ticket_no = repair_repo::next_ticket_no(&mut tx)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
@@ -1284,6 +1329,8 @@ pub async fn update_repair_status(
         return Err(RepairError::AlreadyDelivered.into());
     }
 
+    // A seller who may not view cost cannot set it on a status move either.
+    let parts_cost_minor = if include_cost { parts_cost_minor } else { None };
     // Money/part fields riding on a status move are still money/part edits
     // (`0062`): classified by diff, owner PIN required, and an estimate
     // above the original quote needs the customer's approval recorded via
@@ -1567,11 +1614,17 @@ pub async fn deliver_repair(
     // happens: inside delivery it needs the same fresh owner-PIN approval
     // as the standalone command, consumed in this transaction so a refused
     // delivery does not burn it.
+    let parts_cost_opt = if include_cost { parts_cost_opt } else { None };
+    // Software tickets have no part lines to confirm (historical expected
+    // lines on a software ticket stay paper; the credit/share cost is the
+    // typed/existing cost, never a line sum).
+    let is_software = existing.service_kind == "software";
     let mut part_confirmation_approved_by = None;
-    if input
-        .confirm_part_lines
-        .as_ref()
-        .is_some_and(|confirmations| !confirmations.is_empty())
+    if !is_software
+        && input
+            .confirm_part_lines
+            .as_ref()
+            .is_some_and(|confirmations| !confirmations.is_empty())
     {
         let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
         part_confirmation_approved_by = Some(
@@ -1581,7 +1634,7 @@ pub async fn deliver_repair(
         );
     }
     let confirmed_cost = match &input.confirm_part_lines {
-        Some(confirmations) if !confirmations.is_empty() => Some(
+        Some(confirmations) if !is_software && !confirmations.is_empty() => Some(
             apply_part_line_confirmations(
                 &mut tx,
                 rid.as_str(),
@@ -1593,7 +1646,7 @@ pub async fn deliver_repair(
         ),
         _ => None,
     };
-    let line_cost = if repair_repo::has_part_lines(&mut tx, rid.as_str())
+    let line_cost = if !is_software && repair_repo::has_part_lines(&mut tx, rid.as_str())
         .await
         .map_err(|_| storage_err())?
     {
@@ -1875,6 +1928,30 @@ pub async fn update_repair(
         Some(value) => validate_waiting_reason(value.as_deref())?,
         None => existing.waiting_reason.clone(),
     };
+    let warranty_days = match input.warranty_days {
+        Some(days) => validate_warranty_days(days)?,
+        None => existing.warranty_days,
+    };
+    let service_kind = match &input.service_kind {
+        Some(raw) => RepairServiceKind::parse(raw)?.as_str().to_owned(),
+        None => existing.service_kind.clone(),
+    };
+    let kind_changed = service_kind != existing.service_kind;
+    let part_name = validate_default_text(
+        Some(input.part_name.as_deref().unwrap_or(&existing.part_name)),
+        "",
+        MAX_REPAIR_PART_CHARS,
+    )?;
+    let part_supplier = validate_default_text(
+        Some(
+            input
+                .part_supplier
+                .as_deref()
+                .unwrap_or(&existing.part_supplier),
+        ),
+        "",
+        MAX_REPAIR_PART_CHARS,
+    )?;
     // IMEI is a simple field, validated exactly like intake.
     let imei = match &input.imei {
         Some(value) => validate_optional_text(value.as_deref(), MAX_REPAIR_IMEI_CHARS)?,
@@ -1955,7 +2032,7 @@ pub async fn update_repair(
     }
     let mut desired_lines: Option<Vec<DesiredLine>> = None;
     let mut lines_changed = false;
-    if let Some(patch_lines) = &input.part_lines {
+    if let Some(patch_lines) = &input.part_lines.filter(|_| service_kind != "software") {
         let mut desired = Vec::new();
         for patch in patch_lines {
             let name = patch.part_name.trim();
@@ -1968,10 +2045,23 @@ pub async fn update_repair(
                 patch.supplier_name.as_deref(),
             )
             .await?;
+            // A seller who may not view cost keeps the stored line price
+            // (their masked copy reads 0); a new line from them costs 0
+            // until the owner prices it.
+            let price_minor = if include_cost {
+                validate_money_minor(patch.price_minor)?
+            } else {
+                patch
+                    .id
+                    .as_ref()
+                    .and_then(|id| existing_lines.iter().find(|l| &l.id == id))
+                    .and_then(|l| l.price_minor)
+                    .unwrap_or(0)
+            };
             desired.push(DesiredLine {
                 id: patch.id.clone(),
                 part_name: name.to_owned(),
-                price_minor: validate_money_minor(patch.price_minor)?,
+                price_minor,
                 supplier_id,
                 supplier_name,
             });
@@ -2013,11 +2103,19 @@ pub async fn update_repair(
         }
         desired_lines = Some(desired);
     }
-    let has_lines_after = desired_lines
-        .as_ref()
-        .map(|d| !d.is_empty())
-        .unwrap_or(!existing_lines.is_empty())
-        || existing_lines.iter().any(|l| l.state != "expected");
+    let has_lines_after = service_kind != "software"
+        && (desired_lines
+            .as_ref()
+            .map(|d| !d.is_empty())
+            .unwrap_or(!existing_lines.is_empty())
+            || existing_lines.iter().any(|l| l.state != "expected"));
+    // A seller who may not view cost cannot set it: their typed value is
+    // ignored and the stored cost stands.
+    let typed_parts_cost = if include_cost {
+        input.parts_cost_minor
+    } else {
+        None
+    };
     let parts_cost_minor = if has_lines_after {
         // Lines are the truth: expected lines cost nothing, used lines and
         // unrepresented stock issues count once. A typed override that
@@ -2033,15 +2131,12 @@ pub async fn update_repair(
         let line_cost = used
             .checked_add(unlinked)
             .ok_or(RepairError::AmountInvalid)?;
-        if input
-            .parts_cost_minor
-            .is_some_and(|entered| entered != line_cost)
-        {
+        if typed_parts_cost.is_some_and(|entered| entered != line_cost) {
             return Err(RepairError::AmountInvalid.into());
         }
         line_cost
     } else {
-        match input.parts_cost_minor {
+        match typed_parts_cost {
             Some(v) => validate_money_minor(v)?,
             None => existing.parts_cost_minor,
         }
@@ -2055,13 +2150,18 @@ pub async fn update_repair(
         || (deposit_minor > 0
             && (deposit_method != old_deposit_method
                 || deposit_wallet_id != old_deposit_wallet))
-        || lines_changed;
+        || lines_changed
+        || (!has_lines_after
+            && (part_name != existing.part_name
+                || part_supplier != existing.part_supplier));
     let closed = matches!(existing.status.as_str(), "delivered" | "cancelled");
     if closed && (money_changed || lock_changed) {
         return Err(RepairError::TicketClosedForMoneyEdit.into());
     }
-    // Money/part edits and lock-code changes share the owner-PIN gate.
-    let sensitive_changed = money_changed || lock_changed;
+    // Money/part edits, lock-code changes and track corrections share the
+    // owner-PIN gate. A track correction is allowed on a closed ticket
+    // (that is when the wrong account shows), still only with the PIN.
+    let sensitive_changed = money_changed || lock_changed || kind_changed;
 
     // Customer approval for a price above the original quote.
     let original_estimate = existing
@@ -2131,7 +2231,7 @@ pub async fn update_repair(
     let (legacy_part_name, legacy_part_supplier) = if has_lines_after {
         (String::new(), String::new())
     } else {
-        (existing.part_name.clone(), existing.part_supplier.clone())
+        (part_name.clone(), part_supplier.clone())
     };
     let updated = repair_repo::apply_repair_patch(
         &mut tx,
@@ -2164,6 +2264,8 @@ pub async fn update_repair(
             part_supplier: &legacy_part_supplier,
             imei: imei.as_deref(),
             device_lock: &device_lock,
+            warranty_days,
+            service_kind: &service_kind,
         },
     )
     .await
@@ -2315,6 +2417,10 @@ pub async fn update_repair(
     record("deposit_minor", existing.deposit_minor.into(), deposit_minor.into());
     record("deposit_pay_method", existing.deposit_pay_method.clone().into(), deposit_pay_method.clone().into());
     record("imei", existing.imei.clone().into(), imei.clone().into());
+    record("warranty_days", existing.warranty_days.into(), warranty_days.into());
+    record("service_kind", existing.service_kind.clone().into(), service_kind.clone().into());
+    record("part_name", existing.part_name.clone().into(), legacy_part_name.clone().into());
+    record("part_supplier", existing.part_supplier.clone().into(), legacy_part_supplier.clone().into());
     if lock_changed {
         // Only that it changed — never the old or new value.
         changes.insert("device_lock_changed".to_owned(), serde_json::json!(true));

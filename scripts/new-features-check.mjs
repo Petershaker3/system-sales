@@ -153,22 +153,22 @@ await shot('02-sold');
 // --- 3) the return door on «المبيعات» ---------------------------------------
 await openScreen('المبيعات');
 await sleep(1200);
-check('«المبيعات» has its own return button', (await count('[data-sales-return]')) === 1);
+check('«المبيعات» has its own «تصحيح فاتورة» door', (await count('[data-sales-correction]')) === 1);
 const invoices = await count('[data-sales-inv-row]');
 check('the sale we just made is in the list', invoices > 0, `${invoices} invoice(s)`);
 if (invoices > 0) {
   await page.click('[data-sales-inv-row]');
   await page.waitForSelector('[data-sales-detail-modal]', { timeout: 5000 });
-  check('an invoice opens with «مرتجع من الفاتورة دي»', (await count('[data-sales-detail-return]')) === 1);
+  check('an invoice opens with one «تصحيح فاتورة» door', (await count('[data-sales-detail-correction]')) === 1 && (await count('[data-sales-detail-cancel-open]')) === 0);
   await shot('03-invoice');
-  await page.click('[data-sales-detail-return]');
+  await page.click('[data-sales-detail-correction]');
   await page.waitForSelector('.modal', { timeout: 6000 });
   await sleep(1200);
   const dialog = await body();
   check(
-    'the return dialog opens on that invoice (reason + customer)',
-    dialog.includes('سبب المرتجع'),
-    dialog.includes('مرتجع') ? 'dialog opened' : 'no dialog'
+    'the correction dialog opens on that invoice (reason + customer)',
+    dialog.includes('سبب تصحيح الفاتورة'),
+    dialog.includes('تصحيح فاتورة') ? 'dialog opened' : 'no dialog'
   );
   await shot('04-return-dialog');
   await page.keyboard.press('Escape');

@@ -872,6 +872,23 @@ function buildDemoHistoricalSales(): DemoSale[] {
 
 const demoHistoricalSales: DemoSale[] = buildDemoHistoricalSales();
 
+/**
+ * Invoices «تصحيح فاتورة» can open: this session's sales plus the seeded
+ * history, so a past-day invoice corrects in the demo the way it does in
+ * the real ledger (where both are the same table).
+ */
+const correctionSales = (): DemoSale[] => [...sales, ...demoHistoricalSales];
+
+/**
+ * Invoice-correction ownership, mirroring Rust: a manager corrects any
+ * invoice; a seller only their own (`soldBy`).
+ */
+function requireInvoiceOwnership(user: DemoUser, sale: DemoSale): void {
+  if (user.role !== 'manager' && (sale.soldBy ?? 'u-peter') !== user.id) {
+    fail('PERMISSION_DENIED');
+  }
+}
+
 interface DemoSaleReturn {
   id: string;
   originalSaleId: string;
@@ -1419,6 +1436,15 @@ interface DemoRepairPartIssue {
 }
 
 const DEMO_PAST_TS = Date.now() - 3 * 86_400_000;
+
+// Fault presets: same seeded defaults as the Rust backend (single source
+// in production is the DB table; the demo mirrors it in memory).
+const demoFaultPresets: Array<{ id: string; label: string; serviceKind: string; sortOrder: number; hidden: boolean }> = [
+  ...['شاشة', 'بطارية', 'سوكت شحن', 'فلاتة شحن', 'فلاتة باور', 'كاميرا', 'بصمة', 'سماعة / مايك', 'مياه']
+    .map((label, i) => ({ id: `fp-hw-${i}`, label, serviceKind: 'hardware', sortOrder: i, hidden: false })),
+  ...['فورمات وتحديث', 'تخطي حساب جوجل FRP', 'فك رمز / باسورد', 'تفليش كامل / روم', 'نقل بيانات ونسخ احتياطي', 'تعريب وتطبيقات', 'حساب آي كلاود / أبل ID']
+    .map((label, i) => ({ id: `fp-sw-${i}`, label, serviceKind: 'software', sortOrder: 9 + i, hidden: false })),
+];
 
 const demoRepairs: DemoRepair[] = [
   {
@@ -2468,6 +2494,9 @@ function buildDemoRepairsOverview(
     combined,
     technicians,
     undatedCancellations: demoUndatedCancellations,
+    faultPresets: demoFaultPresets.filter((f) => !f.hidden),
+    modelSuggestions: [...new Set(demoRepairs.map((r) => r.modelName || r.deviceName).filter(Boolean))],
+    technicianSuggestions: [...new Set(demoRepairs.map((r) => (r.technicianName ?? '').trim()).filter(Boolean))],
   };
 }
 
@@ -3194,7 +3223,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const reason = str(args, 'reason').trim();
     if (!reason) fail('SALE_REVERSAL_REASON_REQUIRED');
     const orig =
-      sales.find((s) => s.id === saleId && s.kind === 'sale') ?? fail('SALE_NOT_FOUND');
+      correctionSales().find((s) => s.id === saleId && s.kind === 'sale') ??
+      fail('SALE_NOT_FOUND');
+    requireInvoiceOwnership(user, orig);
     if (orig.isCancelled) fail('SALE_ALREADY_CANCELLED');
 
     orig.isCancelled = true;
@@ -3465,11 +3496,12 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const canViewCost = user.role === 'manager';
     const query = str(args, 'saleIdOrReference').trim();
     const orig =
-      sales.find(
+      correctionSales().find(
         (s) =>
           s.kind === 'sale' &&
           (s.id === query || s.reference.toLowerCase() === query.toLowerCase())
       ) ?? fail('SALE_NOT_FOUND');
+    requireInvoiceOwnership(user, orig);
 
     const prevReturns = demoSaleReturns.filter((r) => r.originalSaleId === orig.id);
     const alreadyRefundedMinor = orig.isCancelled
@@ -3521,7 +3553,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       saleId: orig.id,
       reference: orig.reference,
       occurredAt: orig.occurredAt,
-      soldBy: 'u-peter',
+      soldBy: orig.soldBy ?? 'u-peter',
       customerId: orig.customerId,
       customerName: cust ? cust.name : null,
       customerPhone: cust ? cust.contact : null,
@@ -3533,11 +3565,18 @@ const handlers: Record<string, (args: Args) => unknown> = {
       remainingRefundableMinor,
       isCancelled: orig.isCancelled,
       lines: lineViews,
-      payments: orig.payments.map((p) => ({
-        ...p,
-        alreadyRefundedMinor: 0,
-        remainingMinor: p.amountMinor,
-      })),
+      payments: orig.payments.map((p) => {
+        const wallet = p.walletId
+          ? demoWallets.find((w) => w.id === p.walletId)
+          : undefined;
+        return {
+          ...p,
+          walletName: wallet?.name ?? null,
+          walletNumber: wallet?.number ?? null,
+          alreadyRefundedMinor: 0,
+          remainingMinor: p.amountMinor,
+        };
+      }),
       returns: prevReturns.map((r) => ({
         id: r.id,
         originalSaleId: r.originalSaleId,
@@ -3561,12 +3600,16 @@ const handlers: Record<string, (args: Args) => unknown> = {
     };
   },
   list_recent_sales_for_return: (args) => {
-    requireUser();
+    const user = requireUser();
     const q = str(args, 'query').trim().toLowerCase();
     const limit = Math.min(100, Math.max(1, numArg(args, 'limit') || 20));
     const offset = Math.min(1_000_000, Math.max(0, numArg(args, 'offset') || 0));
-    const origSales = sales
-      .filter((s) => s.kind === 'sale')
+    const origSales = correctionSales()
+      .filter(
+        (s) =>
+          s.kind === 'sale' &&
+          (user.role === 'manager' || (s.soldBy ?? 'u-peter') === user.id)
+      )
       .sort((a, b) => b.occurredAt - a.occurredAt);
     const out = [];
     let matchedCount = 0;
@@ -3608,12 +3651,13 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   record_sale_return: (args) => {
     const user = requireUser();
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    approvedOnce = false;
-
     const saleId = (str(args, 'originalSaleId') || str(args, 'saleId')).trim();
     const orig =
-      sales.find((s) => s.id === saleId && s.kind === 'sale') ?? fail('SALE_NOT_FOUND');
+      correctionSales().find((s) => s.id === saleId && s.kind === 'sale') ??
+      fail('SALE_NOT_FOUND');
+    requireInvoiceOwnership(user, orig);
+    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    approvedOnce = false;
     if (orig.isCancelled) fail('SALE_ALREADY_CANCELLED');
 
     const reason = str(args, 'reason').trim();
@@ -3926,7 +3970,12 @@ const handlers: Record<string, (args: Args) => unknown> = {
     };
   },
   record_sale_exchange: (args) => {
-    requireUser();
+    const user = requireUser();
+    const orig =
+      correctionSales().find(
+        (s) => s.id === str(args, 'originalSaleId').trim() && s.kind === 'sale'
+      ) ?? fail('SALE_NOT_FOUND');
+    requireInvoiceOwnership(user, orig);
     if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
     // Keep approvedOnce = true for the inner record_sale_return call, and also allow any discount in the new sale
     const returnOutcome = handlers['record_sale_return']!({
@@ -6159,10 +6208,21 @@ const handlers: Record<string, (args: Args) => unknown> = {
         : 'بكره';
     const estimatedPriceMinor =
       typeof args?.['estimatedPriceMinor'] === 'number' ? Math.trunc(args['estimatedPriceMinor']) : 0;
-    const partsCostMinor =
-      typeof args?.['partsCostMinor'] === 'number' ? Math.trunc(args['partsCostMinor']) : 0;
+    const canSeeCost = u.role === 'manager';
+    const rawExpected = (args?.['expectedPart'] ?? null) as any;
+    const partsCostMinor = !canSeeCost
+      ? 0
+      : typeof args?.['partsCostMinor'] === 'number'
+        ? Math.trunc(args['partsCostMinor'])
+        : serviceKind === 'software' && rawExpected
+          ? Math.trunc(rawExpected.priceMinor ?? 0)
+          : 0;
     const partName =
-      typeof args?.['partName'] === 'string' ? args['partName'].trim().slice(0, 120) : '';
+      typeof args?.['partName'] === 'string' && args['partName'].trim()
+        ? args['partName'].trim().slice(0, 120)
+        : serviceKind === 'software' && rawExpected
+          ? String(rawExpected.partName ?? '').trim().slice(0, 120)
+          : '';
     const partSupplier =
       typeof args?.['partSupplier'] === 'string' ? args['partSupplier'].trim().slice(0, 120) : '';
     const depositMinor =
@@ -6184,7 +6244,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       typeof args?.['warrantyDays'] === 'number' ? Math.trunc(args['warrantyDays']) : 0;
     const note = typeof args?.['note'] === 'string' ? args['note'].trim() : '';
     const deliverNow = Boolean(args?.['deliverNow']);
-    const expectedPart = (args?.['expectedPart'] ?? null) as any;
+    const expectedPart = serviceKind === 'software' ? null : rawExpected;
 
     let maxNum = 1094;
     for (const r of demoRepairs) {
@@ -6215,7 +6275,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       modelName: typeof args?.['modelName'] === 'string' ? args['modelName'] : null,
       deviceCondition: typeof args?.['deviceCondition'] === 'string' ? args['deviceCondition'] : '',
       dueAt: typeof args?.['dueAt'] === 'number' ? args['dueAt'] : null,
-      partLines: expectedPart ? [{ id: newId('rpl'), state: 'expected', partName: String(expectedPart.partName ?? expectedPart.name ?? ''), priceMinor: Math.trunc(expectedPart.priceMinor ?? 0), supplierId: expectedPart.supplierId ?? null, supplierName: expectedPart.supplierName ?? null }] : [],
+      partLines: expectedPart ? [{ id: newId('rpl'), state: 'expected', partName: String(expectedPart.partName ?? expectedPart.name ?? ''), priceMinor: canSeeCost ? Math.trunc(expectedPart.priceMinor ?? 0) : 0, supplierId: expectedPart.supplierId ?? null, supplierName: expectedPart.supplierName ?? null }] : [],
       depositMinor: deliverNow ? 0 : depositMinor,
       originalEstimatedPriceMinor: estimatedPriceMinor,
       depositPayMethod: payMethod, depositWalletId: payWalletId,
@@ -6230,6 +6290,27 @@ const handlers: Record<string, (args: Args) => unknown> = {
     };
     demoRepairs.unshift(created);
     return repairTicketDto(created, u.role === 'manager');
+  },
+  list_repair_fault_presets: (args) => {
+    requireUser();
+    return demoFaultPresets.filter((f) => Boolean(args?.['includeHidden']) || !f.hidden);
+  },
+  add_repair_fault_preset: (args) => {
+    requireUser();
+    const label = str(args, 'label').trim();
+    const serviceKind = str(args, 'serviceKind').trim() === 'software' ? 'software' : 'hardware';
+    if (!label || label.length > 80) fail('REPAIR_ISSUE_REQUIRED');
+    const existing = demoFaultPresets.find((f) => f.label === label && f.serviceKind === serviceKind);
+    if (existing) { existing.hidden = false; return existing; }
+    const preset = { id: newId('fp'), label, serviceKind, sortOrder: 1000, hidden: false };
+    demoFaultPresets.push(preset);
+    return preset;
+  },
+  hide_repair_fault_preset: (args) => {
+    requireUser();
+    const preset = demoFaultPresets.find((f) => f.id === str(args, 'presetId')) ?? fail('REPAIR_NOT_FOUND');
+    preset.hidden = true;
+    return null;
   },
   reveal_repair_lock: (args) => {
     requireUser();
@@ -6261,7 +6342,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (typeof args?.['estimatedPriceMinor'] === 'number') {
       rep.estimatedPriceMinor = Math.trunc(args['estimatedPriceMinor']);
     }
-    if (typeof args?.['partsCostMinor'] === 'number') {
+    if (u.role === 'manager' && typeof args?.['partsCostMinor'] === 'number') {
       rep.partsCostMinor = Math.trunc(args['partsCostMinor']);
     }
     if (typeof args?.['partName'] === 'string') {
@@ -6278,8 +6359,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
   update_repair: (args) => {
     const u = requireUser();
     const rep = demoRepairs.find((r) => r.id === str(args, 'id')) ?? fail('REPAIR_NOT_FOUND');
+    const kindChanged = typeof args?.['serviceKind']==='string' && args['serviceKind'] !== rep.serviceKind;
     const moneyChanged = ['estimatedPriceMinor','finalPriceMinor','depositMinor'].some(k=>typeof args?.[k]==='number' && Math.trunc(args[k]) !== (rep as any)[k])
-      || Array.isArray(args?.['partLines']) || typeof args?.['deviceLock']==='string' || Boolean(args?.['clearDeviceLock']);
+      || kindChanged
+      || (Array.isArray(args?.['partLines']) && (args?.['serviceKind'] ?? rep.serviceKind) !== 'software')
+      || typeof args?.['deviceLock']==='string' || Boolean(args?.['clearDeviceLock']);
     if (moneyChanged && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
     const setStr=(k:string,f:string)=>{ if(typeof args?.[k]==='string') (rep as any)[f]=args[k].trim(); };
     setStr('customerName','customerName'); setStr('customerPhone','customerPhone'); setStr('deviceName','deviceName');
@@ -6290,10 +6374,15 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (args?.['clearTechnician']) rep.technicianName=null; else if (typeof args?.['technicianName']==='string') rep.technicianName=args['technicianName'];
     if (args?.['clearImei']) rep.imei=null; else if (typeof args?.['imei']==='string') rep.imei=args['imei'].trim()||null;
     if (args?.['clearDeviceLock']) rep.deviceLock=''; else if (typeof args?.['deviceLock']==='string' && args['deviceLock'].trim()) rep.deviceLock=args['deviceLock'].trim();
-    for (const k of ['estimatedPriceMinor','finalPriceMinor','partsCostMinor','depositMinor']) if(typeof args?.[k]==='number') (rep as any)[k]=Math.trunc(args[k]);
+    for (const k of ['estimatedPriceMinor','finalPriceMinor','depositMinor']) if(typeof args?.[k]==='number') (rep as any)[k]=Math.trunc(args[k]);
+    if (u.role==='manager' && typeof args?.['partsCostMinor']==='number' && !Array.isArray(args?.['partLines'])) rep.partsCostMinor=Math.trunc(args['partsCostMinor']);
+    if (typeof args?.['warrantyDays']==='number') rep.warrantyDays=Math.trunc(args['warrantyDays']);
+    if (kindChanged) rep.serviceKind = args['serviceKind'] as DemoRepair['serviceKind'];
+    if (typeof args?.['partName']==='string' && (rep.serviceKind==='software' || !(rep.partLines??[]).some(l=>l.state==='expected'))) rep.partName=args['partName'].trim().slice(0,120);
+    if (typeof args?.['partSupplier']==='string' && rep.serviceKind==='hardware') rep.partSupplier=args['partSupplier'].trim().slice(0,120);
     if (typeof args?.['depositPayMethod']==='string') rep.depositPayMethod=args['depositPayMethod'];
     if (args?.['clearDepositWallet']) rep.depositWalletId=null; else if (typeof args?.['depositWalletId']==='string') rep.depositWalletId=args['depositWalletId'];
-    if (Array.isArray(args?.['partLines'])) {
+    if (Array.isArray(args?.['partLines']) && rep.serviceKind !== 'software') {
       const keep=new Set((args['partLines'] as any[]).map(l=>l.id).filter(Boolean));
       for (const l of rep.partLines ?? []) if(l.state==='expected' && !keep.has(l.id)) l.state='removed';
       for (const l of args['partLines'] as any[]) {
@@ -6319,7 +6408,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const threshold = Math.max(rep.originalEstimatedPriceMinor ?? rep.estimatedPriceMinor, rep.approvedPriceMinor ?? 0);
     const approval = args?.['customerApproval'] as any;
     if (finalMinor > threshold && !(approval && Math.trunc(approval.approvedPriceMinor ?? 0) >= finalMinor)) fail('REPAIR_CUSTOMER_APPROVAL_REQUIRED');
-    const confs = Array.isArray(args?.['confirmPartLines']) ? args['confirmPartLines'] as any[] : [];
+    const confs = rep.serviceKind === 'software' ? [] : Array.isArray(args?.['confirmPartLines']) ? args['confirmPartLines'] as any[] : [];
     if (confs.length && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
     for (const line of rep.partLines ?? []) { const c=confs.find((x)=>x.lineId===line.id); if(c) line.state=c.state; }
     if (confs.length) { rep.partsCostMinor=(rep.partLines??[]).filter(l=>l.state==='used').reduce((a,l)=>a+l.priceMinor,0); approvedOnce=false; }
@@ -6327,7 +6416,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     rep.status = 'delivered';
     rep.finalPriceMinor = finalMinor;
     rep.deviceLock='';
-    if (typeof args?.['partsCostMinor'] === 'number') {
+    if (u.role === 'manager' && typeof args?.['partsCostMinor'] === 'number') {
       rep.partsCostMinor = Math.trunc(args['partsCostMinor']);
     }
     const payMethodRaw = typeof args?.['payMethod'] === 'string' ? args['payMethod'].trim() : 'cash';

@@ -8,7 +8,7 @@
 // away instead of living with it. What is stored is what to **hide**, so a button
 // a later build adds appears on its own.
 //
-// «خدمات» and «مرتجع / استبدال» are not here: they are doors of the invoice
+// «خدمات» and «تصحيح فاتورة» are not here: they are doors of the invoice
 // itself, and hiding them would hide part of the sale.
 
 import { computed } from 'vue';
@@ -50,7 +50,7 @@ async function toggle(id: (typeof POS_QUICK_ACTIONS)[number]['id']): Promise<voi
     <h3>زراير شاشة البيع</h3>
     <p class="muted" style="margin: 0 0 12px">
       الزراير اللي جنب خانة البحث في البيع. اخفي اللي مش بتستخدمه، والباقي بيفضل مكانه —
-      «خدمات» و«مرتجع / استبدال» مالهمش علاقة، دول أبواب الفاتورة نفسها.
+      «خدمات» و«تصحيح فاتورة» مالهمش علاقة، دول أبواب الفاتورة نفسها.
     </p>
 
     <div

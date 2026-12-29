@@ -287,6 +287,12 @@ export interface UpdateRepairParams {
   /** New lock code; sensitive, owner PIN required. Never echoed back. */
   readonly deviceLock?: string | null;
   readonly clearDeviceLock?: boolean;
+  readonly warrantyDays?: number | null;
+  /** Correcting the track moves the ticket between the two accounts;
+   * the backend requires the owner's PIN approval for the change. */
+  readonly serviceKind?: RepairServiceKind | null;
+  readonly partName?: string | null;
+  readonly partSupplier?: string | null;
 }
 
 export async function repairsOverview(params?: {
@@ -417,6 +423,10 @@ export async function updateRepair(params: UpdateRepairParams): Promise<RepairTi
     clearImei: params.clearImei ?? false,
     deviceLock: params.deviceLock ?? null,
     clearDeviceLock: params.clearDeviceLock ?? false,
+    warrantyDays: params.warrantyDays ?? null,
+    serviceKind: params.serviceKind ?? null,
+    partName: params.partName ?? null,
+    partSupplier: params.partSupplier ?? null,
   });
 }
 
