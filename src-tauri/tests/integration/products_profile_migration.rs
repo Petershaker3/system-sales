@@ -160,8 +160,8 @@ async fn all_migrations_apply_in_order_on_a_fresh_database() {
 
     assert_eq!(
         versions,
-        (1..=59).collect::<Vec<i64>>(),
-        "every migration must be recorded in order, with 0059 (historical repair part cost reviews) last"
+        (1..=60).collect::<Vec<i64>>(),
+        "every migration must be recorded in order, with 0060 (suppliers and purchase invoices) last"
     );
 }
 

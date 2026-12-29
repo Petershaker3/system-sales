@@ -259,3 +259,12 @@ pub const REPAIR_LEGACY_PART_ATTESTATIONS: &str =
 /// Owner-approved historical repair-part cost corrections with evidence (0059).
 pub const REPAIR_HISTORICAL_PART_COST_REVIEW: &str =
     include_str!("0059_repair_historical_part_cost_review.sql");
+
+/// `0060`: the merchant quick list (`suppliers`), purchase invoices with a
+/// derived balance (`purchase_invoices`), the item's default merchant
+/// (`products.supplier_id`) and the receipt links
+/// (`stock_movements.supplier_id` / `purchase_invoice_id`). Merchants are
+/// backfilled from the supplier names history recorded — used-handset sellers
+/// excluded — and no historical figure moves.
+pub const SUPPLIERS_PURCHASE_INVOICES: &str =
+    include_str!("0060_suppliers_purchase_invoices.sql");

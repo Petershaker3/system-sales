@@ -44,13 +44,15 @@ use std::fmt;
 
 use sqlx::SqlitePool;
 
+use crate::data::repositories::catalog::product as product_repo;
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::inventory::stock as repo;
+use crate::data::repositories::inventory::supplier as supplier_repo;
 use crate::data::repositories::inventory::unit::{self as unit_repo, UnitRecord};
 use crate::data::repositories::sales::{self as sales_repo, MovementRecord};
 use crate::data::repositories::settings::app_settings as settings_repo;
 use crate::data::repositories::shortage as shortage_repo;
-use crate::domain::catalog::{BrandId, CatalogError, DeviceType, Disposition};
+use crate::domain::catalog::{BrandId, CatalogError, DeviceType, Disposition, ProductId};
 use crate::domain::costing::fifo::{FifoLayer, FifoPosition};
 use crate::domain::costing::moving_average::AveragePosition;
 use crate::domain::costing::CostError;
@@ -58,7 +60,7 @@ use crate::domain::identity::{
     DomainError, OwnerApproval, Permission, Sensitivity, Session, Timestamp, UserId,
 };
 use crate::domain::organisation::{CostMethod, DepartmentError, DepartmentId};
-use crate::domain::supplier::SupplierName;
+use crate::domain::supplier::{SupplierError, SupplierName};
 use crate::domain::unit::{
     validate_optional_bounded, Imei, ReceiptKind, UnitError, UNIT_COLOR_MAX_CHARS,
 };
@@ -116,6 +118,16 @@ pub enum StockError {
     /// Every piece on the shelf already carries a serial number, so registering
     /// one more would claim a device the shop does not have (`0035`).
     NoUntrackedPieces,
+    /// No merchant on the quick list carries this id (`0060`).
+    SupplierNotFound,
+    /// A delivery named a merchant by id and by a different typed name, so
+    /// which merchant it came from is genuinely ambiguous (`0060`).
+    SupplierConflict,
+    /// A merchant's phone or note is longer than the column allows (`0060`).
+    SupplierContactInvalid,
+    /// What was paid against a purchase invoice is negative, more than the
+    /// invoice total, or anything at all on opening stock (`0060`).
+    PurchasePaidInvalid,
 }
 
 impl StockError {
@@ -133,6 +145,10 @@ impl StockError {
             Self::AdjustmentReasonInvalid => "STOCK_ADJUSTMENT_REASON_INVALID",
             Self::CountUnitCostRequired => "STOCK_COUNT_UNIT_COST_REQUIRED",
             Self::NoUntrackedPieces => "RECEIPT_NO_UNTRACKED_PIECES",
+            Self::SupplierNotFound => "SUPPLIER_NOT_FOUND",
+            Self::SupplierConflict => "SUPPLIER_CONFLICT",
+            Self::SupplierContactInvalid => "SUPPLIER_CONTACT_INVALID",
+            Self::PurchasePaidInvalid => "PURCHASE_PAID_INVALID",
         }
     }
 }
@@ -163,6 +179,16 @@ impl fmt::Display for StockError {
             Self::NoUntrackedPieces => {
                 write!(f, "every piece on hand already carries a serial number")
             }
+            Self::SupplierNotFound => write!(f, "no supplier with this id"),
+            Self::SupplierConflict => {
+                write!(f, "the supplier id and the typed supplier name disagree")
+            }
+            Self::SupplierContactInvalid => {
+                write!(f, "the supplier phone or note is not valid")
+            }
+            Self::PurchasePaidInvalid => {
+                write!(f, "the amount paid against the purchase invoice is not valid")
+            }
         }
     }
 }
@@ -191,6 +217,8 @@ pub enum StockServiceError {
     Catalog(CatalogError),
     /// The same for a phone model: its company, type or duplicate check failed.
     Brand(BrandServiceError),
+    /// A merchant name the domain refused (`0060`).
+    Supplier(SupplierError),
 }
 
 impl From<DomainError> for StockServiceError {
@@ -229,6 +257,12 @@ impl From<CatalogError> for StockServiceError {
     }
 }
 
+impl From<SupplierError> for StockServiceError {
+    fn from(error: SupplierError) -> Self {
+        Self::Supplier(error)
+    }
+}
+
 impl From<BrandServiceError> for StockServiceError {
     fn from(error: BrandServiceError) -> Self {
         Self::Brand(error)
@@ -246,6 +280,7 @@ impl StockServiceError {
             Self::Unit(error) => error.code(),
             Self::Catalog(error) => error.code(),
             Self::Brand(error) => error.code(),
+            Self::Supplier(error) => error.code(),
         }
     }
 }
@@ -259,6 +294,7 @@ impl fmt::Display for StockServiceError {
             Self::Unit(error) => write!(f, "{error}"),
             Self::Catalog(error) => write!(f, "{error}"),
             Self::Brand(error) => write!(f, "{error}"),
+            Self::Supplier(error) => write!(f, "{error}"),
         }
     }
 }
@@ -656,6 +692,8 @@ pub(crate) async fn restore_repair_part_in_tx(
             document_ref: None,
             purchase_date: None,
             note: None,
+            supplier_id: None,
+            purchase_invoice_id: None,
         },
     )
     .await
@@ -931,6 +969,8 @@ pub async fn receive_with_paperwork(
         unit_cost_minor,
         receipt_kind,
         supplier.as_ref(),
+        None,
+        None,
         &paperwork,
         &parsed_imeis,
         approved_by.as_ref(),
@@ -982,6 +1022,18 @@ pub struct NewPhoneProduct {
 pub struct ReceivedDocument {
     pub document_id: String,
     pub lines: Vec<(String, StockOutcome)>,
+    /// The purchase invoice the delivery was saved as (`0060`). `None` for
+    /// opening stock, which is not a purchase and owes nobody anything.
+    pub purchase_invoice_id: Option<String>,
+    /// Sum of `quantity * unit_cost_minor` over the lines.
+    pub total_minor: i64,
+    /// What was paid against the invoice on the spot. Zero for opening stock.
+    pub paid_minor: i64,
+    /// `total_minor - paid_minor` for a purchase; zero for opening stock,
+    /// whose total is a valuation of the shelf, not a debt.
+    pub balance_minor: i64,
+    /// The merchant the delivery was linked to, when one was named or typed.
+    pub supplier_id: Option<String>,
 }
 
 impl ReceivedDocument {
@@ -991,6 +1043,81 @@ impl ReceivedDocument {
     }
 }
 
+/// The identity of a merchant on the quick list: trimmed and lower-cased, so
+/// the same merchant typed with different spacing or case is one row (`0060`).
+/// The migration's backfill normalises the same way (`lower(trim(...))`).
+fn supplier_name_key(name: &str) -> String {
+    name.trim().to_lowercase()
+}
+
+/// Resolve the merchant a delivery names, inside its transaction.
+///
+/// By id when the operator picked from the quick list; by typed name
+/// otherwise, creating the merchant on the spot so the list grows from real
+/// deliveries instead of a separate registration step. A typed name that
+/// disagrees with the picked id is refused rather than silently dropped:
+/// which merchant delivered is a fact, not a guess. `None` only when the
+/// delivery named nobody at all.
+async fn resolve_supplier_in_tx(
+    conn: &mut sqlx::SqliteConnection,
+    acting_user: &UserId,
+    now: Timestamp,
+    supplier_id: Option<&str>,
+    supplier_name: Option<&SupplierName>,
+) -> Result<Option<supplier_repo::SupplierRecord>, StockServiceError> {
+    if let Some(id) = supplier_id {
+        let found = supplier_repo::find_supplier_by_id(conn, id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+            .ok_or(StockError::SupplierNotFound)?;
+        if let Some(typed) = supplier_name {
+            if supplier_name_key(typed.as_str()) != found.name_key {
+                return Err(StockError::SupplierConflict.into());
+            }
+        }
+        return Ok(Some(found));
+    }
+    let Some(typed) = supplier_name else {
+        return Ok(None);
+    };
+    let name_key = supplier_name_key(typed.as_str());
+    if let Some(existing) = supplier_repo::find_supplier_by_name_key(conn, &name_key)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+    {
+        return Ok(Some(existing));
+    }
+    let record = supplier_repo::SupplierRecord {
+        id: uuid::Uuid::now_v7().to_string(),
+        name: typed.as_str().to_owned(),
+        name_key,
+        phone: None,
+        note: None,
+    };
+    supplier_repo::insert_supplier(
+        conn,
+        &record.id,
+        &record.name,
+        &record.name_key,
+        None,
+        None,
+        &acting_user.as_str(),
+        now.as_millis(),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    audit::append(
+        conn,
+        acting_user.clone(),
+        audit::event::SUPPLIER_CREATED,
+        now,
+        Some(format!(r#"{{"supplier":"{}"}}"#, record.id)),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(Some(record))
+}
+
 /// Receive a whole delivery as ONE transaction (`0035`).
 ///
 /// All lines commit or none do: a carton of five items is one page of paper, and
@@ -998,27 +1125,42 @@ impl ReceivedDocument {
 /// about their own delivery. A line may name an existing product or describe a
 /// brand-new one; in the second case the product, its details, its stock, its
 /// receipt and its IMEI units are all written inside this same transaction.
+///
+/// A supplier delivery is also saved as ONE purchase invoice (`0060`) in the
+/// same transaction: its total is the lines' sum, `paid_minor` is what was
+/// handed over on the spot, and the balance owed is the difference. The
+/// merchant is picked by `supplier_id` or typed as `supplier`, in which case
+/// the quick list grows by that name. Every line's item takes the merchant as
+/// its default. Opening stock is not a purchase: it names no merchant, takes
+/// no payment and writes no invoice.
 #[allow(clippy::too_many_arguments)]
 pub async fn receive_document(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     receipt_kind: ReceiptKind,
     supplier: Option<SupplierName>,
+    supplier_id: Option<&str>,
+    paid_minor: Option<i64>,
     paperwork: &ReceiptPaperwork,
     lines: &[DocumentLine],
 ) -> Result<ReceivedDocument, StockServiceError> {
     if lines.is_empty() {
         return Err(StockError::ReceiptEmpty.into());
     }
-    if receipt_kind == ReceiptKind::Opening && supplier.is_some() {
+    if receipt_kind == ReceiptKind::Opening && (supplier.is_some() || supplier_id.is_some()) {
         return Err(UnitError::OpeningReceiptHasSupplier.into());
+    }
+    if receipt_kind == ReceiptKind::Opening && paid_minor.is_some_and(|paid| paid != 0) {
+        return Err(StockError::PurchasePaidInvalid.into());
     }
     paperwork.validate(receipt_kind)?;
     let paperwork = paperwork.trimmed();
 
     // Every IMEI in the whole document is parsed before the transaction opens, so
-    // a typo in line five costs nothing.
+    // a typo in line five costs nothing. The invoice total is summed here too,
+    // so an impossible payment is refused before anything is written.
     let mut parsed_by_line: Vec<Vec<Imei>> = Vec::with_capacity(lines.len());
+    let mut total_minor: i64 = 0;
     for line in lines {
         if line.quantity < 1 {
             return Err(StockError::ReceiptQuantityInvalid.into());
@@ -1026,7 +1168,18 @@ pub async fn receive_document(
         if line.unit_cost_minor < 0 {
             return Err(CostError::NegativeTotal.into());
         }
+        total_minor = total_minor
+            .checked_add(
+                line.quantity
+                    .checked_mul(line.unit_cost_minor)
+                    .ok_or(CostError::Overflow)?,
+            )
+            .ok_or(CostError::Overflow)?;
         parsed_by_line.push(Imei::parse_batch(&line.imeis)?);
+    }
+    let paid_minor = paid_minor.unwrap_or(0);
+    if receipt_kind == ReceiptKind::Supplier && !(0..=total_minor).contains(&paid_minor) {
+        return Err(StockError::PurchasePaidInvalid.into());
     }
 
     let sensitivity = match receipt_kind {
@@ -1035,6 +1188,7 @@ pub async fn receive_document(
     };
     let (session, approval) = authorize(pool, tokens, sensitivity).await?;
     let now = Timestamp::now();
+    let actor = session.user_id();
 
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
     // One approval for the whole document, spent inside its transaction.
@@ -1046,6 +1200,42 @@ pub async fn receive_document(
         .unwrap_or_else(|| uuid::Uuid::now_v7().to_string());
     let mut paperwork = paperwork;
     paperwork.document_id = Some(document_id.clone());
+
+    // The merchant and the invoice are written first, in this same
+    // transaction, so a line that fails later takes both back with it: no
+    // invoice for a delivery that never landed, no merchant created by one.
+    let merchant = match receipt_kind {
+        ReceiptKind::Supplier => {
+            resolve_supplier_in_tx(&mut tx, &actor, now, supplier_id, supplier.as_ref()).await?
+        }
+        ReceiptKind::Opening => None,
+    };
+    // The name snapshot on each movement is the merchant's stored spelling,
+    // so the ledger and the quick list never disagree about who delivered.
+    let supplier_snapshot = merchant
+        .as_ref()
+        .map(|record| SupplierName::parse(&record.name))
+        .transpose()?;
+    let purchase_invoice_id = match receipt_kind {
+        ReceiptKind::Supplier => {
+            let invoice = supplier_repo::PurchaseInvoiceRecord {
+                id: uuid::Uuid::now_v7().to_string(),
+                supplier_id: merchant.as_ref().map(|record| record.id.clone()),
+                supplier_name: merchant.as_ref().map(|record| record.name.clone()),
+                document_ref: paperwork.document_ref.clone(),
+                purchase_date: paperwork.purchase_date.clone(),
+                total_minor,
+                paid_minor,
+                note: paperwork.note.clone(),
+                created_at: now.as_millis(),
+            };
+            supplier_repo::insert_purchase_invoice(&mut tx, &invoice, &actor.as_str())
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+            Some(invoice.id)
+        }
+        ReceiptKind::Opening => None,
+    };
 
     let mut written: Vec<(String, StockOutcome)> = Vec::with_capacity(lines.len());
     for (index, line) in lines.iter().enumerate() {
@@ -1103,12 +1293,26 @@ pub async fn receive_document(
             line.quantity,
             line.unit_cost_minor,
             receipt_kind,
-            supplier.as_ref(),
+            supplier_snapshot.as_ref(),
+            merchant.as_ref().map(|record| record.id.as_str()),
+            purchase_invoice_id.as_deref(),
             &paperwork,
             &parsed_by_line[index],
             approved_by.as_ref(),
         )
         .await?;
+        // The item now defaults to the merchant it just came from (`0060`).
+        if let Some(record) = &merchant {
+            supplier_repo::set_product_supplier(
+                &mut tx,
+                &product_id,
+                Some(&record.id),
+                &actor.as_str(),
+                now.as_millis(),
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        }
         written.push((product_id, outcome));
     }
 
@@ -1118,6 +1322,17 @@ pub async fn receive_document(
     Ok(ReceivedDocument {
         document_id,
         lines: written,
+        supplier_id: merchant.map(|record| record.id),
+        balance_minor: match receipt_kind {
+            ReceiptKind::Supplier => total_minor - paid_minor,
+            ReceiptKind::Opening => 0,
+        },
+        purchase_invoice_id,
+        total_minor,
+        paid_minor: match receipt_kind {
+            ReceiptKind::Supplier => paid_minor,
+            ReceiptKind::Opening => 0,
+        },
     })
 }
 
@@ -1352,6 +1567,8 @@ async fn receive_in_tx(
     unit_cost_minor: i64,
     receipt_kind: ReceiptKind,
     supplier: Option<&SupplierName>,
+    supplier_id: Option<&str>,
+    purchase_invoice_id: Option<&str>,
     paperwork: &ReceiptPaperwork,
     parsed_imeis: &[Imei],
     approved_by: Option<&UserId>,
@@ -1446,6 +1663,10 @@ async fn receive_in_tx(
             document_ref: paperwork.document_ref.clone(),
             purchase_date: paperwork.purchase_date.clone(),
             note: paperwork.note.clone(),
+            // The merchant and invoice this line belongs to (`0060`), beside
+            // the name snapshot above rather than instead of it.
+            supplier_id: supplier_id.map(str::to_owned),
+            purchase_invoice_id: purchase_invoice_id.map(str::to_owned),
         },
     )
     .await
@@ -1591,6 +1812,8 @@ pub async fn remove_with_reason(
                 document_ref: None,
                 purchase_date: None,
                 note: None,
+                supplier_id: None,
+                purchase_invoice_id: None,
             },
         )
         .await
@@ -1651,6 +1874,15 @@ pub struct StockPositionView {
     /// `STOCK_COST_AUTHORITY_CONFLICT` for a brand-new product simply because it
     /// had never been received, which blocked the natural path for any new item.
     pub row_exists: bool,
+    /// The item's default merchant (`0060`), id and current name.
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+    /// The item's sale price, `None` when nobody priced it yet.
+    pub sale_price_minor: Option<i64>,
+    /// Pieces on hand that carry a registered IMEI — «منهم X برقم» (`0060`).
+    /// Counted by the database, so a screen never derives it from a unit
+    /// list it may not have loaded.
+    pub registered_unit_count: i64,
 }
 
 impl StockPositionView {
@@ -1696,19 +1928,33 @@ pub async fn position(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
+    let fields = supplier_repo::product_stock_fields(&mut conn, product_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(StockError::ProductNotFound)?;
+    let registered_unit_count = supplier_repo::count_registered_units(&mut conn, product_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+
     // A legacy FIFO position is reported at its summed layers — the value a
     // collapse would write — while the rows themselves stay untouched.
-    let view = match legacy_average(product_id, stored.as_ref(), layers)? {
-        Some(average) => StockPositionView {
-            quantity: average.on_hand,
-            total_cost_minor: Some(average.total_cost_minor),
-            row_exists: true,
-        },
-        None => StockPositionView {
-            quantity: stored.as_ref().map(|position| position.quantity).unwrap_or(0),
-            total_cost_minor: stored.as_ref().and_then(|position| position.total_cost_minor),
-            row_exists: stored.is_some(),
-        },
+    let (quantity, total_cost_minor, row_exists) =
+        match legacy_average(product_id, stored.as_ref(), layers)? {
+            Some(average) => (average.on_hand, Some(average.total_cost_minor), true),
+            None => (
+                stored.as_ref().map(|position| position.quantity).unwrap_or(0),
+                stored.as_ref().and_then(|position| position.total_cost_minor),
+                stored.is_some(),
+            ),
+        };
+    let view = StockPositionView {
+        quantity,
+        total_cost_minor,
+        row_exists,
+        supplier_id: fields.supplier_id,
+        supplier_name: fields.supplier_name,
+        sale_price_minor: fields.sale_price_minor,
+        registered_unit_count,
     };
 
     // Validate before returning, so a contradiction is reported by the read
@@ -2081,6 +2327,8 @@ pub async fn reconcile_stock_count(
                     document_ref: None,
                     purchase_date: None,
                     note: None,
+                    supplier_id: None,
+                    purchase_invoice_id: None,
                 },
             )
             .await
@@ -2160,6 +2408,8 @@ pub async fn reconcile_stock_count(
                     document_ref: None,
                     purchase_date: None,
                     note: None,
+                    supplier_id: None,
+                    purchase_invoice_id: None,
                 },
             )
             .await
@@ -2209,3 +2459,637 @@ pub async fn reconcile_stock_count(
 }
 
 
+
+/// One merchant on the quick list, with what is owed to them (`0060`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SupplierView {
+    pub id: String,
+    pub name: String,
+    pub phone: Option<String>,
+    pub note: Option<String>,
+    pub invoice_count: i64,
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    /// Derived, never stored: `total_minor - paid_minor`.
+    pub balance_minor: i64,
+    pub last_purchase_date: Option<String>,
+}
+
+impl From<supplier_repo::SupplierSummaryRecord> for SupplierView {
+    fn from(record: supplier_repo::SupplierSummaryRecord) -> Self {
+        Self {
+            balance_minor: record.total_minor - record.paid_minor,
+            id: record.id,
+            name: record.name,
+            phone: record.phone,
+            note: record.note,
+            invoice_count: record.invoice_count,
+            total_minor: record.total_minor,
+            paid_minor: record.paid_minor,
+            last_purchase_date: record.last_purchase_date,
+        }
+    }
+}
+
+/// The merchant quick list, most recently bought from first (`0060`).
+///
+/// Requires `Permission::ManageInventory`. The money figures are zeroed for
+/// an operator who may not see cost, exactly as `list_receipts` does.
+pub async fn list_suppliers(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+) -> Result<Vec<SupplierView>, StockServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::ManageInventory)?;
+    let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
+
+    let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let rows = supplier_repo::list_supplier_summaries(&mut conn)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let mut out: Vec<SupplierView> = rows.into_iter().map(SupplierView::from).collect();
+    if !can_view_cost {
+        for supplier in &mut out {
+            supplier.total_minor = 0;
+            supplier.paid_minor = 0;
+            supplier.balance_minor = 0;
+        }
+    }
+    Ok(out)
+}
+
+/// Add a merchant to the quick list, or return the one already there (`0060`).
+///
+/// Idempotent by normalised name: adding «النور» twice — in any spacing or
+/// case — returns the existing merchant unchanged rather than a duplicate the
+/// operator would have to tell apart at the shelf. `Routine`:
+/// `ManageInventory` only, no owner PIN for writing a name down.
+pub async fn create_supplier(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    name: &str,
+    phone: Option<&str>,
+    note: Option<&str>,
+) -> Result<SupplierView, StockServiceError> {
+    let name = SupplierName::parse(name)?;
+    let phone = clean_supplier_text(phone, 40)?;
+    let note = clean_supplier_text(note, 300)?;
+
+    let (session, _) = authorize(pool, tokens, Sensitivity::Routine).await?;
+    let now = Timestamp::now();
+    let actor = session.user_id();
+    let name_key = supplier_name_key(name.as_str());
+
+    let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let existing = supplier_repo::find_supplier_by_name_key(&mut tx, &name_key)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let supplier_id = match existing {
+        Some(record) => record.id,
+        None => {
+            let id = uuid::Uuid::now_v7().to_string();
+            supplier_repo::insert_supplier(
+                &mut tx,
+                &id,
+                name.as_str(),
+                &name_key,
+                phone.as_deref(),
+                note.as_deref(),
+                &actor.as_str(),
+                now.as_millis(),
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+            audit::append(
+                &mut tx,
+                actor,
+                audit::event::SUPPLIER_CREATED,
+                now,
+                Some(format!(r#"{{"supplier":"{id}"}}"#)),
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+            id
+        }
+    };
+    // Read back through the summary query, inside the transaction, so the
+    // caller gets exactly the row `list_suppliers` would show — including an
+    // existing merchant's invoices and balance.
+    let summaries = supplier_repo::list_supplier_summaries(&mut tx)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let view = summaries
+        .into_iter()
+        .find(|record| record.id == supplier_id)
+        .map(SupplierView::from)
+        .ok_or(DomainError::StorageUnavailable)?;
+    tx.commit()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(view)
+}
+
+/// An optional merchant label: blank means none, over-long is refused.
+fn clean_supplier_text(
+    raw: Option<&str>,
+    max_chars: usize,
+) -> Result<Option<String>, StockServiceError> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.chars().count() > max_chars {
+        return Err(StockError::SupplierContactInvalid.into());
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+/// One purchase invoice with its lines, as the history reads it (`0060`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurchaseInvoiceView {
+    pub id: String,
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+    pub document_ref: Option<String>,
+    pub purchase_date: Option<String>,
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    /// Derived, never stored: `total_minor - paid_minor`.
+    pub balance_minor: i64,
+    pub note: Option<String>,
+    pub created_at: i64,
+    pub line_count: i64,
+    pub total_quantity: i64,
+    pub lines: Vec<PurchaseInvoiceLineView>,
+}
+
+/// One line of a purchase invoice.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PurchaseInvoiceLineView {
+    pub product_id: String,
+    pub product_name: String,
+    pub quantity: i64,
+    pub unit_cost_minor: i64,
+    pub line_total_minor: i64,
+}
+
+/// Purchase invoices, newest first, each with its lines (`0060`).
+///
+/// Requires `Permission::ManageInventory`. Money is zeroed for an operator
+/// who may not see cost, exactly as `list_receipts` does; quantities and
+/// names stay, because «جالي إيه من مين» is not a cost figure.
+pub async fn list_purchase_invoices(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    limit: i64,
+) -> Result<Vec<PurchaseInvoiceView>, StockServiceError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::ManageInventory)?;
+    let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
+    let limit = limit.clamp(1, 500);
+
+    let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let invoices = supplier_repo::list_purchase_invoices(&mut conn, limit)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let lines = supplier_repo::list_purchase_invoice_lines(&mut conn, limit)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+
+    let mut out: Vec<PurchaseInvoiceView> = invoices
+        .into_iter()
+        .map(|invoice| PurchaseInvoiceView {
+            balance_minor: invoice.total_minor - invoice.paid_minor,
+            id: invoice.id,
+            supplier_id: invoice.supplier_id,
+            supplier_name: invoice.supplier_name,
+            document_ref: invoice.document_ref,
+            purchase_date: invoice.purchase_date,
+            total_minor: invoice.total_minor,
+            paid_minor: invoice.paid_minor,
+            note: invoice.note,
+            created_at: invoice.created_at,
+            line_count: 0,
+            total_quantity: 0,
+            lines: Vec::new(),
+        })
+        .collect();
+    for line in lines {
+        if let Some(invoice) = out.iter_mut().find(|view| view.id == line.purchase_invoice_id) {
+            invoice.line_count += 1;
+            invoice.total_quantity += line.quantity;
+            invoice.lines.push(PurchaseInvoiceLineView {
+                product_id: line.product_id,
+                product_name: line.product_name,
+                quantity: line.quantity,
+                unit_cost_minor: line.unit_cost_minor,
+                line_total_minor: line.line_total_minor,
+            });
+        }
+    }
+    if !can_view_cost {
+        for invoice in &mut out {
+            invoice.total_minor = 0;
+            invoice.paid_minor = 0;
+            invoice.balance_minor = 0;
+            for line in &mut invoice.lines {
+                line.unit_cost_minor = 0;
+                line.line_total_minor = 0;
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// What the owner is changing about one item's stock (`0060`).
+///
+/// Every field is optional and means «leave it» when absent. Clearing a sale
+/// price or a merchant is its own flag rather than a nested `Option`, so the
+/// wire shape stays unambiguous: `sale_price_minor: Some(0)` is «free»,
+/// `clear_sale_price: true` is «no price yet», and both together is refused.
+#[derive(Debug, Clone, Default)]
+pub struct OwnerEditInput {
+    /// The quantity that should be on hand afterwards.
+    pub quantity: Option<i64>,
+    /// The wholesale unit cost. With a surplus it prices the added pieces;
+    /// with no quantity change it revalues the shelf
+    /// (`total = quantity * unit_cost`); on an empty shelf it becomes the
+    /// item's default cost. Either way it is remembered as the default cost.
+    pub unit_cost_minor: Option<i64>,
+    pub sale_price_minor: Option<i64>,
+    pub clear_sale_price: bool,
+    pub supplier_id: Option<String>,
+    pub clear_supplier: bool,
+    /// Why, in the owner's words. Required: a figure changed by hand without
+    /// a delivery or a sale must say why, in the audit trail.
+    pub reason: String,
+}
+
+/// The item's position after an owner edit (`0060`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OwnerEditOutcome {
+    pub product_id: String,
+    pub quantity: i64,
+    pub total_cost_minor: Option<i64>,
+    pub effective_cost_minor: i64,
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+    pub sale_price_minor: Option<i64>,
+    pub registered_unit_count: i64,
+}
+
+/// The owner edits one item directly: quantity, wholesale cost, sale price,
+/// merchant (`0060`).
+///
+/// `Sensitive`: `ManageInventory` plus one owner PIN approval, spent inside
+/// the transaction. A seller is refused by the permission before the PIN is
+/// ever asked for. Everything commits together or not at all, and one
+/// `stock_owner_edited` audit row carries the reason and the old/new figures.
+///
+/// A quantity change is an adjustment movement, so the ledger still sums to
+/// the shelf: a surplus is priced at the supplied unit cost or the current
+/// average, a deficit removes cost proportionally and retires the oldest
+/// registered units past the new quantity, exactly as a stock count does.
+/// A cost change with no quantity change revalues the shelf; it writes no
+/// movement (the ledger refuses a zero-quantity row), so the audit row is
+/// its record.
+pub async fn owner_edit_stock(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    product_id: &str,
+    input: &OwnerEditInput,
+) -> Result<OwnerEditOutcome, StockServiceError> {
+    let reason = input.reason.trim();
+    if reason.is_empty() || reason.chars().count() > RECEIPT_NOTE_MAX_CHARS {
+        return Err(StockError::AdjustmentReasonInvalid.into());
+    }
+    if let Some(quantity) = input.quantity {
+        if quantity < 0 {
+            return Err(CostError::NegativeQuantity.into());
+        }
+    }
+    if let Some(unit_cost) = input.unit_cost_minor {
+        if unit_cost < 0 {
+            return Err(CostError::NegativeTotal.into());
+        }
+    }
+    if input.clear_sale_price && input.sale_price_minor.is_some() {
+        return Err(CatalogError::PriceNegative.into());
+    }
+    if let Some(price) = input.sale_price_minor {
+        if price < 0 {
+            return Err(CatalogError::PriceNegative.into());
+        }
+    }
+    if input.clear_supplier && input.supplier_id.is_some() {
+        return Err(StockError::SupplierConflict.into());
+    }
+
+    let (session, approval) = authorize(pool, tokens, Sensitivity::Sensitive).await?;
+    let now = Timestamp::now();
+    let actor = session.user_id();
+
+    let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval).await?;
+
+    ensure_product(&mut tx, product_id).await?;
+    collapse_legacy_in_tx(&mut tx, &actor, product_id, now).await?;
+    let stored = load_position(&mut tx, product_id).await?;
+    let row_existed = stored.is_some();
+    let current = average_position(product_id, stored.as_ref())?;
+    let fields = supplier_repo::product_stock_fields(&mut tx, product_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(StockError::ProductNotFound)?;
+
+    // The merchant the edit names, resolved before anything is written.
+    let new_supplier: Option<Option<supplier_repo::SupplierRecord>> =
+        if input.clear_supplier {
+            Some(None)
+        } else if let Some(id) = &input.supplier_id {
+            let record = supplier_repo::find_supplier_by_id(&mut tx, id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?
+                .ok_or(StockError::SupplierNotFound)?;
+            Some(Some(record))
+        } else {
+            None
+        };
+
+    let target_quantity = input.quantity.unwrap_or(current.on_hand);
+    let delta = target_quantity - current.on_hand;
+    let mut final_total = current.total_cost_minor;
+    let mut position_written = false;
+
+    if delta > 0 {
+        // A surplus is priced at the cost the owner stated, else the shelf's
+        // own average, else the item's remembered default cost. With none of
+        // the three the pieces would enter at an invented value, so refuse.
+        let unit_cost = match input.unit_cost_minor {
+            Some(unit_cost) => unit_cost,
+            None => current
+                .unit_cost_minor()
+                .or(fields.default_cost_minor)
+                .ok_or(StockError::CountUnitCostRequired)?,
+        };
+        let updated = current.receive(delta, unit_cost)?;
+        final_total = updated.total_cost_minor;
+        repo::upsert_position(
+            &mut tx,
+            &repo::StockPosition {
+                product_id: product_id.to_owned(),
+                quantity: target_quantity,
+                total_cost_minor: Some(final_total),
+            },
+            &actor,
+            now.as_millis(),
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+        position_written = true;
+        sales_repo::insert_movement(
+            &mut tx,
+            &MovementRecord {
+                id: uuid::Uuid::now_v7().to_string(),
+                product_id: product_id.to_owned(),
+                kind: "adjustment".to_owned(),
+                quantity_delta: delta,
+                unit_cost_minor: unit_cost,
+                cost_delta_minor: final_total - current.total_cost_minor,
+                occurred_at: now.as_millis(),
+                actor_id: actor.as_str().to_owned(),
+                sale_id: None,
+                sale_line_id: None,
+                fifo_layer_id: None,
+                fifo_received_at: None,
+                reverses_movement_id: None,
+                supplier_name: None,
+                receipt_kind: None,
+                document_id: None,
+                document_ref: None,
+                purchase_date: None,
+                note: None,
+                supplier_id: None,
+                purchase_invoice_id: None,
+            },
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+        shortage_repo::resolve_shortages_for_product(&mut tx, product_id, now.as_millis())
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+    } else if delta < 0 {
+        // The same consumption a stock count uses: proportional cost, and
+        // the oldest registered units past the new quantity are retired.
+        let removal = remove_in_tx(&mut tx, &actor, product_id, -delta, now).await?;
+        for unit_id in &removal.retired_unit_ids {
+            unit_repo::mark_retired_manual(&mut tx, unit_id, reason)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+        }
+        // A stated wholesale cost revalues what remains; without one the
+        // proportional remainder stands.
+        final_total = match input.unit_cost_minor {
+            Some(unit_cost) => target_quantity
+                .checked_mul(unit_cost)
+                .ok_or(CostError::Overflow)?,
+            None => current.total_cost_minor - removal.cost_removed_minor,
+        };
+        if input.unit_cost_minor.is_some() {
+            repo::upsert_position(
+                &mut tx,
+                &repo::StockPosition {
+                    product_id: product_id.to_owned(),
+                    quantity: target_quantity,
+                    total_cost_minor: Some(final_total),
+                },
+                &actor,
+                now.as_millis(),
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        }
+        position_written = true;
+        let quoted = removal
+            .segments
+            .first()
+            .map(|segment| segment.unit_cost_minor)
+            .unwrap_or(0);
+        sales_repo::insert_movement(
+            &mut tx,
+            &MovementRecord {
+                id: uuid::Uuid::now_v7().to_string(),
+                product_id: product_id.to_owned(),
+                kind: "adjustment".to_owned(),
+                quantity_delta: delta,
+                unit_cost_minor: quoted,
+                // The whole cost change, so the ledger still sums to the
+                // shelf even when the remainder was revalued in the same edit.
+                cost_delta_minor: final_total - current.total_cost_minor,
+                occurred_at: now.as_millis(),
+                actor_id: actor.as_str().to_owned(),
+                sale_id: None,
+                sale_line_id: None,
+                fifo_layer_id: None,
+                fifo_received_at: None,
+                reverses_movement_id: None,
+                supplier_name: None,
+                receipt_kind: None,
+                document_id: None,
+                document_ref: None,
+                purchase_date: None,
+                note: None,
+                supplier_id: None,
+                purchase_invoice_id: None,
+            },
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    } else if let Some(unit_cost) = input.unit_cost_minor {
+        // No quantity change: the stated wholesale cost revalues the shelf.
+        // On an empty shelf there is nothing to revalue, so the figure is
+        // remembered as the default cost below instead.
+        if target_quantity > 0 {
+            final_total = target_quantity
+                .checked_mul(unit_cost)
+                .ok_or(CostError::Overflow)?;
+            repo::upsert_position(
+                &mut tx,
+                &repo::StockPosition {
+                    product_id: product_id.to_owned(),
+                    quantity: target_quantity,
+                    total_cost_minor: Some(final_total),
+                },
+                &actor,
+                now.as_millis(),
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+            position_written = true;
+        }
+    }
+
+    // The stated wholesale cost is also the item's remembered default, so a
+    // later surplus on an empty shelf starts from the owner's figure.
+    if let Some(unit_cost) = input.unit_cost_minor {
+        supplier_repo::set_product_default_cost(
+            &mut tx,
+            product_id,
+            Some(unit_cost),
+            &actor.as_str(),
+            now.as_millis(),
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+
+    // Sale price, with its history row in this transaction exactly as
+    // `update_product` writes it — and only when the price actually moved.
+    let old_price = fields.sale_price_minor;
+    let new_price = if input.clear_sale_price {
+        Some(None)
+    } else {
+        input.sale_price_minor.map(Some)
+    };
+    if let Some(new_price) = new_price {
+        if new_price != old_price {
+            supplier_repo::set_product_sale_price(
+                &mut tx,
+                product_id,
+                new_price,
+                &actor.as_str(),
+                now.as_millis(),
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+            let product_uuid = uuid::Uuid::parse_str(product_id)
+                .map_err(|_| StockError::ProductNotFound)?;
+            product_repo::insert_price_history(
+                &mut tx,
+                ProductId::from_uuid(product_uuid),
+                old_price,
+                new_price,
+                actor.clone(),
+                now,
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        }
+    }
+
+    if let Some(supplier) = &new_supplier {
+        supplier_repo::set_product_supplier(
+            &mut tx,
+            product_id,
+            supplier.as_ref().map(|record| record.id.as_str()),
+            &actor.as_str(),
+            now.as_millis(),
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+
+    let (final_supplier_id, final_supplier_name) = match &new_supplier {
+        Some(Some(record)) => (Some(record.id.clone()), Some(record.name.clone())),
+        Some(None) => (None, None),
+        None => (fields.supplier_id.clone(), fields.supplier_name.clone()),
+    };
+    let final_price = new_price.unwrap_or(old_price);
+    let total_cost_minor = if position_written || row_existed {
+        Some(final_total)
+    } else {
+        None
+    };
+
+    audit::append(
+        &mut tx,
+        actor.clone(),
+        audit::event::STOCK_OWNER_EDITED,
+        now,
+        Some(
+            serde_json::json!({
+                "product": product_id,
+                "reason": reason,
+                "approved_by": approved_by.as_ref().map(|id| id.as_str()),
+                "old": {
+                    "quantity": current.on_hand,
+                    "total_cost_minor": if row_existed { Some(current.total_cost_minor) } else { None },
+                    "unit_cost_minor": current.unit_cost_minor(),
+                    "sale_price_minor": old_price,
+                    "supplier_id": fields.supplier_id,
+                },
+                "new": {
+                    "quantity": target_quantity,
+                    "total_cost_minor": total_cost_minor,
+                    "unit_cost_minor": input.unit_cost_minor,
+                    "sale_price_minor": final_price,
+                    "supplier_id": final_supplier_id,
+                },
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+
+    let registered_unit_count = supplier_repo::count_registered_units(&mut tx, product_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+
+    tx.commit()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(OwnerEditOutcome {
+        product_id: product_id.to_owned(),
+        quantity: target_quantity,
+        effective_cost_minor: total_cost_minor.unwrap_or(0),
+        total_cost_minor,
+        supplier_id: final_supplier_id,
+        supplier_name: final_supplier_name,
+        sale_price_minor: final_price,
+        registered_unit_count,
+    })
+}

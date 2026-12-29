@@ -29,6 +29,13 @@ export interface StockPosition {
   /** `null` when the product was never stocked. Not the same as zero. */
   readonly totalCostMinor: number | null;
   readonly effectiveCostMinor: number;
+  /** The item's default merchant (`0060`); `null` when never sourced. */
+  readonly supplierId: string | null;
+  readonly supplierName: string | null;
+  /** `null` means «no price yet» — never `0`. */
+  readonly salePriceMinor: number | null;
+  /** Pieces on hand carrying a registered IMEI — «منهم X برقم» (`0060`). */
+  readonly registeredUnitCount: number;
 }
 
 /** What one movement changed. */
@@ -294,6 +301,8 @@ export interface ReceiveLineInput {
 /** The paperwork typed on one delivery (`0035`). All of it is optional. */
 export interface ReceiptPaperwork {
   readonly supplierName?: string | null;
+  readonly supplierId?: string | null;
+  readonly paidMinor?: number | null;
   /** The supplier's own invoice/reference number. */
   readonly documentRef?: string | null;
   /** The day the goods were bought, `YYYY-MM-DD`. */
@@ -312,6 +321,13 @@ export interface ReceivedDocument {
   readonly documentId: string;
   readonly totalQuantity: number;
   readonly lines: readonly ReceivedLine[];
+  /** The purchase invoice saved with the delivery (`0060`); `null` for opening. */
+  readonly purchaseInvoiceId: string | null;
+  readonly totalMinor: number;
+  readonly paidMinor: number;
+  /** Still owed on this invoice; `0` for opening stock. */
+  readonly balanceMinor: number;
+  readonly supplierId: string | null;
 }
 
 /**
@@ -332,6 +348,8 @@ export async function receiveDocument(
   return invoke<ReceivedDocument>('receive_document', {
     receiptKind,
     supplierName: paperwork.supplierName ?? null,
+    supplierId: paperwork.supplierId ?? null,
+    paidMinor: paperwork.paidMinor ?? null,
     documentRef: paperwork.documentRef ?? null,
     purchaseDate: paperwork.purchaseDate ?? null,
     note: paperwork.note ?? null,
@@ -343,5 +361,134 @@ export async function receiveDocument(
       unitCostMinor: line.unitCostMinor,
       imeis: line.imeis ?? [],
     })),
+  });
+}
+
+/** One merchant on the quick list, with what is owed to them (`0060`). */
+export interface Supplier {
+  readonly id: string;
+  readonly name: string;
+  readonly phone: string | null;
+  readonly note: string | null;
+  readonly invoiceCount: number;
+  readonly totalMinor: number;
+  readonly paidMinor: number;
+  /** Derived in Rust, never stored: `totalMinor - paidMinor`. */
+  readonly balanceMinor: number;
+  /** `YYYY-MM-DD`, or `null` when the merchant has no invoice yet. */
+  readonly lastPurchaseDate: string | null;
+}
+
+/**
+ * The merchant quick list, most recently bought from first (`0060`).
+ * Money figures come back zeroed for an operator who may not see cost.
+ */
+export async function listSuppliers(): Promise<Supplier[]> {
+  return invoke<Supplier[]>('list_suppliers');
+}
+
+/**
+ * Add a merchant to the quick list (`0060`). Idempotent by normalised name:
+ * adding the same merchant again returns the existing row with its balance.
+ */
+export async function createSupplier(
+  name: string,
+  phone?: string | null,
+  note?: string | null
+): Promise<Supplier> {
+  return invoke<Supplier>('create_supplier', {
+    name,
+    phone: phone ?? null,
+    note: note ?? null,
+  });
+}
+
+/** One line of a purchase invoice (`0060`). */
+export interface PurchaseInvoiceLine {
+  readonly productId: string;
+  readonly productName: string;
+  readonly quantity: number;
+  readonly unitCostMinor: number;
+  readonly lineTotalMinor: number;
+}
+
+/** One purchase invoice with its lines (`0060`). */
+export interface PurchaseInvoice {
+  readonly id: string;
+  readonly supplierId: string | null;
+  readonly supplierName: string | null;
+  readonly documentRef: string | null;
+  /** `YYYY-MM-DD` as typed on the supplier's paper, or `null`. */
+  readonly purchaseDate: string | null;
+  readonly totalMinor: number;
+  readonly paidMinor: number;
+  /** Derived in Rust, never stored: `totalMinor - paidMinor`. */
+  readonly balanceMinor: number;
+  readonly note: string | null;
+  readonly createdAt: number;
+  readonly lineCount: number;
+  readonly totalQuantity: number;
+  readonly lines: readonly PurchaseInvoiceLine[];
+}
+
+/**
+ * Purchase invoices, newest first, each with its lines (`0060`).
+ * Money figures come back zeroed for an operator who may not see cost.
+ */
+export async function listPurchaseInvoices(limit = 100): Promise<PurchaseInvoice[]> {
+  return invoke<PurchaseInvoice[]>('list_purchase_invoices', { limit });
+}
+
+/**
+ * What the owner is changing about one item (`0060`). Absent means «leave
+ * it». Clearing is an explicit flag: `salePriceMinor: 0` is «free»,
+ * `clearSalePrice: true` is «no price yet». `reason` is required.
+ *
+ * `unitCostMinor` with a quantity increase prices only the added pieces;
+ * with no quantity change it revalues the whole shelf; on an empty shelf it
+ * becomes the item's default cost.
+ */
+export interface OwnerEditStockInput {
+  readonly quantity?: number | null;
+  readonly unitCostMinor?: number | null;
+  readonly salePriceMinor?: number | null;
+  readonly clearSalePrice?: boolean;
+  readonly supplierId?: string | null;
+  readonly clearSupplier?: boolean;
+  readonly reason: string;
+}
+
+/** The item's position after an owner edit (`0060`). */
+export interface OwnerEditStockOutcome {
+  readonly productId: string;
+  readonly quantity: number;
+  readonly totalCostMinor: number | null;
+  readonly effectiveCostMinor: number;
+  readonly supplierId: string | null;
+  readonly supplierName: string | null;
+  readonly salePriceMinor: number | null;
+  readonly registeredUnitCount: number;
+}
+
+/**
+ * The owner edits one item directly (`0060`): quantity, wholesale cost, sale
+ * price, merchant. Sensitive — collect one owner PIN approval first, exactly
+ * as `receiveOpeningStock` does. A seller is refused (`PERMISSION_DENIED`).
+ */
+export async function ownerEditStock(
+  productId: string,
+  edit: OwnerEditStockInput
+): Promise<OwnerEditStockOutcome> {
+  return invoke<OwnerEditStockOutcome>('owner_edit_stock', {
+    productId,
+    edit: {
+      quantity: edit.quantity ?? null,
+      unitCostMinor: edit.unitCostMinor ?? null,
+      salePriceMinor: edit.salePriceMinor ?? null,
+      clearSalePrice: edit.clearSalePrice ?? false,
+      supplierId: edit.supplierId ?? null,
+      clearSupplier: edit.clearSupplier ?? false,
+      reason: edit.reason,
+    },
   });
 }

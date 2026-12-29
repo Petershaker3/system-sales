@@ -12,10 +12,19 @@
 // The status filter is deliberately one-of-two rather than a combined list: an
 // operator should never see an archived product sitting next to a sellable one.
 
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 
 import * as api from '../api/catalog';
-import { listAllProductUnits } from '../api/inventory';
+import {
+  getPosition,
+  listAllProductUnits,
+  ownerEditStock,
+  type StockPosition,
+  type Supplier,
+} from '../api/inventory';
+import { posCatalog } from '../api/pos';
+import { withOwnerApproval } from '../shell/approval';
+import SupplierPicker from '../screens/store/SupplierPicker.vue';
 import { listCategories } from '../api/categories';
 import type { CategoryEntry } from '../api/categories';
 import { describeError } from '../api/errors';
@@ -31,14 +40,22 @@ import { digitsOf, filterProducts } from '../screens/store/catalog-search';
 import CameraScanButton from '../ui/CameraScanButton.vue';
 import Modal from '../ui/Modal.vue';
 import { toast } from '../ui/toast';
-import { money, moneyInputValue, moneyUnitWord } from '../ui/format';
+import { money, moneyInputValue, moneyUnitWord, num, parseCount, parseMoney } from '../ui/format';
 import Icon from '../ui/Icon.vue';
 import type { IconName } from '../ui/icons';
 import type { ScanReading } from '../ui/scan';
 import { asIconName } from '../screens/pos/icons';
 
+const props = defineProps<{
+  /** A product another tab asked to edit (the phones shelf's «تعديل»). */
+  openEditId?: string | null;
+  openEditNonce?: number;
+}>();
+
 const emit = defineEmits<{
   'print-label': [productId: string];
+  /** An edit was saved; the figures above the tabs changed with it. */
+  changed: [];
   /**
    * «+ مخزون»: receive more of THIS product.
    *
@@ -83,6 +100,35 @@ const formBarcode = ref('');
 const formPriceMinor = ref('');
 /** The chosen category's id, or '' for none (ADR-018 §1). */
 const formCategory = ref('');
+
+/** Quantity on hand by product, from the sales catalogue — one read, no N+1. */
+const onHandById = ref<ReadonlyMap<string, number>>(new Map());
+/** «ترتيب الأصناف»: by name, by quantity on the shelf, or by sale price. */
+const sortBy = ref<'name' | 'quantity' | 'price'>('name');
+
+/**
+ * The owner-edit half of the modal (`0060`): quantity, wholesale unit cost and
+ * merchant, read from the position when the modal opens. `position` is null
+ * when the cost read was refused (a fresh password is owed) — then those
+ * fields stay shut and only the descriptive edit can save.
+ */
+const position = ref<StockPosition | null>(null);
+const positionProblem = ref('');
+const formQuantity = ref('');
+const formUnitCost = ref('');
+const formSupplierId = ref<string | null>(null);
+const formSupplier = ref<Supplier | null>(null);
+const formReason = ref('');
+/** The sale price as the modal opened, so clearing it is a visible change. */
+const originalPriceMinor = ref<number | null>(null);
+
+/** Wholesale cost of one piece: the position's total spread over its pieces. */
+const positionUnitCostMinor = computed<number | null>(() => {
+  const pos = position.value;
+  if (pos === null) return null;
+  if (pos.quantity > 0) return Math.ceil((pos.totalCostMinor ?? 0) / pos.quantity);
+  return pos.totalCostMinor;
+});
 
 /** The live categories, managed from the settings. */
 const categories = ref<CategoryEntry[]>([]);
@@ -150,12 +196,15 @@ function statusLabel(status: ProductStatus): string {
 async function load(): Promise<void> {
   busy.value = true;
   try {
-    const [loadedProducts, loadedImages, units] = await Promise.all([
+    const [loadedProducts, loadedImages, units, catalog] = await Promise.all([
       api.listProducts(filter.value),
       listProductImages(),
       // A session without the inventory read still searches by name and code.
       listAllProductUnits().catch(() => []),
+      // Quantities for the rows, in the same one read the shelf uses.
+      posCatalog().catch(() => null),
     ]);
+    onHandById.value = new Map((catalog?.products ?? []).map((each) => [each.id, each.onHand]));
     products.value = loadedProducts;
     images.value = loadedImages;
     const byProduct = new Map<string, string[]>();
@@ -167,6 +216,7 @@ async function load(): Promise<void> {
     }
     serialsByProduct.value = byProduct;
     error.value = '';
+    maybeOpenRequestedEdit();
   } catch (err) {
     error.value = describeError(err);
   } finally {
@@ -239,7 +289,24 @@ function resetForm(): void {
   formBarcode.value = '';
   formPriceMinor.value = '';
   formCategory.value = '';
+  position.value = null;
+  positionProblem.value = '';
+  formQuantity.value = '';
+  formUnitCost.value = '';
+  formSupplierId.value = null;
+  formSupplier.value = null;
+  formReason.value = '';
+  originalPriceMinor.value = null;
 }
+
+/** The shelf asked for this product's edit; open it once the list is here. */
+function maybeOpenRequestedEdit(): void {
+  const id = props.openEditId;
+  if (!id || editingId.value === id) return;
+  const product = products.value.find((each) => each.id === id && each.status === 'active');
+  if (product !== undefined) startEdit(product);
+}
+watch(() => props.openEditNonce, maybeOpenRequestedEdit);
 
 function startEdit(product: Product): void {
   editingId.value = product.id;
@@ -251,6 +318,38 @@ function startEdit(product: Product): void {
   formPriceMinor.value =
     product.salePriceMinor === null ? '' : moneyInputValue(product.salePriceMinor);
   formCategory.value = product.categoryId ?? '';
+  position.value = null;
+  positionProblem.value = '';
+  formQuantity.value = '';
+  formUnitCost.value = '';
+  formSupplierId.value = null;
+  formSupplier.value = null;
+  formReason.value = '';
+  originalPriceMinor.value = product.salePriceMinor;
+  void loadPosition(product.id);
+}
+
+/**
+ * Read quantity, wholesale cost and merchant for the edit (`0060`). The cost
+ * read can be refused (fresh password owed); that shuts the stock fields, it
+ * does not shut the whole edit.
+ */
+async function loadPosition(productId: string): Promise<void> {
+  try {
+    const pos = await getPosition(productId);
+    if (editingId.value !== productId) return;
+    position.value = pos;
+    formQuantity.value = String(pos.quantity);
+    const unitCost = positionUnitCostMinor.value;
+    formUnitCost.value = unitCost === null ? '' : moneyInputValue(unitCost);
+    formSupplierId.value = pos.supplierId;
+    if (pos.salePriceMinor !== null && formPriceMinor.value === '') {
+      formPriceMinor.value = moneyInputValue(pos.salePriceMinor);
+    }
+  } catch (err) {
+    if (editingId.value !== productId) return;
+    positionProblem.value = describeError(err);
+  }
 }
 
 async function generateEditShopCode(): Promise<void> {
@@ -263,28 +362,88 @@ async function generateEditShopCode(): Promise<void> {
 }
 
 async function submit(): Promise<void> {
-  busy.value = true;
-  try {
-    const price = parsePrice();
-    if (price === null && formPriceMinor.value.trim() !== '') {
-      error.value = 'السعر المدخل غير صالح.';
+  // The form edits an existing product only. Adding one is «صنف جديد»
+  // (ADR-018 §3), which knows the category kind and the shop code.
+  if (editingId.value === null) return;
+  const productId = editingId.value;
+  const price = parsePrice();
+  if (price === null && formPriceMinor.value.trim() !== '') {
+    error.value = 'السعر المدخل غير صالح.';
+    return;
+  }
+
+  // What the owner-edit half (`0060`) would change. Only a real change spends
+  // the owner's PIN; renaming an item stays routine.
+  const pos = position.value;
+  const priceCleared = originalPriceMinor.value !== null && price === null;
+  let quantity: number | null = null;
+  let unitCostMinor: number | null = null;
+  let quantityChanged = false;
+  let costChanged = false;
+  let supplierChanged = false;
+  if (pos !== null) {
+    quantity = parseCount(formQuantity.value);
+    if (quantity === null) {
+      error.value = 'الكمية لازم تكون عدد صحيح (صفر أو أكتر).';
       return;
     }
+    unitCostMinor = formUnitCost.value.trim() === '' ? null : parseMoney(formUnitCost.value);
+    if (formUnitCost.value.trim() !== '' && unitCostMinor === null) {
+      error.value = 'سعر الجملة مش رقم صحيح.';
+      return;
+    }
+    quantityChanged = quantity !== pos.quantity;
+    costChanged = unitCostMinor !== null && unitCostMinor !== positionUnitCostMinor.value;
+    supplierChanged = formSupplierId.value !== pos.supplierId;
+    if (
+      (quantityChanged || costChanged || supplierChanged || priceCleared) &&
+      formReason.value.trim() === ''
+    ) {
+      error.value = 'اكتب سبب التعديل: تغيير الكمية أو سعر الجملة أو التاجر لازم له سبب.';
+      return;
+    }
+  }
+  if (priceCleared && pos === null) {
+    error.value = 'مسح سعر البيع محتاج قراءة المخزون الأول — جدّد كلمة السر وحاول تاني.';
+    return;
+  }
+  const stockEdit =
+    pos !== null && (quantityChanged || costChanged || supplierChanged || priceCleared);
 
-    // The form edits an existing product only. Adding one is «صنف جديد»
-    // (ADR-018 §3), which knows the category kind and the shop code.
-    if (editingId.value === null) return;
-    const updated = await api.updateProduct(editingId.value, {
+  busy.value = true;
+  try {
+    if (stockEdit) {
+      // Sensitive: one owner PIN, collected exactly as opening stock does.
+      // It runs first — backing out of the PIN saves nothing at all, rather
+      // than half an edit with the name changed and the quantity not.
+      const outcome = await withOwnerApproval(
+        () =>
+          ownerEditStock(productId, {
+            quantity: quantityChanged ? quantity : null,
+            unitCostMinor: costChanged ? unitCostMinor : null,
+            salePriceMinor: price,
+            clearSalePrice: price === null,
+            supplierId: supplierChanged ? formSupplierId.value : null,
+            clearSupplier: supplierChanged && formSupplierId.value === null,
+            reason: formReason.value.trim(),
+          }),
+        `تعديل مخزون «${formName.value}»`
+      );
+      if (outcome.status === 'cancelled') return;
+    }
+    const updated = await api.updateProduct(productId, {
       name: formName.value,
       disposition: formDisposition.value,
       barcode: formBarcode.value.trim() === '' ? null : formBarcode.value.trim(),
-      salePriceMinor: price,
+      // The owner edit already wrote the price when it ran.
+      ...(stockEdit ? {} : { salePriceMinor: price }),
     });
     const chosen = formCategory.value === '' ? null : formCategory.value;
     if (updated.categoryId !== chosen) await api.setProductCategory(updated.id, chosen);
     error.value = '';
     resetForm();
     toast(`اتحفظ تعديل «${updated.name}»`, 'ok');
+    emit('changed');
     await load();
   } catch (err) {
     error.value = describeError(err);
@@ -313,9 +472,26 @@ async function toggleArchive(product: Product): Promise<void> {
  * البحث محلي عشان يبان فورًا مع كل حرف؛ 「Enter」 بس هو اللي بيروح للسيرفر
  * (باركود صنف مش في القائمة الحالية، أو صنف مؤرشف).
  */
-const shownProducts = computed(() =>
-  filterProducts(products.value, search.value, serialsByProduct.value)
-);
+const shownProducts = computed(() => {
+  const filtered = filterProducts(products.value, search.value, serialsByProduct.value);
+  const sorted = [...filtered];
+  if (sortBy.value === 'quantity') {
+    sorted.sort(
+      (a, b) =>
+        (onHandById.value.get(b.id) ?? 0) - (onHandById.value.get(a.id) ?? 0) ||
+        a.name.localeCompare(b.name, 'ar')
+    );
+  } else if (sortBy.value === 'price') {
+    sorted.sort(
+      (a, b) =>
+        (b.salePriceMinor ?? -1) - (a.salePriceMinor ?? -1) ||
+        a.name.localeCompare(b.name, 'ar')
+    );
+  } else {
+    sorted.sort((a, b) => a.name.localeCompare(b.name, 'ar'));
+  }
+  return sorted;
+});
 
 /**
  * Enter: لو مفيش نتيجة محلية، اسأل السيرفر عن باركود مطابق بالظبط.
@@ -407,6 +583,14 @@ onMounted(() => {
       <CameraScanButton :compact="true" data-catalog-search-scan @scan="onSearchScan" />
       <button type="submit" :disabled="busy" data-catalog-search-go>بحث</button>
       <button type="button" data-catalog-search-clear @click="clearSearch">مسح</button>
+      <label class="sort-label" title="ترتيب قائمة الأصناف">
+        ترتيب:
+        <select v-model="sortBy" data-catalog-sort aria-label="ترتيب الأصناف">
+          <option value="name">بالاسم</option>
+          <option value="quantity">بالكمية</option>
+          <option value="price">بسعر البيع</option>
+        </select>
+      </label>
     </form>
     <p v-if="search.trim() !== ''" class="hint" data-catalog-search-count>
       {{ shownProducts.length === 0 ? 'مفيش نتايج مطابقة.' : `${shownProducts.length} من ${products.length}` }}
@@ -415,7 +599,7 @@ onMounted(() => {
     <!-- التعديل في نافذة: الفورم كان بيتفتح فوق الجدول وبرّه الشاشة، فكان بيبان
          كأن زر «تعديل» مش شغّال. -->
     <p v-if="editingId === null" class="hint">
-      الإضافة من «صنف جديد» فوق. ودوس «تعديل» على أي صنف عشان تغيّر اسمه أو سعره أو تصنيفه.
+      الإضافة من «صنف جديد» أو «استلام فاتورة». ودوس «تعديل» على أي صنف عشان تغيّر كميته أو سعر جملته أو تاجره أو سعر بيعه.
     </p>
 
     <Modal
@@ -430,6 +614,54 @@ onMounted(() => {
           <span>الاسم</span>
           <input v-model="formName" required autocomplete="off" data-autofocus data-edit-name />
         </label>
+
+        <!-- الكمية وسعر الجملة والتاجر: تعديل المالك، بموافقة PIN وسبب -->
+        <fieldset class="field choice-field stock-edit" data-edit-stock>
+          <legend>
+            المخزون
+            <span title="الكمية هي الرقم المعتمد في المخزن. تغييرها أو سعر الجملة أو التاجر بيحتاج موافقة المالك بالـPIN وسبب مكتوب.">ⓘ</span>
+          </legend>
+          <template v-if="position !== null">
+            <p class="hint" data-edit-position>
+              الكمية دلوقتي: <b class="num">{{ num(position.quantity) }}</b> قطعة
+              <template v-if="position.registeredUnitCount > 0">
+                · منهم <b class="num">{{ num(position.registeredUnitCount) }}</b> برقم IMEI
+              </template>
+            </p>
+            <div class="stock-grid">
+              <label class="field">
+                <span>الكمية</span>
+                <input v-model="formQuantity" inputmode="numeric" autocomplete="off" data-edit-quantity />
+              </label>
+              <label class="field">
+                <span>سعر الجملة للوحدة — {{ moneyUnitWord() }}</span>
+                <input v-model="formUnitCost" inputmode="decimal" autocomplete="off" data-edit-unit-cost />
+              </label>
+            </div>
+            <div class="field">
+              <span>التاجر</span>
+              <SupplierPicker
+                :model-value="formSupplierId"
+                @update:model-value="formSupplierId = $event"
+                @change="formSupplier = $event"
+              />
+            </div>
+            <label class="field">
+              <span>سبب التعديل (إجباري لو غيّرت الكمية أو سعر الجملة أو التاجر)</span>
+              <input
+                v-model="formReason"
+                autocomplete="off"
+                placeholder="مثال: فرق جرد / تصحيح سعر شراء"
+                data-edit-reason
+              />
+            </label>
+          </template>
+          <p v-else-if="positionProblem !== ''" class="hint" data-edit-position-problem>
+            الكمية وسعر الجملة والتاجر مش ظاهرين: {{ positionProblem }}
+          </p>
+          <p v-else class="hint">بنقرأ الكمية وسعر الجملة…</p>
+        </fieldset>
+
 
         <fieldset class="field choice-field" data-edit-disposition>
           <legend>النوع</legend>
@@ -556,6 +788,9 @@ onMounted(() => {
               {{ dispositionLabel(product.disposition) }} · {{ categoryLabel(product) }} ·
               {{ priceLabel(product) }} · {{ statusLabel(product.status) }}
             </span>
+            <span class="hint qty-line" :data-product-qty="product.id">
+              الكمية: <b class="num">{{ num(onHandById.get(product.id) ?? 0) }}</b> قطعة
+            </span>
             <span v-if="product.barcode" class="hint">{{ product.barcode }}</span>
           </div>
         </div>
@@ -656,6 +891,43 @@ onMounted(() => {
   display: flex;
   flex-wrap: wrap;
   gap: var(--space-2, 0.5rem);
+}
+.sort-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.85rem;
+  font-weight: 600;
+  color: var(--text-2);
+  white-space: nowrap;
+}
+.sort-label select {
+  min-height: 36px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-s);
+  background: var(--surface);
+  color: var(--text);
+  font: inherit;
+}
+.qty-line b {
+  color: var(--text);
+}
+.stock-edit {
+  display: grid;
+  gap: 10px;
+  margin-top: 6px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--r-m);
+}
+.stock-edit legend {
+  padding: 0 6px;
+  font-weight: 700;
+}
+.stock-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 10px;
 }
 .choice-row button[aria-pressed="true"] {
   outline: 2px solid currentColor;

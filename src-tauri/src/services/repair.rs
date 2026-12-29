@@ -208,6 +208,8 @@ pub async fn issue_repair_part(
         reverses_movement_id: None, supplier_name: None, receipt_kind: None,
         document_id: None, document_ref: None, purchase_date: None,
         note: None,
+        supplier_id: None,
+        purchase_invoice_id: None,
     }).await.map_err(|_| DomainError::StorageUnavailable)?;
     repair_repo::insert_repair_part_issue(&mut tx, &issue_id, rid.as_str(), product_id,
         &movement_id, cost, &actor.as_str(), now.as_millis()).await

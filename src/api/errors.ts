@@ -216,6 +216,11 @@ export const ErrorCode = {
   // اسم المورد على الاستلام (D1)
   SUPPLIER_NAME_REQUIRED: 'SUPPLIER_NAME_REQUIRED',
   SUPPLIER_NAME_TOO_LONG: 'SUPPLIER_NAME_TOO_LONG',
+  // قائمة التجار وفواتير الشراء (0060)
+  SUPPLIER_NOT_FOUND: 'SUPPLIER_NOT_FOUND',
+  SUPPLIER_CONFLICT: 'SUPPLIER_CONFLICT',
+  SUPPLIER_CONTACT_INVALID: 'SUPPLIER_CONTACT_INVALID',
+  PURCHASE_PAID_INVALID: 'PURCHASE_PAID_INVALID',
   CUSTOMER_CONTACT_INVALID: 'CUSTOMER_CONTACT_INVALID',
   CUSTOMER_NOT_FOUND: 'CUSTOMER_NOT_FOUND',
   CUSTOMER_IS_ARCHIVED: 'CUSTOMER_IS_ARCHIVED',
@@ -312,6 +317,14 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'اسم المورد لازم يكون مكتوب فعلًا. سيبه فاضي لو مش عارف المورد.',
   [ErrorCode.SUPPLIER_NAME_TOO_LONG]:
     'اسم المورد طويل جدًا. اختصره.',
+  [ErrorCode.SUPPLIER_NOT_FOUND]:
+    'التاجر ده مش موجود في القائمة. اختار تاجر تاني أو اكتب اسمه.',
+  [ErrorCode.SUPPLIER_CONFLICT]:
+    'التاجر المختار من القائمة مش هو الاسم المكتوب. اختار واحد منهم بس.',
+  [ErrorCode.SUPPLIER_CONTACT_INVALID]:
+    'رقم تليفون التاجر أو ملاحظته طويل زيادة عن اللزوم.',
+  [ErrorCode.PURCHASE_PAID_INVALID]:
+    'المدفوع من فاتورة الشراء لازم يكون من صفر لحد إجمالي الفاتورة، ورصيد أول المدة مفيهوش مدفوع.',
   [ErrorCode.INVALID_CREDENTIALS]: 'بيانات الدخول غير صحيحة',
   [ErrorCode.ACCOUNT_TEMPORARILY_LOCKED]:
     'الحساب مقفل مؤقتًا بسبب محاولات دخول فاشلة. حاول مرة أخرى بعد قليل.',

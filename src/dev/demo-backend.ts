@@ -49,6 +49,8 @@ interface DemoProduct {
   variantOrder?: number | null;
   onHand: number;
   totalCostMinor: number;
+  /** The item's default merchant (`0060`); absent until first sourced. */
+  supplierId?: string | null;
   soldRecently: number;
   status: 'active' | 'archived';
 }
@@ -484,6 +486,87 @@ for (const seeded of products) {
   seedHandset('A16', '357333333333338', 'أبيض', 7_900, 21);
   seedHandset('iPhone 16', '357444444444441', 'أسود', 41_000, 12, { grade: 'B', battery: 88 });
 }
+// Merchants and their purchase invoices (`0060`): the quick list the receiving
+// wizard picks from, with one invoice partly paid so «الباقي على المحل» is a
+// real number on first open, not an empty state.
+interface DemoSupplier {
+  id: string;
+  name: string;
+  phone: string | null;
+  note: string | null;
+  createdAt: number;
+}
+interface DemoPurchaseInvoiceLine {
+  productId: string;
+  productName: string;
+  quantity: number;
+  unitCostMinor: number;
+  lineTotalMinor: number;
+}
+interface DemoPurchaseInvoice {
+  id: string;
+  supplierId: string | null;
+  documentRef: string | null;
+  purchaseDate: string | null;
+  totalMinor: number;
+  paidMinor: number;
+  note: string | null;
+  createdAt: number;
+  lines: DemoPurchaseInvoiceLine[];
+}
+const suppliers: DemoSupplier[] = [
+  { id: 'sup-mahmoud', name: 'الحاج محمود — توكيل سامسونج', phone: '01001234567', note: null, createdAt: now() - 30 * 86_400_000 },
+  { id: 'sup-nour', name: 'شركة النور للإكسسوارات', phone: '01112345678', note: null, createdAt: now() - 25 * 86_400_000 },
+  { id: 'sup-eltawheed', name: 'التوحيد للموبايلات', phone: null, note: 'بيسلّم الخميس', createdAt: now() - 12 * 86_400_000 },
+];
+const purchaseInvoices: DemoPurchaseInvoice[] = [];
+{
+  const byName = (needle: string) => products.find((x) => x.name.includes(needle));
+  const seedInvoice = (
+    supplierId: string,
+    documentRef: string,
+    purchaseDate: string,
+    daysAgo: number,
+    paidEgp: number,
+    lines: readonly { needle: string; quantity: number; unitCostEgp: number }[],
+  ): void => {
+    const built: DemoPurchaseInvoiceLine[] = [];
+    for (const line of lines) {
+      const product = byName(line.needle);
+      if (!product) continue;
+      product.supplierId = supplierId;
+      built.push({
+        productId: product.id,
+        productName: product.name,
+        quantity: line.quantity,
+        unitCostMinor: line.unitCostEgp * 100,
+        lineTotalMinor: line.quantity * line.unitCostEgp * 100,
+      });
+    }
+    if (built.length === 0) return;
+    purchaseInvoices.push({
+      id: newId('pinv'),
+      supplierId,
+      documentRef,
+      purchaseDate,
+      totalMinor: built.reduce((sum, line) => sum + line.lineTotalMinor, 0),
+      paidMinor: paidEgp * 100,
+      note: null,
+      createdAt: now() - daysAgo * 86_400_000,
+      lines: built,
+    });
+  };
+  // Partly paid: 10 chargers + 20 cables, half the money still owed.
+  seedInvoice('sup-nour', '442', '2026-12-20', 9, 1_700, [
+    { needle: 'شاحن سامسونج 25', quantity: 10, unitCostEgp: 245 },
+    { needle: 'كابل تايب سي', quantity: 20, unitCostEgp: 55 },
+  ]);
+  // Paid in full: two Galaxy A16 handsets.
+  seedInvoice('sup-mahmoud', 'INV-9001', '2026-12-24', 5, 15_600, [
+    { needle: 'Galaxy A16', quantity: 2, unitCostEgp: 7_800 },
+  ]);
+}
+
 function demoNormalizeImei(raw: string): string {
   return raw
     .trim()
@@ -1957,6 +2040,59 @@ const parsePaidFrom = (raw: string): 'drawer' | 'outside' => {
   return fail('EXPENSE_PAID_FROM_INVALID');
 };
 const findProduct = (id: string) => products.find((x) => x.id === id) ?? fail('NO_PRODUCT_WITH_THIS_ID');
+
+/** A merchant with his invoice totals (`0060`); balance is derived, never stored. */
+const supplierDto = (supplier: DemoSupplier) => {
+  const mine = purchaseInvoices.filter((invoice) => invoice.supplierId === supplier.id);
+  const totalMinor = mine.reduce((sum, invoice) => sum + invoice.totalMinor, 0);
+  const paidMinor = mine.reduce((sum, invoice) => sum + invoice.paidMinor, 0);
+  const dates = mine
+    .map((invoice) => invoice.purchaseDate)
+    .filter((date): date is string => date !== null)
+    .sort();
+  return {
+    id: supplier.id,
+    name: supplier.name,
+    phone: supplier.phone,
+    note: supplier.note,
+    invoiceCount: mine.length,
+    totalMinor,
+    paidMinor,
+    balanceMinor: totalMinor - paidMinor,
+    lastPurchaseDate: dates[dates.length - 1] ?? null,
+  };
+};
+const normalizeSupplierName = (name: string): string =>
+  name.trim().split(/\s+/).join(' ').toLocaleLowerCase('ar');
+/** Pieces on hand carrying a registered IMEI — «منهم X برقم» (`0060`). */
+const registeredUnitCount = (productId: string): number =>
+  productUnits.filter((unit) => unit.productId === productId && unit.status === 'in_stock').length;
+/** A product's position in the shape `get_position` answers (`0060`). */
+const positionDto = (x: DemoProduct) => ({
+  productId: x.id,
+  quantity: x.onHand,
+  totalCostMinor: x.totalCostMinor,
+  effectiveCostMinor: x.totalCostMinor,
+  supplierId: x.supplierId ?? null,
+  supplierName: suppliers.find((supplier) => supplier.id === x.supplierId)?.name ?? null,
+  salePriceMinor: x.salePriceMinor,
+  registeredUnitCount: registeredUnitCount(x.id),
+});
+const purchaseInvoiceDto = (invoice: DemoPurchaseInvoice) => ({
+  id: invoice.id,
+  supplierId: invoice.supplierId,
+  supplierName: suppliers.find((supplier) => supplier.id === invoice.supplierId)?.name ?? null,
+  documentRef: invoice.documentRef,
+  purchaseDate: invoice.purchaseDate,
+  totalMinor: invoice.totalMinor,
+  paidMinor: invoice.paidMinor,
+  balanceMinor: invoice.totalMinor - invoice.paidMinor,
+  note: invoice.note,
+  createdAt: invoice.createdAt,
+  lineCount: invoice.lines.length,
+  totalQuantity: invoice.lines.reduce((sum, line) => sum + line.quantity, 0),
+  lines: invoice.lines.map((line) => ({ ...line })),
+});
 
 /** `YYYY-MM-DD`, and a day that exists — «2026-02-31» must not pass (`0035`). */
 function demoCalendarDay(raw: string): boolean {
@@ -4097,8 +4233,89 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   get_position: (args) => {
     requireManager(true);
+    return positionDto(findProduct(str(args, 'productId')));
+  },
+  list_suppliers: () => {
+    requireManager();
+    return [...suppliers]
+      .map(supplierDto)
+      .sort((a, b) => (b.lastPurchaseDate ?? '').localeCompare(a.lastPurchaseDate ?? ''));
+  },
+  create_supplier: (args) => {
+    requireManager();
+    const name = str(args, 'name').trim().split(/\s+/).join(' ');
+    if (name === '') fail('SUPPLIER_NAME_REQUIRED');
+    if (name.length > 120) fail('SUPPLIER_NAME_TOO_LONG');
+    const phone = str(args, 'phone').trim() || null;
+    const note = str(args, 'note').trim() || null;
+    // Idempotent by normalised name, as Rust is: the same merchant typed again
+    // is the same merchant, with his balance.
+    const existing = suppliers.find(
+      (supplier) => normalizeSupplierName(supplier.name) === normalizeSupplierName(name),
+    );
+    if (existing) {
+      if (phone !== null) existing.phone = phone;
+      if (note !== null) existing.note = note;
+      return supplierDto(existing);
+    }
+    const supplier: DemoSupplier = { id: newId('sup'), name, phone, note, createdAt: now() };
+    suppliers.push(supplier);
+    return supplierDto(supplier);
+  },
+  list_purchase_invoices: (args) => {
+    requireManager();
+    const requested = numArg(args, 'limit');
+    const limit = Number.isFinite(requested) && requested > 0 ? Math.min(Math.trunc(requested), 500) : 100;
+    return [...purchaseInvoices]
+      .sort((a, b) => b.createdAt - a.createdAt)
+      .slice(0, limit)
+      .map(purchaseInvoiceDto);
+  },
+  owner_edit_stock: (args) => {
+    requireManager();
+    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
     const x = findProduct(str(args, 'productId'));
-    return { productId: x.id, quantity: x.onHand, totalCostMinor: x.totalCostMinor, effectiveCostMinor: x.totalCostMinor };
+    const edit = ((args ?? {})['edit'] ?? {}) as Record<string, unknown>;
+    const reason = typeof edit['reason'] === 'string' ? edit['reason'].trim() : '';
+    if (reason === '') fail('STOCK_ADJUSTMENT_REASON_INVALID');
+    const quantity =
+      typeof edit['quantity'] === 'number' ? edit['quantity'] : null;
+    const unitCostMinor =
+      typeof edit['unitCostMinor'] === 'number' ? edit['unitCostMinor'] : null;
+    if (quantity !== null && (!Number.isInteger(quantity) || quantity < 0)) {
+      fail('RECEIPT_QUANTITY_INVALID');
+    }
+    if (unitCostMinor !== null && (!Number.isInteger(unitCostMinor) || unitCostMinor < 0)) {
+      fail('COST_NEGATIVE_TOTAL');
+    }
+    const supplierId = typeof edit['supplierId'] === 'string' ? edit['supplierId'] : null;
+    if (supplierId !== null && !suppliers.some((supplier) => supplier.id === supplierId)) {
+      fail('SUPPLIER_NOT_FOUND');
+    }
+    approvedOnce = false;
+    const oldQuantity = x.onHand;
+    const newQuantity = quantity ?? oldQuantity;
+    if (unitCostMinor !== null) {
+      // Added pieces are priced at the typed cost; anything else revalues the
+      // shelf that remains (an empty shelf keeps it as the default cost).
+      x.totalCostMinor =
+        newQuantity > oldQuantity
+          ? x.totalCostMinor + (newQuantity - oldQuantity) * unitCostMinor
+          : newQuantity === 0
+            ? unitCostMinor
+            : newQuantity * unitCostMinor;
+    } else if (newQuantity !== oldQuantity) {
+      x.totalCostMinor =
+        oldQuantity > 0
+          ? Math.ceil((x.totalCostMinor * newQuantity) / oldQuantity)
+          : 0;
+    }
+    x.onHand = newQuantity;
+    if (edit['clearSalePrice'] === true) x.salePriceMinor = null;
+    else if (typeof edit['salePriceMinor'] === 'number') x.salePriceMinor = edit['salePriceMinor'];
+    if (edit['clearSupplier'] === true) x.supplierId = null;
+    else if (supplierId !== null) x.supplierId = supplierId;
+    return positionDto(x);
   },
   receive_stock: (args) => {
     requireManager();
@@ -4142,7 +4359,16 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const kind = str(args, 'receiptKind') === 'opening' ? 'opening' : 'supplier';
     if (kind === 'opening' && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
 
-    const supplierName = str(args, 'supplierName').trim();
+    const supplierId = str(args, 'supplierId').trim() || null;
+    const supplier =
+      supplierId === null
+        ? null
+        : (suppliers.find((each) => each.id === supplierId) ?? fail('SUPPLIER_NOT_FOUND'));
+    const paidMinor = typeof args?.['paidMinor'] === 'number' ? args['paidMinor'] : null;
+    if (paidMinor !== null && (!Number.isInteger(paidMinor) || paidMinor < 0)) {
+      fail('PURCHASE_PAID_INVALID');
+    }
+    const supplierName = str(args, 'supplierName').trim() || supplier?.name || '';
     const documentRef = typeof args?.['documentRef'] === 'string' ? (args['documentRef'] as string).trim() : '';
     const purchaseDate = typeof args?.['purchaseDate'] === 'string' ? (args['purchaseDate'] as string).trim() : '';
     const note = typeof args?.['note'] === 'string' ? (args['note'] as string).trim() : '';
@@ -4151,7 +4377,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (purchaseDate !== '' && !demoCalendarDay(purchaseDate)) fail('RECEIPT_DATE_INVALID');
     // Opening stock is not a purchase: there is no supplier, no invoice and no
     // purchase day to claim (`0035`).
-    if (kind === 'opening' && (supplierName !== '' || documentRef !== '' || purchaseDate !== '')) {
+    if (
+      kind === 'opening' &&
+      (supplierName !== '' || supplierId !== null || paidMinor !== null || documentRef !== '' || purchaseDate !== '')
+    ) {
       fail('RECEIPT_OPENING_HAS_SUPPLIER');
     }
 
@@ -4195,11 +4424,15 @@ const handlers: Record<string, (args: Args) => unknown> = {
       }
     }
 
+    const totalMinor = lines.reduce((sum, line) => sum + line.quantity * line.unitCostMinor, 0);
+    if (paidMinor !== null && paidMinor > totalMinor) fail('PURCHASE_PAID_INVALID');
+
     const actor = requireUser();
     const snapshot = {
       products: products.map((each) => ({ ...each })),
       units: productUnits.map((each) => ({ ...each })),
       receipts: stockReceipts.map((each) => ({ ...each })),
+      invoices: purchaseInvoices.map((each) => ({ ...each, lines: each.lines.map((line) => ({ ...line })) })),
     };
     const documentId = newId('doc');
     const occurredAt = now();
@@ -4251,20 +4484,50 @@ const handlers: Record<string, (args: Args) => unknown> = {
           occurredAt,
           actorId: actor.id,
         });
+        if (supplierId !== null) findProduct(productId).supplierId = supplierId;
         written.push({ productId, quantity: outcome.quantity });
+      }
+      if (kind === 'supplier') {
+        // The purchase invoice saved with the delivery (`0060`): who, how
+        // much, how much was paid — the balance is derived from these two.
+        purchaseInvoices.push({
+          id: newId('pinv'),
+          supplierId,
+          documentRef: documentRef === '' ? null : documentRef,
+          purchaseDate: purchaseDate === '' ? null : purchaseDate,
+          totalMinor,
+          paidMinor: paidMinor ?? totalMinor,
+          note: note === '' ? null : note,
+          createdAt: occurredAt,
+          lines: lines.map((line, index) => ({
+            productId: written[index]!.productId,
+            productName: findProduct(written[index]!.productId).name,
+            quantity: line.quantity,
+            unitCostMinor: line.unitCostMinor,
+            lineTotalMinor: line.quantity * line.unitCostMinor,
+          })),
+        });
       }
     } catch (err) {
       // Nothing was written: put the shelf back exactly as it was.
       products.splice(0, products.length, ...snapshot.products);
       productUnits.splice(0, productUnits.length, ...snapshot.units);
       stockReceipts.splice(0, stockReceipts.length, ...snapshot.receipts);
+      purchaseInvoices.splice(0, purchaseInvoices.length, ...snapshot.invoices);
       throw err;
     }
     if (kind === 'opening') approvedOnce = false;
+    const invoice =
+      kind === 'supplier' ? purchaseInvoices[purchaseInvoices.length - 1] : undefined;
     return {
       documentId,
       totalQuantity: written.reduce((sum, row) => sum + row.quantity, 0),
       lines: written,
+      purchaseInvoiceId: invoice?.id ?? null,
+      totalMinor,
+      paidMinor: invoice?.paidMinor ?? 0,
+      balanceMinor: invoice ? invoice.totalMinor - invoice.paidMinor : 0,
+      supplierId,
     };
   },
   /**
