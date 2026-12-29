@@ -2,7 +2,7 @@
 /**
  * «تصحيح فاتورة» — one door for cancel / return / exchange (owner,
  * 2026-12-29). The cashier picks the day, the invoice, what comes back and
- * its condition (سليم / تالف / محتاج فحص), and whether the cart is the
+ * its condition (سليم / تالف / محجوز ضمن التالف لحين الفحص), and whether the cart is the
  * replacement; `decideInvoiceCorrection` names the accounting path in the
  * summary, and the confirm calls the existing backend operation for it
  * (`cancelSale` / `recordSaleReturn` / `recordSaleExchange`, ADR-026).
@@ -32,13 +32,16 @@ import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
 import { PAY_METHODS, type PayMethodId } from './payments';
+import { paymentWalletCandidates } from '../../api/wallet';
 import {
   allocateDefaultRefundPayments,
-  computeExchangeDifference,
+  buildExchangeMovements,
   computePartialLineReturn,
   computeReturnSummaryPreview,
+  correctionReasonWithInspection,
   decideInvoiceCorrection,
   toBackendCondition,
+  INSPECTION_CONDITION_LABEL,
   RETURN_REASON_PRESETS,
   type CorrectionCondition,
   type InvoiceCorrectionDecision,
@@ -264,7 +267,7 @@ const summary = computed(() => {
   return computeReturnSummaryPreview(inspection.value, mapped);
 });
 
-/** «محتاج فحص» units: recorded as damaged (not sellable), counted on their own. */
+/** Held-for-inspection units: recorded as damaged (not sellable), counted on their own. */
 const inspectionQty = computed<number>(() =>
   Object.values(lineDrafts)
     .filter((d) => d.condition === 'inspection')
@@ -282,20 +285,63 @@ const defaultRefundAllocation = computed<readonly SalePaymentInput[]>(() => {
   );
 });
 
-const exchangeDiff = computed(() =>
-  computeExchangeDifference(summary.value.refundMinor, props.cartTotalMinor)
+/**
+ * Wallet names/numbers by id, so the summary names the actual wallet each
+ * movement uses. Original payments carry their wallet name from inspection;
+ * a wallet the cashier picks here is resolved from the candidates.
+ */
+const walletLabels = ref<Record<string, string>>({});
+
+async function loadWalletLabels(): Promise<void> {
+  try {
+    const [vf, instapay] = await Promise.all([
+      paymentWalletCandidates('vf'),
+      paymentWalletCandidates('instapay'),
+    ]);
+    const labels: Record<string, string> = {};
+    for (const w of [...vf, ...instapay]) {
+      labels[w.id] = w.number ? `${w.name} ${w.number}` : w.name;
+    }
+    walletLabels.value = labels;
+  } catch {
+    // The movements still show amount and method; a failed label lookup
+    // must not block the correction itself.
+  }
+}
+
+function walletLabel(walletId: string | null | undefined): string | null {
+  if (!walletId) return null;
+  const known = walletLabels.value[walletId];
+  if (known) return known;
+  const original = inspection.value?.payments.find((p) => p.walletId === walletId);
+  if (original?.walletName) {
+    return original.walletNumber
+      ? `${original.walletName} ${original.walletNumber}`
+      : original.walletName;
+  }
+  return 'محفظة مسجلة على الفاتورة';
+}
+
+/** Both real exchange movements plus the net, exactly as they will be sent. */
+const exchangeMovements = computed(() =>
+  buildExchangeMovements({
+    refundMinor: summary.value.refundMinor,
+    refundMode: refundMode.value,
+    refundWalletId: refundWalletId.value,
+    defaultRefundAllocation: defaultRefundAllocation.value,
+    cartTotalMinor: props.cartTotalMinor,
+  })
 );
 
 /**
  * Which accounting path this correction takes, named in the summary before
- * the owner PIN. Whole = every remaining unit of every line, with no prior
- * refund on the invoice.
+ * the owner PIN. Whole = every remaining unit of every line; a prior return
+ * blocks cancel by its existence, even when it refunded zero.
  */
 const decision = computed<InvoiceCorrectionDecision>(() => {
   const info = inspection.value;
   const wholeInvoice =
     info !== null &&
-    info.alreadyRefundedMinor === 0 &&
     summary.value.totalQty > 0 &&
     info.lines.every(
       (l) => (lineDrafts[l.lineId]?.quantity ?? 0) >= l.remainingQty
@@ -303,6 +349,7 @@ const decision = computed<InvoiceCorrectionDecision>(() => {
   const decided = decideInvoiceCorrection({
     sameDay: info !== null && localDayKey(info.occurredAt) === localDayKey(Date.now()),
     wholeInvoice,
+    hasPriorReturn: info !== null && info.returns.length > 0,
     hasReplacement: hasCartItems.value && useCartAsReplacement.value && summary.value.totalQty > 0,
     anyNonIntact: summary.value.damagedQty > 0,
   });
@@ -336,27 +383,15 @@ function buildReturnLinesInput(): SaleReturnLineInput[] {
 }
 
 function reasonForRecord(): string {
-  const clean = reasonText.value.trim();
-  if (inspectionQty.value > 0 && !clean.includes('محتاج فحص')) {
-    return `${clean} — محتاج فحص`;
-  }
-  return clean;
+  return correctionReasonWithInspection(reasonText.value, inspectionQty.value);
 }
 
 function buildRefundPaymentsInput(): SalePaymentInput[] | null {
-  if (refundMode.value === 'default') {
-    return null;
-  }
-  return [
-    {
-      method: refundMode.value,
-      amountMinor: summary.value.refundMinor,
-      reference: null,
-      // Which number pays it out. Under «بنفس طريقة الدفع» this stays null on purpose: the
-      // backend sends every refund row back out of the wallet the sale put it in (`ADR-041`).
-      walletId: refundWalletId.value,
-    },
-  ];
+  // Which number pays it out. Under «بنفس طريقة الدفع» this stays null on purpose: the
+  // backend sends every refund row back out of the wallet the sale put it in (`ADR-041`).
+  return exchangeMovements.value.refundPaymentsInput
+    ? [...exchangeMovements.value.refundPaymentsInput]
+    : null;
 }
 
 async function submitCorrection(): Promise<void> {
@@ -437,13 +472,9 @@ async function submitExchange(): Promise<void> {
   const returnLines = buildReturnLinesInput();
   const refundPayments = buildRefundPaymentsInput();
   const cleanReason = reasonForRecord();
-  const newPayments: SalePaymentInput[] = [
-    {
-      method: refundMode.value === 'default' ? 'cash' : refundMode.value,
-      amountMinor: props.cartTotalMinor,
-      reference: null,
-    },
-  ];
+  // The new sale is its own movement: full cart total, same chosen method,
+  // and the chosen wallet named on it too — not dropped.
+  const newPayments: SalePaymentInput[] = [...exchangeMovements.value.newPayments];
 
   busy.value = true;
   try {
@@ -484,6 +515,7 @@ async function submitExchange(): Promise<void> {
 }
 
 onMounted(async () => {
+  void loadWalletLabels();
   await loadRecentSales();
   if (props.initialSaleReference?.trim()) {
     await selectSale(props.initialSaleReference.trim());
@@ -846,7 +878,7 @@ onMounted(async () => {
                       :data-return-cond-inspection="l.lineNo"
                       @click="setLineCondition(l.lineId, 'inspection')"
                     >
-                      محتاج فحص
+                      {{ INSPECTION_CONDITION_LABEL }}
                     </button>
                   </div>
                   <span v-else class="muted">—</span>
@@ -921,7 +953,7 @@ onMounted(async () => {
         <div v-if="decision.kind === 'cancel'" class="hint" style="margin-bottom: 12px">
           الفلوس هترجع بنفس طريقة الدفع الأصلية تلقائيًا مع الإلغاء
         </div>
-        <div v-else class="g2" style="margin-bottom: 12px">
+        <div v-else style="margin-bottom: 12px">
           <div class="field">
             <span class="lbl">طريقة رد الفلوس</span>
             <div class="chips" style="margin-bottom: 6px">
@@ -1021,7 +1053,7 @@ onMounted(async () => {
                 style="margin-inline-start: 6px"
                 data-correction-inspection-qty
               >
-                محتاج فحص (مش للبيع): {{ num(inspectionQty) }} قطعة
+                {{ INSPECTION_CONDITION_LABEL }}: {{ num(inspectionQty) }} قطعة
               </span>
             </div>
             <div
@@ -1038,10 +1070,10 @@ onMounted(async () => {
                   v-for="(rp, idx) in defaultRefundAllocation"
                   :key="idx"
                   style="margin-inline-end: 8px"
-                >{{ payMethodLabel(rp.method) }}: <b class="num">{{ money(rp.amountMinor) }}</b></span>
+                >{{ payMethodLabel(rp.method) }}<template v-if="walletLabel(rp.walletId)"> ({{ walletLabel(rp.walletId) }})</template>: <b class="num">{{ money(rp.amountMinor) }}</b></span>
               </template>
               <template v-else>
-                رد الفلوس: {{ payMethodLabel(refundMode) }}
+                رد الفلوس: {{ payMethodLabel(refundMode) }}<template v-if="walletLabel(refundWalletId)"> ({{ walletLabel(refundWalletId) }})</template>
               </template>
             </div>
           </div>
@@ -1059,22 +1091,43 @@ onMounted(async () => {
             </b>
             <div
               v-if="decision.kind === 'exchange'"
-              style="margin-top: 6px"
+              style="margin-top: 6px; font-size: 0.92rem"
               data-return-exchange-box
             >
-              <small>البديل من السلة: {{ money(cartTotalMinor) }}</small>
+              <div data-exchange-refund-movement>
+                <small>حركة ١ — رد للعميل (مرتجع):</small>
+                <span
+                  v-for="(rp, idx) in exchangeMovements.refundMovements"
+                  :key="idx"
+                  style="display: block"
+                >
+                  <b class="num">{{ money(rp.amountMinor) }}</b>
+                  {{ payMethodLabel(rp.method) }}<template v-if="walletLabel(rp.walletId)"> — {{ walletLabel(rp.walletId) }}</template>
+                </span>
+              </div>
+              <div data-exchange-new-sale-movement style="margin-top: 4px">
+                <small>حركة ٢ — بيع البديل من السلة:</small>
+                <span
+                  v-for="(np, idx) in exchangeMovements.newPayments"
+                  :key="idx"
+                  style="display: block"
+                >
+                  <b class="num">{{ money(np.amountMinor) }}</b>
+                  {{ payMethodLabel(np.method) }}<template v-if="walletLabel(np.walletId)"> — {{ walletLabel(np.walletId) }}</template>
+                </span>
+              </div>
               <b
                 class="num"
-                style="font-size: 1.15rem; display: block"
+                style="font-size: 1.15rem; display: block; margin-top: 6px"
                 data-return-exchange-diff
               >
-                <template v-if="exchangeDiff.direction === 'customer_pays'">
-                  تحصّل من العميل فرق: {{ money(exchangeDiff.absDifferenceMinor) }}
+                <template v-if="exchangeMovements.direction === 'customer_pays'">
+                  الفرق الصافي لوحده — تحصّل من العميل: {{ money(exchangeMovements.absDifferenceMinor) }}
                 </template>
-                <template v-else-if="exchangeDiff.direction === 'customer_receives'">
-                  ترد للعميل فرق: {{ money(exchangeDiff.absDifferenceMinor) }}
+                <template v-else-if="exchangeMovements.direction === 'customer_receives'">
+                  الفرق الصافي لوحده — ترد للعميل: {{ money(exchangeMovements.absDifferenceMinor) }}
                 </template>
-                <template v-else>استبدال بدون فرق ({{ money(0) }})</template>
+                <template v-else>الفرق الصافي لوحده — استبدال بدون فرق ({{ money(0) }})</template>
               </b>
             </div>
           </div>

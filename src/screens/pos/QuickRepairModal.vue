@@ -4,11 +4,11 @@
 // ملحقات وحالة، قطعة متوقعة ومورد من لستة، «أخرى» مطوية، إيصال واتساب).
 import { computed, nextTick, onMounted, ref } from 'vue';
 import { describeError } from '../../api/errors';
-import { createRepair, repairsOverview, type RepairPayMethod, type RepairServiceKind, type RepairTicket } from '../../api/repairs';
+import { addRepairFaultPreset, createRepair, repairsOverview, type RepairPayMethod, type RepairServiceKind, type RepairTicket } from '../../api/repairs';
 import { listBrands, createBrand, type BrandEntry } from '../../api/brands';
 import { listSuppliers, createSupplier, type Supplier } from '../../api/inventory';
-import { buildRepairWhatsAppUrl, HARDWARE_QUICK_ISSUES, REPAIR_ACCESSORIES, REPAIR_PAY_METHODS, SOFTWARE_QUICK_ISSUES } from '../repairs/repairs';
-import { money, moneyUnitWord, parseMoney } from '../../ui/format';
+import { buildRepairWhatsAppUrl, HARDWARE_QUICK_ISSUES, REPAIR_ACCESSORIES, REPAIR_PAY_METHODS, REPAIR_WARRANTY_OPTIONS, SOFTWARE_QUICK_ISSUES } from '../repairs/repairs';
+import { fmtDate, money, moneyUnitWord, parseMoney } from '../../ui/format';
 import { appearance } from '../../ui/appearance';
 import { openChatUrl } from '../../ui/external';
 import Icon from '../../ui/Icon.vue';
@@ -31,7 +31,40 @@ const otherOpen = ref(false); const due = ref<'today'|'tomorrow'|'custom'>('toda
 const lock = ref(''); const imei = ref('');
 const busy = ref(false); const error = ref(''); const deviceInput = ref<HTMLInputElement | null>(null);
 const receiptTicket = ref<RepairTicket | null>(null);
-const issues = computed(() => kind.value === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES);
+const receiptKind = ref<'intake' | 'delivered'>('intake');
+const technician = ref(''); const technicians = ref<readonly string[]>([]);
+const warrantyDays = ref(0);
+const canSeeCost = ref(false);
+const faultPresets = ref<readonly any[]>([]);
+const presetDraft = ref('');
+const depositOverConfirm = ref(false);
+const LAST_TECH_KEY = 'system-sales:last-repair-technician:v1';
+try { technician.value = localStorage.getItem(LAST_TECH_KEY) ?? ''; } catch { /* optional */ }
+const issues = computed(() => {
+  // Single source: DB fault presets; hardcoded only before overview loads.
+  const fromDb = faultPresets.value.filter((f) => f.serviceKind === kind.value && !f.hidden).map((f) => f.label);
+  return fromDb.length ? fromDb : (kind.value === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES);
+});
+function switchKind(next: RepairServiceKind): void {
+  if (kind.value === next) return;
+  kind.value = next;
+  issueText.value = '';
+  depositOverConfirm.value = false;
+  freeConfirm.value = false;
+  if (next === 'software') { paidNow.value = true; warrantyDays.value = 0; }
+  else { paidNow.value = false; warrantyDays.value = 14; }
+}
+async function savePreset(): Promise<void> {
+  const label = presetDraft.value.trim();
+  if (!label || label.length > 80) { error.value = 'اكتب عطلًا محفوظًا لا يزيد عن 80 حرفًا.'; return; }
+  if (issues.value.includes(label)) { error.value = 'العطل موجود بالفعل في القائمة.'; return; }
+  try {
+    const preset = await addRepairFaultPreset(label, kind.value);
+    faultPresets.value = [...faultPresets.value.filter((f) => f.id !== preset.id), preset];
+    presetDraft.value = ''; error.value = '';
+    if (!isIssueOn(label)) toggleIssue(label);
+  } catch (e) { error.value = describeError(e); }
+}
 const remainingMinor = computed(() => Math.max(0, (parseMoney(priceText.value) ?? 0) - (paidNow.value ? 0 : (parseMoney(depositText.value) ?? 0))));
 function toggleIssue(word: string): void {
   const parts = issueText.value.split('+').map(p=>p.trim()).filter(Boolean);
@@ -43,7 +76,14 @@ function toggleAcc(acc: string): void { const i=accessories.value.indexOf(acc); 
 async function loadLists(): Promise<void> {
   try { brands.value = await listBrands(); } catch { /* seller/demo */ }
   try { suppliers.value = await listSuppliers(); } catch { /* seller may not list */ }
-  try { const ov:any = await repairsOverview(); models.value = ov.modelSuggestions ?? [...new Set((ov.tickets??[]).map((t:any)=>t.modelName||t.deviceName).filter(Boolean))]; } catch { /* optional */ }
+  try {
+    const ov:any = await repairsOverview();
+    models.value = ov.modelSuggestions ?? [...new Set((ov.tickets??[]).map((t:any)=>t.modelName||t.deviceName).filter(Boolean))];
+    faultPresets.value = ov.faultPresets ?? [];
+    technicians.value = ov.technicianSuggestions ?? [...new Set((ov.tickets??[]).map((t:any)=>t.technicianName).filter(Boolean))];
+    canSeeCost.value = ov.hardware?.partsCostMinor !== null && ov.hardware?.partsCostMinor !== undefined
+      || ov.software?.partsCostMinor !== null && ov.software?.partsCostMinor !== undefined;
+  } catch { /* optional: cost stays hidden */ }
 }
 async function addBrand(): Promise<void> { const n=newBrandName.value.trim(); if(!n) return; try { const b=await createBrand(n,'both'); await loadLists(); brandId.value=b.id; newBrandName.value=''; } catch(e){ error.value=describeError(e);} }
 async function addSupplier(): Promise<void> { const n=newSupplierName.value.trim(); if(!n) return; try { const s=await createSupplier(n); await loadLists(); supplierId.value=s.id; newSupplierName.value=''; } catch(e){ error.value=describeError(e);} }
@@ -56,6 +96,7 @@ async function submit(): Promise<void> {
   const partCostMinor = parseMoney(partCostText.value) ?? 0;
   if (priceMinor<0||depositMinor<0||partCostMinor<0) { error.value='تأكد إن الأسعار أرقام صحيحة.'; return; }
   if (paidNow.value && priceMinor===0 && !freeConfirm.value) { error.value='السعر صفر والتذكرة هتتقفل متسلّمة — أكّد إنها خدمة مجانية أو اكتب السعر.'; return; }
+  if (!paidNow.value && depositMinor > priceMinor && !depositOverConfirm.value) { error.value='العربون أكبر من سعر البيع — أكّد لو ده مقصود.'; return; }
   const brand = brands.value.find(b=>b.id===brandId.value);
   const model = device.value.trim();
   const deviceName = brand && !model.toLowerCase().startsWith(brand.name.toLowerCase()) ? `${brand.name} ${model}` : model;
@@ -72,21 +113,27 @@ async function submit(): Promise<void> {
       dueLabel: due.value==='custom' ? customDue.value : due.value==='tomorrow' ? 'بكره' : 'النهارده', dueAt,
       imei: imei.value.trim() || null, deviceLock: lock.value.trim() || null,
       estimatedPriceMinor: priceMinor,
-      partsCostMinor: paidNow.value ? partCostMinor : null,
-      partName: paidNow.value ? (partName.value.trim() || null) : null,
-      partSupplier: paidNow.value ? (supplier?.name ?? null) : null,
-      expectedPart: !paidNow.value && partName.value.trim() ? { partName: partName.value.trim(), priceMinor: partCostMinor, supplierId: supplierId.value || null, supplierName: supplier?.name ?? null } : null,
+      // Software: «تكلفة كريدت/شير» + «المصدر/السيرفر», no expected part
+      // line. Seller cost is never sent (null/0; backend also ignores it).
+      partsCostMinor: kind.value==='software' || paidNow.value ? (canSeeCost.value ? partCostMinor : null) : null,
+      partName: kind.value==='software' || paidNow.value ? (partName.value.trim() || null) : null,
+      partSupplier: kind.value==='hardware' && paidNow.value ? (supplier?.name ?? null) : null,
+      expectedPart: kind.value==='hardware' && !paidNow.value && partName.value.trim() ? { partName: partName.value.trim(), priceMinor: canSeeCost.value ? partCostMinor : 0, supplierId: supplierId.value || null, supplierName: supplier?.name ?? null } : null,
       depositMinor, payMethod: payMethod.value, payWalletId: payWalletId.value,
-      warrantyDays: kind.value==='software' ? 0 : 14, deliverNow: paidNow.value,
+      technicianName: technician.value.trim() || null,
+      warrantyDays: warrantyDays.value, deliverNow: paidNow.value,
     });
     emit('created');
-    if (paidNow.value) { toast(`تذكرة ${created.ticketNo} اتسجّلت واتحصّل ${priceMinor/100} ج`,'ok',4000); emit('close'); }
-    else receiptTicket.value = created;
+    if (technician.value.trim()) { try { localStorage.setItem(LAST_TECH_KEY, technician.value.trim()); } catch { /* optional */ } }
+    receiptKind.value = paidNow.value ? 'delivered' : 'intake';
+    receiptTicket.value = created;
+    if (paidNow.value) toast(`تذكرة ${created.ticketNo} اتسجّلت واتحصّل ${priceMinor/100} ج`,'ok',4000);
   } catch(e){ error.value=describeError(e); } finally { busy.value=false; }
 }
+function printReceipt(): void { window.print(); }
 function sendReceipt(): void {
   if (!receiptTicket.value) return;
-  const url = buildRepairWhatsAppUrl(receiptTicket.value, appearance.shopName || 'المحل', 'intake');
+  const url = buildRepairWhatsAppUrl(receiptTicket.value, appearance.shopName || 'المحل', receiptKind.value);
   if (!url) { error.value='رقم تليفون العميل غير صالح لإرسال واتساب.'; return; }
   openChatUrl(url);
 }
@@ -97,20 +144,21 @@ nextTick(()=>deviceInput.value?.focus());
 <template>
   <Modal title="إضافة صيانة / سوفت وير" sub="من غير ما تسيب شاشة البيع" size="wide" @close="emit('close')">
     <div v-if="receiptTicket" data-quick-repair-receipt>
-      <p>التذكرة {{ receiptTicket.ticketNo }} اتحفظت. ابعت إيصال الاستلام واتساب، الرسالة جاهزة وانت اللي تدوس إرسال.</p>
-      <p v-if="!receiptTicket.customerPhone" class="sub muted">مفيش رقم عميل، فواتساب مش متاح.</p>
+      <p>{{ receiptKind === 'delivered' ? `التذكرة ${receiptTicket.ticketNo} اتسلّمت واتحصّلت. ابعت إيصال التسليم واتساب، الرسالة جاهزة وانت اللي تدوس إرسال.` : `التذكرة ${receiptTicket.ticketNo} اتحفظت. ابعت إيصال الاستلام واتساب، الرسالة جاهزة وانت اللي تدوس إرسال.` }}</p>
+      <p v-if="!receiptTicket.customerPhone" class="sub muted">مفيش رقم عميل، فواتساب مش متاح. الطباعة موجودة لو عندك مكنة.</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
     </div>
     <form v-else id="quick-repair-form" class="qr" data-quick-repair @submit.prevent="submit">
       <div class="seg" role="group" aria-label="نوع الخدمة">
-        <button type="button" class="seg-b" :class="{on:kind==='software'}" data-quick-repair-kind="software" @click="kind='software'; paidNow=true"><Icon name="wrench" /> سوفت وير</button>
-        <button type="button" class="seg-b" :class="{on:kind==='hardware'}" data-quick-repair-kind="hardware" @click="kind='hardware'; paidNow=false"><Icon name="smartphone" /> صيانة</button>
+        <button type="button" class="seg-b" :class="{on:kind==='software'}" data-quick-repair-kind="software" @click="switchKind('software')"><Icon name="zap" /> سوفت وير</button>
+        <button type="button" class="seg-b" :class="{on:kind==='hardware'}" data-quick-repair-kind="hardware" @click="switchKind('hardware')"><Icon name="wrench" /> صيانة</button>
       </div>
-      <div class="form-grid cols-3" data-quick-repair-basics>
-        <label class="field"><span>{{ paidNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span><input v-model="priceText" inputmode="decimal" autocomplete="off" placeholder="0" data-quick-repair-price /></label>
-        <label v-if="!paidNow" class="field"><span>العربون ({{ moneyUnitWord() }})</span><input v-model="depositText" inputmode="decimal" autocomplete="off" placeholder="0" data-quick-repair-deposit /></label>
-        <div v-if="!paidNow" class="field"><span>الباقي على العميل</span><strong class="num" data-quick-repair-remaining>{{ money(remainingMinor) }}</strong></div>
+      <div class="form-grid" :class="{ 'cols-3': !paidNow }" data-quick-repair-basics>
+        <label class="field"><span>{{ paidNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span><input v-model="priceText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-price /></label>
+        <label v-if="!paidNow" class="field"><span>العربون ({{ moneyUnitWord() }})</span><input v-model="depositText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-deposit /></label>
+        <div v-if="!paidNow" class="field"><span>الباقي على العميل</span><strong class="readout num" data-quick-repair-remaining>{{ money(remainingMinor) }}</strong></div>
       </div>
+      <label v-if="!paidNow && (parseMoney(depositText)??0) > (parseMoney(priceText)??0)" class="qr-check"><input v-model="depositOverConfirm" type="checkbox" data-quick-repair-deposit-over /><span>العربون أكبر من السعر، وده مقصود</span></label>
       <div v-if="paidNow || (parseMoney(depositText)??0)>0" class="stack" style="gap:8px">
         <div class="seg" role="group" aria-label="طريقة الدفع">
           <button v-for="m in REPAIR_PAY_METHODS" :key="m.id" type="button" class="seg-b" :class="{on:payMethod===m.id}" :data-quick-repair-pay="m.id" @click="payMethod=m.id">{{ m.label }}</button>
@@ -127,18 +175,26 @@ nextTick(()=>deviceInput.value?.focus());
         <button v-for="word in issues" :key="word" type="button" class="btn sm" :class="{primary:isIssueOn(word)}" :data-quick-repair-issue="word" @click="toggleIssue(word)">{{ word }}</button>
       </div>
       <label class="field"><span>العيب / بيان إضافي</span><input v-model="issueText" autocomplete="off" placeholder="أو اكتب العطل بنفسك" data-quick-repair-issue-text /></label>
+      <div class="row" style="gap:8px;flex-wrap:wrap">
+        <input v-model="presetDraft" class="input" style="flex:1;min-width:180px" maxlength="80" placeholder="+ عيب جديد يتحفظ في القائمة" data-quick-repair-preset-draft @keydown.enter.prevent="savePreset" />
+        <button type="button" class="btn sm" data-quick-repair-save-preset @click="savePreset">حفظ العيب</button>
+      </div>
       <div class="field"><span>الملحقات المستلمة</span><div class="chips"><button v-for="acc in REPAIR_ACCESSORIES" :key="acc" type="button" class="chip" :class="{active:accessories.includes(acc)}" @click="toggleAcc(acc)">{{ acc }}</button><button type="button" class="chip" :class="{active:accessories.includes('مفيش')}" @click="toggleAcc('مفيش')">مفيش</button><input v-model="accessoriesOther" class="input" placeholder="أخرى..." /></div></div>
+      <div class="form-grid">
+        <label class="field"><span>الفني المسؤول</span><input v-model="technician" autocomplete="off" placeholder="اسم الفني" list="quick-repair-techs" data-quick-repair-tech /><datalist id="quick-repair-techs"><option v-for="t in technicians" :key="t" :value="t" /></datalist></label>
+        <label class="field"><span>مدة الضمان</span><select v-model="warrantyDays" class="input" data-quick-repair-warranty><option v-for="w in REPAIR_WARRANTY_OPTIONS" :key="w.days" :value="w.days">{{ w.label }}</option></select><span v-if="warrantyDays > 0" class="hint">الضمان ينتهي <bdi class="num">{{ fmtDate(new Date(Date.now() + warrantyDays * 86400000)) }}</bdi></span></label>
+      </div>
       <div class="form-grid cols-3">
-        <label class="field"><span>{{ paidNow ? 'اسم القطعة (اختياري)' : 'القطعة المتوقعة (اختياري)' }}</span><input v-model="partName" autocomplete="off" placeholder="مثال: شاشة أصلية" data-quick-repair-part-name /></label>
-        <label class="field"><span>سعر القطعة ({{ moneyUnitWord() }})</span><input v-model="partCostText" inputmode="decimal" autocomplete="off" placeholder="0" data-quick-repair-part-cost /></label>
-        <label class="field"><span>المورد</span><span class="row" style="gap:6px"><select v-model="supplierId" class="input" data-quick-repair-supplier><option value="">من غير مورد</option><option v-for="s in suppliers" :key="s.id" :value="s.id">{{ s.name }}</option></select><input v-model="newSupplierName" class="input" placeholder="+ مورد" @keydown.enter.prevent="addSupplier" /><button type="button" class="btn sm" @click="addSupplier">ضيف</button></span></label>
+        <label class="field"><span>{{ kind==='software' ? 'المصدر/السيرفر (اختياري)' : paidNow ? 'اسم القطعة (اختياري)' : 'القطعة المتوقعة (اختياري)' }}</span><input v-model="partName" autocomplete="off" :placeholder="kind==='software' ? 'اسم السيرفر أو مصدر الكريدت' : 'مثال: شاشة أصلية'" data-quick-repair-part-name /></label>
+        <label v-if="canSeeCost" class="field"><span>{{ kind==='software' ? 'تكلفة كريدت/شير' : 'سعر القطعة' }} ({{ moneyUnitWord() }})</span><input v-model="partCostText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-part-cost /><span class="hint">{{ kind==='software' ? 'اللي اتصرف كريدت/شير — بيتحسب من الربح عند التسليم.' : 'متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.' }}</span></label>
+        <label v-if="kind==='hardware'" class="field"><span>المورد</span><span class="row" style="gap:6px"><select v-model="supplierId" class="input" data-quick-repair-supplier><option value="">من غير مورد</option><option v-for="s in suppliers" :key="s.id" :value="s.id">{{ s.name }}</option></select><input v-model="newSupplierName" class="input" placeholder="+ مورد" @keydown.enter.prevent="addSupplier" /><button type="button" class="btn sm" @click="addSupplier">ضيف</button></span></label>
       </div>
       <button type="button" class="btn ghost" :aria-expanded="otherOpen" data-quick-repair-other @click="otherOpen=!otherOpen">{{ otherOpen ? 'طي «أخرى»' : 'أخرى: الاسم، موعد التسليم، رمز القفل، IMEI' }}</button>
       <div v-if="otherOpen" class="form-grid">
         <label class="field"><span>اسم العميل (اختياري)</span><input v-model="customerName" autocomplete="off" data-quick-repair-customer /></label>
         <label class="field"><span>موعد التسليم</span><span class="row" style="gap:6px"><select v-model="due" class="input"><option value="today">النهارده</option><option value="tomorrow">بكره</option><option value="custom">اختار تاريخ</option></select><input v-if="due==='custom'" v-model="customDue" type="date" class="input" /></span></label>
         <label class="field"><span>رمز القفل (مخفي)</span><input v-model="lock" type="password" autocomplete="off" data-quick-repair-lock /></label>
-        <label class="field"><span>IMEI (اختياري)</span><input v-model="imei" autocomplete="off" data-quick-repair-imei /></label>
+        <label class="field"><span>IMEI (اختياري)</span><input v-model="imei" dir="ltr" autocomplete="off" data-quick-repair-imei /></label>
       </div>
       <label v-if="paidNow && !((parseMoney(priceText)??0)>0)" class="qr-check"><input v-model="freeConfirm" type="checkbox" data-quick-repair-free /><span>خدمة مجانية فعلًا (سعر صفر)</span></label>
       <label class="qr-check"><input v-model="paidNow" type="checkbox" data-quick-repair-paid /><span>مدفوع واتسلّم دلوقتي</span></label>
@@ -147,6 +203,7 @@ nextTick(()=>deviceInput.value?.focus());
     <template #foot>
       <template v-if="receiptTicket">
         <button type="button" class="btn primary" :disabled="!receiptTicket.customerPhone" data-quick-repair-receipt-wa @click="sendReceipt">إيصال واتساب</button>
+        <button type="button" class="btn" data-quick-repair-receipt-print @click="printReceipt">طباعة</button>
         <button type="button" class="btn ghost" @click="emit('close')">إغلاق</button>
       </template>
       <template v-else>

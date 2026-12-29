@@ -47,7 +47,7 @@ import { formatArrivedToast } from '../screens/store/shortages';
 import { withOwnerApproval } from '../shell/approval';
 import { skipsPasswordReauth } from '../shell/open-mode';
 import { appearance } from '../ui/appearance';
-import { money, moneyUnitWord, num, parseMoney } from '../ui/format';
+import { fmtDate, money, moneyUnitWord, num, parseMoney } from '../ui/format';
 import CameraScanButton from '../ui/CameraScanButton.vue';
 import Icon from '../ui/Icon.vue';
 import type { ScanReading } from '../ui/scan';
@@ -1356,7 +1356,7 @@ void loadPickers;
             <tbody>
               <tr v-for="row in history" :key="row.id" :data-receive-history-row="row.id">
                 <td class="muted">
-                  {{ shortDate(row.purchaseDate) || new Date(row.occurredAt).toLocaleDateString('ar-EG') }}
+                  <bdi class="num">{{ shortDate(row.purchaseDate) || fmtDate(new Date(row.occurredAt)) }}</bdi>
                 </td>
                 <td class="ta-n num">{{ num(row.quantity) }}</td>
                 <td class="ta-n num">{{ money(row.unitCostMinor) }}</td>

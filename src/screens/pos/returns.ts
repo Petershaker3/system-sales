@@ -199,10 +199,22 @@ export function allocateDefaultRefundPayments(
 ): SalePaymentInput[] {
   const fallback = payments[0]?.method ?? 'cash';
   if (refundMinor <= 0) {
-    return [{ method: fallback, amountMinor: 0, reference: null }];
+    return [
+      {
+        method: fallback,
+        amountMinor: 0,
+        reference: null,
+        walletId: payments[0]?.walletId ?? null,
+      },
+    ];
   }
 
-  const out: { method: string; amountMinor: number; reference: string | null }[] = [];
+  const out: {
+    method: string;
+    amountMinor: number;
+    reference: string | null;
+    walletId: string | null;
+  }[] = [];
   let left = refundMinor;
 
   for (const p of payments) {
@@ -214,6 +226,8 @@ export function allocateDefaultRefundPayments(
         method: p.method,
         amountMinor: take,
         reference: p.reference ?? null,
+        // The refund leaves the same wallet the sale put the money in.
+        walletId: p.walletId ?? null,
       });
       left -= take;
     }
@@ -224,7 +238,12 @@ export function allocateDefaultRefundPayments(
     if (first !== undefined) {
       first.amountMinor += left;
     } else {
-      out.push({ method: fallback, amountMinor: left, reference: null });
+      out.push({
+        method: fallback,
+        amountMinor: left,
+        reference: null,
+        walletId: payments[0]?.walletId ?? null,
+      });
     }
   }
 
@@ -267,6 +286,64 @@ export function computeExchangeDifference(
   };
 }
 
+export interface ExchangeMovements {
+  /** The actual refund rows that will be recorded (full refund amount). */
+  readonly refundMovements: readonly SalePaymentInput[];
+  /** What to send as `refundPayments`: null under «بنفس طريقة الدفع» (backend allocates). */
+  readonly refundPaymentsInput: readonly SalePaymentInput[] | null;
+  /** The actual new-sale payment row (full replacement total, wallet included). */
+  readonly newPayments: readonly SalePaymentInput[];
+  readonly netDifferenceMinor: number;
+  readonly direction: 'customer_pays' | 'customer_receives' | 'even';
+  readonly absDifferenceMinor: number;
+}
+
+/**
+ * An exchange is two real money movements, not one net movement: the full
+ * refund goes back to the customer and the full replacement total is taken
+ * as a new sale; the net difference is only their arithmetic. The summary
+ * shows both movements (amount / method / wallet) and the net separately,
+ * and the submit sends exactly these rows — including the chosen wallet on
+ * the new sale, which the refund-method selector also names.
+ */
+export function buildExchangeMovements(input: {
+  readonly refundMinor: number;
+  /** 'default' = بنفس طريقة الدفع الأصلية; otherwise the chosen method. */
+  readonly refundMode: string;
+  readonly refundWalletId: string | null;
+  readonly defaultRefundAllocation: readonly SalePaymentInput[];
+  readonly cartTotalMinor: number;
+}): ExchangeMovements {
+  const electronic = (method: string): boolean =>
+    method === 'vf' || method === 'instapay';
+  const customRefund: SalePaymentInput[] = [
+    {
+      method: input.refundMode,
+      amountMinor: input.refundMinor,
+      reference: null,
+      walletId: electronic(input.refundMode) ? input.refundWalletId : null,
+    },
+  ];
+  const isDefault = input.refundMode === 'default';
+  const newMethod = isDefault ? 'cash' : input.refundMode;
+  const diff = computeExchangeDifference(input.refundMinor, input.cartTotalMinor);
+  return {
+    refundMovements: isDefault ? input.defaultRefundAllocation : customRefund,
+    refundPaymentsInput: isDefault ? null : customRefund,
+    newPayments: [
+      {
+        method: newMethod,
+        amountMinor: input.cartTotalMinor,
+        reference: null,
+        walletId: electronic(newMethod) ? input.refundWalletId : null,
+      },
+    ],
+    netDifferenceMinor: diff.netDifferenceMinor,
+    direction: diff.direction,
+    absDifferenceMinor: diff.absDifferenceMinor,
+  };
+}
+
 /**
  * «تصحيح فاتورة» — one door in the UI, three separate accounting paths behind
  * it (owner, 2026-12-29). The cashier picks the day, the invoice, what comes
@@ -281,17 +358,40 @@ export function computeExchangeDifference(
  */
 export type InvoiceCorrectionKind = 'cancel' | 'return' | 'exchange';
 
-/** Condition as the cashier sees it; «محتاج فحص» is not sellable, like damaged. */
+/** Condition as the cashier sees it; needs-inspection is not sellable, like damaged. */
 export type CorrectionCondition = ReturnCondition | 'inspection';
+
+/**
+ * The one name for a needs-inspection unit, everywhere it is written: the
+ * condition button, the summary, and the recorded reason. It says where the
+ * unit actually sits — held inside damaged stock until inspected — so nobody
+ * reads «محتاج فحص» as a shelf it can be sold from.
+ */
+export const INSPECTION_CONDITION_LABEL = 'محجوز ضمن التالف لحين الفحص';
+
+/** The recorded reason, naming held-for-inspection units when there are any. */
+export function correctionReasonWithInspection(
+  reason: string,
+  inspectionQty: number
+): string {
+  const clean = reason.trim();
+  if (inspectionQty > 0 && !clean.includes(INSPECTION_CONDITION_LABEL)) {
+    return `${clean} — ${INSPECTION_CONDITION_LABEL}`;
+  }
+  return clean;
+}
 
 export interface InvoiceCorrectionInput {
   /** The invoice was sold today (local calendar day). */
   readonly sameDay: boolean;
-  /**
-   * Every remaining unit of every line is coming back AND nothing was
-   * refunded on this invoice before.
-   */
+  /** Every remaining unit of every line is coming back. */
   readonly wholeInvoice: boolean;
+  /**
+   * A return was already recorded on this invoice. Existence, not money:
+   * a prior zero-refund return (free / fully discounted line) still blocks
+   * the cancel path, exactly as the backend refuses it.
+   */
+  readonly hasPriorReturn: boolean;
   /** The current cart is the replacement the customer takes instead. */
   readonly hasReplacement: boolean;
   /** Any returning unit is damaged or needs inspection. */
@@ -320,7 +420,12 @@ export function decideInvoiceCorrection(
       confirmLabel: 'تأكيد الاستبدال (بـPIN المالك)',
     };
   }
-  if (input.sameDay && input.wholeInvoice && !input.anyNonIntact) {
+  if (
+    input.sameDay &&
+    input.wholeInvoice &&
+    !input.hasPriorReturn &&
+    !input.anyNonIntact
+  ) {
     return {
       kind: 'cancel',
       label: 'إلغاء فاتورة',
@@ -331,9 +436,11 @@ export function decideInvoiceCorrection(
   }
   const explanation = !input.sameDay
     ? 'الفاتورة مش من النهارده، فهتتسجل مرتجع بتاريخ النهارده وحسابات يوم البيع ما تتغيرش.'
-    : input.anyNonIntact
-      ? 'في صنف تالف أو محتاج فحص، فهتتسجل مرتجع عشان ما يرجعش للمخزن سليم قابل للبيع.'
-      : 'راجع جزء من الفاتورة بس، فهتتسجل مرتجع بالجزء ده والباقي يفضل زي ما هو.';
+    : input.hasPriorReturn
+      ? 'في مرتجع سابق متسجل على الفاتورة دي، فالإلغاء ما ينفعش وهتتسجل مرتجع بالباقي.'
+      : input.anyNonIntact
+        ? `في صنف تالف أو ${INSPECTION_CONDITION_LABEL}، فهتتسجل مرتجع عشان ما يرجعش للمخزن سليم قابل للبيع.`
+        : 'راجع جزء من الفاتورة بس، فهتتسجل مرتجع بالجزء ده والباقي يفضل زي ما هو.';
   return {
     kind: 'return',
     label: 'مرتجع',

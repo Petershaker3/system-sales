@@ -24,10 +24,11 @@ use crate::data::repositories::sales::{
     MovementRecord, SaleLineRecord, SalePaymentRecord, SaleRecord,
 };
 use crate::data::repositories::settings::app_settings as settings_repo;
+use crate::data::repositories::wallet as wallet_repo;
 use crate::domain::catalog::{CatalogError, Disposition, ProductId, ProductStatus, SalePrice};
 use crate::domain::costing::CostError;
 use crate::domain::customer::{CustomerError, CustomerLedgerEntry, NewCustomer};
-use crate::domain::identity::{DomainError, Permission, Sensitivity, Timestamp, UserId};
+use crate::domain::identity::{DomainError, Permission, Role, Sensitivity, Timestamp, UserId};
 use crate::domain::organisation::CostMethod;
 use crate::domain::sales::{
     civil_ymd_from_millis, compute_partial_line_return,
@@ -42,6 +43,22 @@ use crate::services::identity::secure_store::SecureTokenStore;
 use crate::services::identity::session as identity_session;
 use crate::services::identity::approval as approval_service;
 use crate::services::inventory::stock as inventory;
+
+/// Invoice-correction ownership: a manager may correct any invoice; a seller
+/// only an invoice they sold themselves (`sold_by`). Enforced in the backend
+/// for list / inspect / return / cancel / exchange alike — the owner PIN
+/// approval that follows is approval, not a change of who is acting.
+fn ensure_invoice_ownership(
+    is_manager: bool,
+    actor: &UserId,
+    sold_by: &str,
+) -> Result<(), SaleServiceError> {
+    if is_manager || sold_by == actor.as_str() {
+        Ok(())
+    } else {
+        Err(DomainError::PermissionDenied.into())
+    }
+}
 
 /// Why the wallet one payment named could not be used.
 pub enum SalePayeeError {
@@ -840,6 +857,7 @@ pub async fn cancel_sale(
     if original.kind != "sale" {
         return Err(SaleError::ReversalInconsistent.into());
     }
+    ensure_invoice_ownership(session.role() == Role::Manager, &actor, &original.sold_by)?;
     if sales_repo::find_reversal_sale_id(&mut *tx, sale_id)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
@@ -1398,6 +1416,11 @@ pub struct ReturnableSalePaymentView {
     pub method: String,
     pub amount_minor: i64,
     pub reference: Option<String>,
+    /// The wallet this payment landed in, named so the correction summary can
+    /// show the actual refund movement (amount / method / wallet), not a guess.
+    pub wallet_id: Option<String>,
+    pub wallet_name: Option<String>,
+    pub wallet_number: Option<String>,
     pub already_refunded_minor: i64,
     pub remaining_minor: i64,
 }
@@ -1438,6 +1461,7 @@ struct PreparedReturnInTx {
 async fn execute_return_core_in_tx(
     tx: &mut sqlx::SqliteConnection,
     actor: &UserId,
+    actor_is_manager: bool,
     approved_by: &UserId,
     original_sale_id: &str,
     return_lines: &[SaleReturnLineInput],
@@ -1458,6 +1482,7 @@ async fn execute_return_core_in_tx(
     if original.kind != "sale" {
         return Err(SaleError::NotFound.into());
     }
+    ensure_invoice_ownership(actor_is_manager, actor, &original.sold_by)?;
     if sales_repo::find_reversal_sale_id(&mut *tx, original_sale_id)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
@@ -1975,6 +2000,7 @@ pub async fn record_sale_return(
     let prepared = execute_return_core_in_tx(
         &mut tx,
         &actor,
+        session.role() == Role::Manager,
         &approved_by,
         original_sale_id,
         return_lines,
@@ -2149,6 +2175,7 @@ pub async fn record_sale_exchange_with_extras(
     let prepared = execute_return_core_in_tx(
         &mut tx,
         &actor,
+        session.role() == Role::Manager,
         &approved_by,
         original_sale_id,
         return_lines,
@@ -2609,6 +2636,11 @@ pub async fn inspect_sale_for_return(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
         .ok_or(SaleError::NotFound)?;
+    ensure_invoice_ownership(
+        session.role() == Role::Manager,
+        &session.user_id(),
+        &sale.sold_by,
+    )?;
 
     let is_cancelled = sales_repo::find_reversal_sale_id(&mut conn, &sale.id)
         .await
@@ -2678,10 +2710,19 @@ pub async fn inspect_sale_for_return(
             .await.map_err(|_| DomainError::StorageUnavailable)?;
         let remaining_minor = p.amount_minor.checked_sub(used)
             .filter(|v| *v >= 0).ok_or(SaleError::RefundSourceUnverifiable)?;
+        let wallet = match p.wallet_id.as_deref() {
+            Some(wallet_id) => wallet_repo::find_wallet_by_id(&mut conn, wallet_id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?,
+            None => None,
+        };
         payments.push(ReturnableSalePaymentView {
             method: p.method,
             amount_minor: p.amount_minor,
             reference: p.reference,
+            wallet_id: p.wallet_id,
+            wallet_name: wallet.as_ref().map(|w| w.name.as_str().to_owned()),
+            wallet_number: wallet.as_ref().map(|w| w.number.clone()),
             already_refunded_minor: used,
             remaining_minor,
         });
@@ -2740,7 +2781,20 @@ pub async fn list_recent_sales_for_return(
         .map_err(|_| DomainError::StorageUnavailable)?;
     let bounded = limit.unwrap_or(25).clamp(1, 100);
     let bounded_offset = offset.unwrap_or(0).min(1_000_000);
-    sales_repo::list_recent_sales_for_return(&mut conn, query, bounded, bounded_offset)
+    // A seller's correction list holds only their own invoices; a manager's
+    // holds the whole shop's (same boundary as `list_sales_history`).
+    let only_seller = if session.role() == Role::Manager {
+        None
+    } else {
+        Some(session.user_id().as_str().to_owned())
+    };
+    sales_repo::list_recent_sales_for_return(
+        &mut conn,
+        query,
+        bounded,
+        bounded_offset,
+        only_seller.as_deref(),
+    )
         .await
         .map_err(|_| DomainError::StorageUnavailable.into())
 }

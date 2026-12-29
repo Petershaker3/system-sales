@@ -177,3 +177,36 @@ test('search matches accessories and part supplier', () => {
   assert.equal(filterRepairTickets([t], 'جراب', 'all', 'all').length, 1);
   assert.equal(filterRepairTickets([t], 'شركة النور', 'all', 'all').length, 1);
 });
+
+test('WhatsApp greeting never leaves a dangling «أ/» for a walk-in', () => {
+  for (const kind of ['intake', 'ready', 'delivered'] as const) {
+    const url = buildRepairWhatsAppUrl(
+      sampleTicket({ customerName: '  ', status: 'delivered', finalPriceMinor: 10000 }),
+      'محل النور',
+      kind,
+    );
+    assert.ok(url);
+    const text = decodeURIComponent(url!.split('text=')[1] ?? '');
+    assert.ok(!text.includes('أ/'), `${kind}: ${text}`);
+    assert.ok(!text.includes('أهلاً أ'), `${kind}: ${text}`);
+  }
+});
+
+test('delivered WhatsApp names the warranty end date', () => {
+  const deliveredAt = new Date(2026, 0, 1).getTime();
+  const url = buildRepairWhatsAppUrl(
+    sampleTicket({ status: 'delivered', finalPriceMinor: 10000, warrantyDays: 14, deliveredAt }),
+    'محل النور',
+    'delivered',
+  );
+  const text = decodeURIComponent(url!.split('text=')[1] ?? '');
+  assert.ok(text.includes('14 يوم'));
+  assert.ok(text.includes('ينتهي'));
+  assert.ok(/15/.test(text), text);
+});
+
+test('software diagnosis skips waiting and goes straight to ready', () => {
+  assert.equal(nextKanbanStatus('diagnosing', 'software'), 'ready');
+  assert.equal(nextKanbanStatus('diagnosing', 'hardware'), 'waiting');
+  assert.equal(nextKanbanStatus('waiting', 'software'), 'ready');
+});

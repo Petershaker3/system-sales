@@ -245,6 +245,10 @@ export interface ReturnableSalePayment {
   readonly method: string;
   readonly amountMinor: number;
   readonly reference: string | null;
+  /** The wallet this payment landed in; the refund leaves the same one. */
+  readonly walletId?: string | null;
+  readonly walletName?: string | null;
+  readonly walletNumber?: string | null;
   readonly alreadyRefundedMinor: number;
   readonly remainingMinor: number;
 }

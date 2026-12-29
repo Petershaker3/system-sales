@@ -2,6 +2,8 @@
 import { computed, onMounted, ref } from 'vue';
 import type { Session } from '../../api/identity';
 import {
+  addRepairFaultPreset,
+  hideRepairFaultPreset,
   cancelRepair,
   createRepair,
   deliverRepair,
@@ -33,7 +35,7 @@ import { listSuppliers, createSupplier, type Supplier } from '../../api/inventor
 import { appearance } from '../../ui/appearance';
 import { withOwnerApproval } from '../../shell/approval';
 import { describeError } from '../../api/errors';
-import { fmtLong, money, moneyInputValue, moneyUnitWord, parseMoney } from '../../ui/format';
+import { fmtDate, fmtLong, money, moneyInputValue, moneyUnitWord, parseMoney } from '../../ui/format';
 import WalletNumberChips from '../pos/WalletNumberChips.vue';
 import { openChatUrl } from '../../ui/external';
 import Icon from '../../ui/Icon.vue';
@@ -182,6 +184,15 @@ const suppliers = ref<readonly Supplier[]>([]);
 const intakeSupplierId = ref('');
 const newSupplierName = ref('');
 const receiptTicket = ref<RepairTicket | null>(null);
+const receiptKind = ref<'intake' | 'delivered'>('intake');
+const LAST_TECH_KEY = 'system-sales:last-repair-technician:v1';
+function rememberedTech(): string {
+  try { return localStorage.getItem(LAST_TECH_KEY) ?? ''; } catch { return ''; }
+}
+function rememberTech(name: string): void {
+  if (!name.trim()) return;
+  try { localStorage.setItem(LAST_TECH_KEY, name.trim()); } catch { /* optional */ }
+}
 const detailLockValue = ref('');
 async function revealDetailLock(): Promise<void> {
   if (!detailTarget.value) return;
@@ -204,9 +215,11 @@ async function confirmPartLine(line: any): Promise<void> {
   } catch (e) { detailError.value = describeError(e); }
 }
 const intakeDepositOverConfirm = ref(false);
+const intakeFreeConfirm = ref(false);
 const intakeRemainingMinor = computed(() => Math.max(0, toMinorFromEgpInput(intakePriceEgp.value) - (intakeDeliverNow.value ? 0 : toMinorFromEgpInput(intakeDepositEgp.value))));
 const overviewModels = ref<readonly string[]>([]);
 const overviewFaults = ref<readonly any[]>([]);
+const overviewTechs = ref<readonly string[]>([]);
 const modelSuggestions = computed(() => [...new Set([...overviewModels.value, ...tickets.value.map((t) => (t as any).modelName || t.deviceName).filter(Boolean)])].slice(0, 80));
 async function loadBrandsSuppliers(): Promise<void> {
   try { brands.value = await listBrands(); } catch { /* demo/legacy */ }
@@ -262,6 +275,8 @@ const detailDueDate = ref(''); const detailDepositEgp = ref('0');
 const detailDepositMethod = ref<RepairPayMethod>('cash'); const detailDepositWalletId = ref<string|null>(null);
 const detailImei = ref(''); const detailNewLock = ref(''); const detailClearLock = ref(false);
 const detailApprovalMethod = ref<'whatsapp'|'call'|'in_shop'>('whatsapp');
+const detailWarrantyDays = ref<number>(14);
+const detailKind = ref<RepairServiceKind>('hardware');
 const detailCustomerApproved = ref(false);
 type DetailLine = { id?: string|null; partName: string; priceEgp: string; supplierId: string; supplierName: string };
 const detailLines = ref<DetailLine[]>([]);
@@ -359,7 +374,7 @@ function showMoreStageTickets(stage: RepairStatusId): void {
 }
 
 const knownTechNames = computed(() => {
-  const set = new Set<string>();
+  const set = new Set<string>(overviewTechs.value);
   for (const t of technicians.value) {
     if (t.technicianName.trim()) set.add(t.technicianName.trim());
   }
@@ -372,9 +387,12 @@ const knownTechNames = computed(() => {
 });
 
 const quickIssueChipsForIntake = computed(() => {
+  // Single source: the DB preset list (seeded/synced by the backend).
+  // Hardcoded defaults are only a fallback before the overview loads;
+  // legacy local presets stay visible until removed.
   const defaults = intakeKind.value === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES;
   const fromDb = overviewFaults.value.filter((f) => f.serviceKind === intakeKind.value && !f.hidden).map((f) => f.label);
-  return [...new Set([...defaults, ...fromDb, ...savedIssuePresets.value[intakeKind.value]])];
+  return [...new Set([...(fromDb.length ? fromDb : defaults), ...savedIssuePresets.value[intakeKind.value]])];
 });
 const dueLabelForSubmission = computed(() => {
   if (intakeDue.value === 'today') return 'النهارده';
@@ -415,7 +433,7 @@ function persistSavedIssuePresets(): void {
   }
 }
 
-function saveIssuePreset(): void {
+async function saveIssuePreset(): Promise<void> {
   const issue = savedIssueDraft.value.trim();
   if (!issue || issue.length > 80) {
     intakeError.value = 'اكتب عطلًا محفوظًا لا يزيد عن 80 حرفًا.';
@@ -425,15 +443,31 @@ function saveIssuePreset(): void {
     intakeError.value = 'العطل موجود بالفعل في القائمة.';
     return;
   }
-  savedIssuePresets.value[intakeKind.value] = [...savedIssuePresets.value[intakeKind.value], issue];
-  persistSavedIssuePresets();
+  try {
+    const preset = await addRepairFaultPreset(issue, intakeKind.value);
+    overviewFaults.value = [...overviewFaults.value.filter((f) => f.id !== preset.id), preset];
+  } catch {
+    // Offline/demo fallback: keep it on this device rather than losing it.
+    savedIssuePresets.value[intakeKind.value] = [...savedIssuePresets.value[intakeKind.value], issue];
+    persistSavedIssuePresets();
+  }
   toggleIssueChip(issue);
   savedIssueDraft.value = '';
   intakeError.value = '';
 }
 
-function removeIssuePreset(issue: string): void {
+async function removeIssuePreset(issue: string): Promise<void> {
   if (!window.confirm(`حذف العطل المحفوظ «${issue}» من القائمة؟`)) return;
+  const preset = overviewFaults.value.find(
+    (f) => f.serviceKind === intakeKind.value && f.label === issue && !f.hidden,
+  );
+  if (preset) {
+    try {
+      await hideRepairFaultPreset(preset.id);
+      overviewFaults.value = overviewFaults.value.map((f) =>
+        f.id === preset.id ? { ...f, hidden: true } : f);
+    } catch (e) { intakeError.value = describeError(e); return; }
+  }
   savedIssuePresets.value[intakeKind.value] = savedIssuePresets.value[intakeKind.value].filter((item) => item !== issue);
   intakeIssueChips.value = intakeIssueChips.value.filter((item) => item !== issue);
   persistSavedIssuePresets();
@@ -461,6 +495,7 @@ async function loadOverview(): Promise<void> {
     if ((res as any).brands?.length) brands.value = (res as any).brands;
     overviewModels.value = (res as any).modelSuggestions ?? [];
     overviewFaults.value = (res as any).faultPresets ?? [];
+    overviewTechs.value = (res as any).technicianSuggestions ?? [];
   } catch (e) {
     if (requestId !== overviewRequestId) return;
     errorBanner.value = describeError(e);
@@ -614,7 +649,7 @@ function openIntakeModal(defaultKind: RepairServiceKind = 'hardware'): void {
   intakeAccessories.value = [];
   intakeDue.value = 'today';
   intakeCustomDueDate.value = '';
-  intakeTech.value = '';
+  intakeTech.value = rememberedTech();
   intakePriceEgp.value = '';
   intakePartsCostEgp.value = '0';
   intakePartName.value = '';
@@ -624,15 +659,22 @@ function openIntakeModal(defaultKind: RepairServiceKind = 'hardware'): void {
   intakePayWalletId.value = null;
   intakeWarrantyDays.value = defaultKind === 'software' ? 0 : 14;
   intakeBrandId.value = ''; intakeCondition.value = ''; intakeAccessoriesOther.value = '';
-  intakeOtherOpen.value = false; intakeSupplierId.value = ''; intakeDepositOverConfirm.value = false;
+  intakeOtherOpen.value = false; intakeSupplierId.value = ''; intakeDepositOverConfirm.value = false; intakeFreeConfirm.value = false;
   void loadBrandsSuppliers();
   showIntake.value = true;
 }
 
 function switchIntakeKind(kind: RepairServiceKind): void {
+  if (intakeKind.value === kind) return;
   intakeKind.value = kind;
+  // A fault description from the other track never carries over.
   intakeIssueChips.value = [];
+  intakeIssueNote.value = '';
+  intakeDepositOverConfirm.value = false;
+  intakeFreeConfirm.value = false;
   if (kind === 'software') {
+    // Software is done at the counter: immediate delivery by default.
+    intakeDeliverNow.value = true;
     intakeDue.value = 'today';
     intakeWarrantyDays.value = 0;
   } else {
@@ -714,8 +756,12 @@ async function submitIntake(): Promise<void> {
     return;
   }
 
-  if (!intakeDeliverNow.value && depositMinor > priceMinor && priceMinor > 0 && !intakeDepositOverConfirm.value) {
+  if (!intakeDeliverNow.value && depositMinor > priceMinor && !intakeDepositOverConfirm.value) {
     intakeError.value = 'العربون أكبر من سعر البيع — أكّد لو ده مقصود.';
+    return;
+  }
+  if (intakeDeliverNow.value && priceMinor === 0 && !intakeFreeConfirm.value) {
+    intakeError.value = 'السعر صفر والتذكرة هتتقفل متسلّمة — أكّد إنها خدمة مجانية أو اكتب السعر.';
     return;
   }
   const brand = brands.value.find((b) => b.id === intakeBrandId.value);
@@ -738,16 +784,25 @@ async function submitIntake(): Promise<void> {
       accessories: accessoriesAll || null,
       dueLabel: dueLabelForSubmission.value,
       estimatedPriceMinor: priceMinor,
-      partsCostMinor: intakeDeliverNow.value ? partsCostForSubmission(canSeeCost.value, partsMinor) : null,
-      partName: intakeDeliverNow.value ? (intakePartName.value.trim() || null) : null,
-      partSupplier: intakeDeliverNow.value ? (intakePartSupplier.value.trim() || null) : null,
+      // Software: «تكلفة كريدت/شير» is a plain cost on the ticket (no
+      // expected part line to confirm later), and «المصدر/السيرفر» rides
+      // the part-name field. Hardware keeps expected-line semantics.
+      partsCostMinor: intakeKind.value === 'software' || intakeDeliverNow.value
+        ? partsCostForSubmission(canSeeCost.value, partsMinor)
+        : null,
+      partName: intakeKind.value === 'software' || intakeDeliverNow.value
+        ? (intakePartName.value.trim() || null)
+        : null,
+      partSupplier: intakeKind.value === 'hardware' && intakeDeliverNow.value
+        ? (intakePartSupplier.value.trim() || null)
+        : null,
       brandId: intakeBrandId.value || null,
       modelName,
       deviceCondition: intakeCondition.value.trim() || null,
       dueAt,
-      expectedPart: !intakeDeliverNow.value && intakePartName.value.trim() ? {
+      expectedPart: intakeKind.value === 'hardware' && !intakeDeliverNow.value && intakePartName.value.trim() ? {
         partName: intakePartName.value.trim(),
-        priceMinor: Math.max(0, partsMinor),
+        priceMinor: canSeeCost.value ? Math.max(0, partsMinor) : 0,
         supplierId: intakeSupplierId.value || null,
         supplierName: intakePartSupplier.value.trim() || null,
       } : null,
@@ -760,7 +815,9 @@ async function submitIntake(): Promise<void> {
       deliverNow: intakeDeliverNow.value,
     });
     showIntake.value = false;
-    if (!intakeDeliverNow.value) receiptTicket.value = created;
+    rememberTech(intakeTech.value);
+    receiptKind.value = intakeDeliverNow.value ? 'delivered' : 'intake';
+    receiptTicket.value = created;
     okBanner.value = intakeDeliverNow.value
       ? `تم تسجيل وتحصيل تذكرة ${created.ticketNo} (${serviceKindLabel(created.serviceKind)}) بنجاح`
       : `تم فتح تذكرة ${created.ticketNo} (${serviceKindLabel(created.serviceKind)}) بنجاح`;
@@ -774,7 +831,7 @@ async function submitIntake(): Promise<void> {
 }
 
 async function advanceStage(ticket: RepairTicket): Promise<void> {
-  const next = nextKanbanStatus(ticket.status);
+  const next = nextKanbanStatus(ticket.status, ticket.serviceKind);
   if (!next) return;
   errorBanner.value = '';
   try {
@@ -790,7 +847,7 @@ async function advanceStage(ticket: RepairTicket): Promise<void> {
 }
 
 async function moveTicketToReady(ticket: RepairTicket): Promise<void> {
-  if (ticket.status !== 'received') return;
+  if (!['received', 'diagnosing', 'waiting'].includes(ticket.status)) return;
   errorBanner.value = '';
   try {
     const updated = await updateRepairStatus({ id: ticket.id, status: 'ready' });
@@ -837,7 +894,7 @@ async function openDeliverModal(ticket: RepairTicket): Promise<void> {
   deliverNote.value = ticket.note ?? '';
   deliverCustomerApproved.value = false;
   deliverConfirmStates.value = {};
-  for (const line of ((ticket as any).partLines ?? [])) if (line.state === 'expected') deliverConfirmStates.value[line.id] = 'used';
+  if (ticket.serviceKind === 'hardware') for (const line of ((ticket as any).partLines ?? [])) if (line.state === 'expected') deliverConfirmStates.value[line.id] = 'used';
 }
 
 const deliverRemainingMinor = computed(() => {
@@ -868,8 +925,11 @@ async function submitDeliver(): Promise<void> {
   }
   deliverSubmitting.value = true;
   try {
-    const confirmations = Object.entries(deliverConfirmStates.value).map(([lineId, state]) => ({ lineId, state }));
-    const hasExpected = ((deliverTarget.value as any).partLines ?? []).some((l: any) => l.state === 'expected');
+    const confirmations = deliverTarget.value.serviceKind === 'hardware'
+      ? Object.entries(deliverConfirmStates.value).map(([lineId, state]) => ({ lineId, state }))
+      : [];
+    const hasExpected = deliverTarget.value.serviceKind === 'hardware' &&
+      ((deliverTarget.value as any).partLines ?? []).some((l: any) => l.state === 'expected');
     const save = () => deliverRepair({
       id: deliverTarget.value!.id,
       finalPriceMinor: finalMinor,
@@ -888,8 +948,11 @@ async function submitDeliver(): Promise<void> {
     if ((outcome as any).status === 'cancelled') return;
     const delivered = (outcome as any).value;
     deliverTarget.value = null;
+    rememberTech(deliverTech.value);
     okBanner.value = `تم تسليم جهاز ${delivered.deviceName} (${delivered.ticketNo}) وتحصيل الحساب بنجاح`;
     await loadOverview();
+    receiptKind.value = 'delivered';
+    receiptTicket.value = delivered;
     emit('changed');
   } catch (e) {
     deliverError.value = describeError(e);
@@ -925,6 +988,8 @@ async function openDetailModal(ticket: RepairTicket): Promise<void> {
   detailDepositWalletId.value = (ticket as any).depositWalletId ?? null;
   detailImei.value = ticket.imei ?? ''; detailNewLock.value = ''; detailClearLock.value = false;
   detailCustomerApproved.value = false;
+  detailWarrantyDays.value = ticket.warrantyDays;
+  detailKind.value = ticket.serviceKind;
   detailLines.value = ((ticket as any).partLines ?? []).filter((l:any)=>l.state==='expected').map((l:any)=>({ id:l.id, partName:l.partName, priceEgp: moneyInputValue(l.priceMinor ?? 0), supplierId:l.supplierId ?? '', supplierName:l.supplierName ?? '' }));
   void loadBrandsSuppliers();
   detailPartIssues.value = [];
@@ -1155,13 +1220,19 @@ async function saveDetailChanges(): Promise<void> {
   const threshold = Math.max(t.originalEstimatedPriceMinor ?? t.estimatedPriceMinor ?? 0, t.approvedPriceMinor ?? 0);
   const needsApproval = estMinor > threshold && estMinor !== t.estimatedPriceMinor;
   if (needsApproval && !detailCustomerApproved.value) { detailError.value = 'السعر أكبر من المتفق عليه — سجّل موافقة العميل.'; return; }
-  const lines = detailLines.value.filter(l=>l.partName.trim()).map(l=>({ id:l.id ?? null, partName:l.partName.trim(), priceMinor: Math.max(0,toMinorFromEgpInput(l.priceEgp)), supplierId:l.supplierId || null, supplierName: suppliers.value.find(x=>x.id===l.supplierId)?.name ?? (l.supplierName.trim() || null) }));
+  const isSoftwareDetail = detailKind.value === 'software';
+  const lines = isSoftwareDetail ? [] : detailLines.value.filter(l=>l.partName.trim()).map(l=>({ id:l.id ?? null, partName:l.partName.trim(), priceMinor: canSeeCost.value ? Math.max(0,toMinorFromEgpInput(l.priceEgp)) : (oldLinePrice(l.id)), supplierId:l.supplierId || null, supplierName: suppliers.value.find(x=>x.id===l.supplierId)?.name ?? (l.supplierName.trim() || null) }));
+  function oldLinePrice(id?: string | null): number {
+    const old = ((t.partLines ?? []) as any[]).find((l:any)=>l.id===id);
+    return old?.priceMinor ?? 0;
+  }
   const oldLines = (t.partLines ?? []).filter((l:any)=>l.state==='expected');
-  const linesChanged = JSON.stringify(lines.map(l=>[l.id,l.partName,l.priceMinor,l.supplierId])) !== JSON.stringify(oldLines.map((l:any)=>[l.id,l.partName,l.priceMinor ?? 0,l.supplierId ?? null]));
+  const linesChanged = !isSoftwareDetail && JSON.stringify(lines.map(l=>[l.id,l.partName,l.priceMinor,l.supplierId])) !== JSON.stringify(oldLines.map((l:any)=>[l.id,l.partName,l.priceMinor ?? 0,l.supplierId ?? null]));
   const moneyPartChanged = estMinor !== t.estimatedPriceMinor || depositMinor !== t.depositMinor ||
+    detailKind.value !== t.serviceKind ||
     (depositMinor>0 && (detailDepositMethod.value !== (t.depositPayMethod ?? t.payMethod) || detailDepositWalletId.value !== (t.depositWalletId ?? null))) ||
     linesChanged || !!detailNewLock.value.trim() || detailClearLock.value ||
-    (oldLines.length===0 && ((t.partsCostMinor !== null && partsMinor !== t.partsCostMinor) || detailPartName.value.trim() !== (t.partName ?? '') || detailPartSupplier.value.trim() !== (t.partSupplier ?? '')));
+    ((isSoftwareDetail || oldLines.length===0) && ((t.partsCostMinor !== null && canSeeCost.value && partsMinor !== t.partsCostMinor) || detailPartName.value.trim() !== (t.partName ?? '') || detailPartSupplier.value.trim() !== (t.partSupplier ?? '')));
   detailSubmitting.value = true;
   try {
     const ticketId = t.id;
@@ -1183,13 +1254,17 @@ async function saveDetailChanges(): Promise<void> {
         technicianName: detailTech.value.trim() || null, clearTechnician: !detailTech.value.trim(),
         note: detailNote.value.trim(),
         estimatedPriceMinor: estMinor,
-        partsCostMinor: oldLines.length || lines.length ? null : partsCostForSubmission(canSeeCost.value, partsMinor),
+        partsCostMinor: !isSoftwareDetail && (oldLines.length || lines.length) ? null : partsCostForSubmission(canSeeCost.value, partsMinor),
         depositMinor, depositPayMethod: depositMinor>0 ? detailDepositMethod.value : null,
         depositWalletId: detailDepositWalletId.value, clearDepositWallet: !detailDepositWalletId.value,
-        partLines: (oldLines.length || lines.length) ? lines : null,
+        partLines: !isSoftwareDetail && (oldLines.length || lines.length) ? lines : null,
         customerApproval: needsApproval ? { approvedPriceMinor: estMinor, approvalMethod: detailApprovalMethod.value } : null,
         imei: detailImei.value.trim() || null, clearImei: !detailImei.value.trim(),
         deviceLock: detailNewLock.value.trim() || null, clearDeviceLock: detailClearLock.value,
+        warrantyDays: detailWarrantyDays.value,
+        serviceKind: detailKind.value,
+        partName: detailPartName.value.trim(),
+        partSupplier: detailPartSupplier.value.trim(),
       });
       if (detailStatus.value !== t.status) {
         updated = await updateRepairStatus({ id: ticketId, status: detailStatus.value });
@@ -1197,7 +1272,7 @@ async function saveDetailChanges(): Promise<void> {
       return updated;
     };
     const outcome = moneyPartChanged
-      ? await withOwnerApproval(save, 'تعديل فلوس أو قطعة في صيانة')
+      ? await withOwnerApproval(save, detailKind.value !== t.serviceKind ? 'تصحيح نوع الخدمة في صيانة' : 'تعديل فلوس أو قطعة في صيانة')
       : { status: 'done' as const, value: await save() };
     if ((outcome as any).status === 'cancelled') return;
     const updated = (outcome as any).value;
@@ -1788,7 +1863,6 @@ onMounted(async () => {
                     المرحلة الجاية ←
                   </button>
                   <button
-                    v-if="r.status === 'received'"
                     type="button"
                     class="btn sm ok"
                     :aria-label="`نقل التذكرة ${r.ticketNo} إلى جاهز للتسليم`"
@@ -1837,7 +1911,7 @@ onMounted(async () => {
     >
       <div style="display: grid; gap: 12px">
         <p class="sub">
-          تاريخ استرشادي من سجل التذكرة: {{ new Date(cancellationDateTarget.suggestedAt).toLocaleDateString('ar-EG') }}.
+          تاريخ استرشادي من سجل التذكرة: <bdi class="num">{{ fmtDate(new Date(cancellationDateTarget.suggestedAt)) }}</bdi>.
           لم يتم اعتماده تلقائيًا.
         </p>
         <label class="field">
@@ -1880,8 +1954,8 @@ onMounted(async () => {
       <div v-if="intakeError" class="banner err" role="alert" style="margin-bottom: 12px">{{ intakeError }}</div>
       <div class="row" style="justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px">
         <div class="seg" role="tablist" aria-label="مسار التذكرة">
-          <button type="button" :class="{ active: intakeKind === 'hardware' }" data-intake-kind="hardware" @click="switchIntakeKind('hardware')">صيانة هاردوير</button>
-          <button type="button" :class="{ active: intakeKind === 'software' }" data-intake-kind="software" @click="switchIntakeKind('software')">سوفت وير</button>
+          <button type="button" :class="{ active: intakeKind === 'hardware' }" data-intake-kind="hardware" @click="switchIntakeKind('hardware')"><Icon name="wrench" /> صيانة هاردوير</button>
+          <button type="button" :class="{ active: intakeKind === 'software' }" data-intake-kind="software" @click="switchIntakeKind('software')"><Icon name="zap" /> سوفت وير</button>
         </div>
         <label class="switch-field" data-intake-deliver-now>
           <span class="switch"><input v-model="intakeDeliverNow" type="checkbox" /><span></span></span>
@@ -1890,7 +1964,7 @@ onMounted(async () => {
       </div>
 
       <!-- الأساسيات: السعر والعربون فوق خالص -->
-      <div class="form-grid cols-3" data-intake-basics>
+      <div class="form-grid" :class="{ 'cols-3': !intakeDeliverNow }" data-intake-basics>
         <label class="field">
           <span class="lbl">{{ intakeDeliverNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span>
           <input v-model="intakePriceEgp" type="number" min="0" class="input" placeholder="0" data-intake-price data-autofocus />
@@ -1901,12 +1975,16 @@ onMounted(async () => {
         </label>
         <div v-if="!intakeDeliverNow" class="field">
           <span class="lbl">الباقي على العميل</span>
-          <strong class="num" style="font-size: 18px" data-intake-remaining>{{ egp(intakeRemainingMinor) }}</strong>
+          <strong class="readout num" data-intake-remaining>{{ egp(intakeRemainingMinor) }}</strong>
         </div>
       </div>
-      <label v-if="!intakeDeliverNow && toMinorFromEgpInput(intakeDepositEgp) > toMinorFromEgpInput(intakePriceEgp) && toMinorFromEgpInput(intakePriceEgp) > 0" class="row" style="gap: 8px; margin-top: 8px">
+      <label v-if="!intakeDeliverNow && toMinorFromEgpInput(intakeDepositEgp) > toMinorFromEgpInput(intakePriceEgp)" class="row" style="gap: 8px; margin-top: 8px">
         <input v-model="intakeDepositOverConfirm" type="checkbox" data-intake-deposit-over />
         <span class="small">العربون أكبر من السعر، وده مقصود</span>
+      </label>
+      <label v-if="intakeDeliverNow && toMinorFromEgpInput(intakePriceEgp) === 0" class="row" style="gap: 8px; margin-top: 8px">
+        <input v-model="intakeFreeConfirm" type="checkbox" data-intake-free />
+        <span class="small">خدمة مجانية فعلًا (سعر صفر)</span>
       </label>
       <div v-if="intakeDeliverNow || toMinorFromEgpInput(intakeDepositEgp) > 0" class="form-grid" style="margin-top: 10px">
         <label class="field">
@@ -1921,7 +1999,7 @@ onMounted(async () => {
       <div class="form-grid" style="margin-top: 12px">
         <label class="field">
           <span class="lbl">رقم العميل</span>
-          <input v-model="intakePhone" type="tel" class="input" placeholder="010xxxxxxxx" data-intake-phone @input="onIntakePhoneInput" />
+          <input v-model="intakePhone" type="tel" dir="ltr" class="input" placeholder="010xxxxxxxx" data-intake-phone @input="onIntakePhoneInput" />
         </label>
         <label class="field">
           <span class="lbl">الشركة</span>
@@ -1953,7 +2031,7 @@ onMounted(async () => {
         <div class="row" style="gap: 8px; margin-top: 8px; flex-wrap: wrap">
           <input v-model="savedIssueDraft" type="text" class="input" maxlength="80" placeholder="+ عيب جديد يتحفظ" data-saved-issue-draft @keydown.enter.prevent="saveIssuePreset" />
           <button type="button" class="btn sm" data-save-issue-preset @click="saveIssuePreset">حفظ العيب</button>
-          <button v-for="iss in savedIssuePresets[intakeKind]" :key="'del-'+iss" type="button" class="btn sm ghost" :data-remove-issue-preset="iss" @click="removeIssuePreset(iss)">حذف «{{ iss }}»</button>
+          <button v-for="iss in quickIssueChipsForIntake.filter((x) => !(intakeKind === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES).includes(x))" :key="'del-'+iss" type="button" class="btn sm ghost" :data-remove-issue-preset="iss" @click="removeIssuePreset(iss)">حذف «{{ iss }}»</button>
           <input v-model="intakeIssueNote" type="text" class="input" placeholder="وصف إضافي للعيب..." data-intake-issue />
         </div>
       </div>
@@ -1967,17 +2045,32 @@ onMounted(async () => {
         </div>
       </div>
 
+      <div class="form-grid" style="margin-top: 12px">
+        <label class="field">
+          <span class="lbl">الفني المسؤول</span>
+          <input v-model="intakeTech" type="text" class="input" placeholder="اسم الفني" list="repair-tech-history" data-intake-tech />
+          <datalist id="repair-tech-history"><option v-for="t in knownTechNames" :key="t" :value="t" /></datalist>
+        </label>
+        <label class="field">
+          <span class="lbl">مدة الضمان</span>
+          <select v-model="intakeWarrantyDays" class="input" data-intake-warranty>
+            <option v-for="w in REPAIR_WARRANTY_OPTIONS" :key="w.days" :value="w.days">{{ w.label }}</option>
+          </select>
+          <span v-if="intakeWarrantyDays > 0" class="hint">الضمان ينتهي <bdi class="num">{{ fmtDate(new Date(Date.now() + intakeWarrantyDays * 86400000)) }}</bdi></span>
+        </label>
+      </div>
+
       <div class="form-grid cols-3" style="margin-top: 12px">
         <label class="field">
-          <span class="lbl">القطعة المتوقعة (اختياري)</span>
-          <input v-model="intakePartName" type="text" class="input" placeholder="مثال: شاشة أصلية" data-intake-part-name />
+          <span class="lbl">{{ intakeKind === 'software' ? 'المصدر/السيرفر (اختياري)' : 'القطعة المتوقعة (اختياري)' }}</span>
+          <input v-model="intakePartName" type="text" class="input" :placeholder="intakeKind === 'software' ? 'مثال: اسم السيرفر أو مصدر الكريدت' : 'مثال: شاشة أصلية'" data-intake-part-name />
         </label>
         <label v-if="canSeeCost" class="field">
-          <span class="lbl">سعر القطعة ({{ moneyUnitWord() }})</span>
+          <span class="lbl">{{ intakeKind === 'software' ? 'تكلفة كريدت/شير' : 'سعر القطعة' }} ({{ moneyUnitWord() }})</span>
           <input v-model="intakePartsCostEgp" type="number" min="0" class="input" placeholder="0" data-intake-parts-cost />
-          <span class="sub muted small">متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.</span>
+          <span class="hint">{{ intakeKind === 'software' ? 'اللي اتصرف كريدت/شير على العملية — بيتحسب من الربح عند التسليم.' : 'متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.' }}</span>
         </label>
-        <label class="field">
+        <label v-if="intakeKind === 'hardware'" class="field">
           <span class="lbl">المورد</span>
           <span class="row" style="gap: 6px">
             <select v-model="intakeSupplierId" class="input" data-intake-supplier @change="intakePartSupplier = suppliers.find((x) => x.id === intakeSupplierId)?.name ?? ''">
@@ -2017,7 +2110,7 @@ onMounted(async () => {
         <div class="field">
           <label class="lbl" for="repair-intake-imei">IMEI (اختياري)</label>
           <div class="row" style="gap: 6px; align-items: center">
-            <input id="repair-intake-imei" v-model="intakeImei" type="text" class="input" placeholder="اختياري" data-intake-imei />
+            <input id="repair-intake-imei" v-model="intakeImei" type="text" dir="ltr" class="input" placeholder="اختياري" data-intake-imei />
             <CameraScanButton :compact="true" data-intake-scan-imei @scan="onIntakeScan" />
           </div>
         </div>
@@ -2031,11 +2124,11 @@ onMounted(async () => {
       </template>
     </Modal>
 
-    <Modal v-if="receiptTicket" title="إيصال استلام" :sub="`تذكرة ${receiptTicket.ticketNo} — ${receiptTicket.deviceName}`" size="sm" @close="receiptTicket = null">
-      <p class="sub">التذكرة اتحفظت. ابعت الإيصال للعميل واتساب، الرسالة جاهزة للإرسال وانت اللي تدوس إرسال.</p>
+    <Modal v-if="receiptTicket" :title="receiptKind === 'delivered' ? 'إيصال تسليم' : 'إيصال استلام'" :sub="`تذكرة ${receiptTicket.ticketNo} — ${receiptTicket.deviceName}`" size="sm" @close="receiptTicket = null">
+      <p class="sub">{{ receiptKind === 'delivered' ? 'الجهاز اتسلّم والحساب اتحصّل. ابعت إيصال التسليم للعميل واتساب، الرسالة جاهزة للإرسال وانت اللي تدوس إرسال.' : 'التذكرة اتحفظت. ابعت الإيصال للعميل واتساب، الرسالة جاهزة للإرسال وانت اللي تدوس إرسال.' }}</p>
       <p v-if="!receiptTicket.customerPhone" class="sub muted">مفيش رقم عميل، فواتساب مش متاح. الطباعة موجودة لو عندك مكنة.</p>
       <template #foot>
-        <button type="button" class="btn primary" :disabled="!receiptTicket.customerPhone" data-repair-receipt-wa @click="sendTicketWhatsApp(receiptTicket, 'intake')">إيصال واتساب</button>
+        <button type="button" class="btn primary" :disabled="!receiptTicket.customerPhone" data-repair-receipt-wa @click="sendTicketWhatsApp(receiptTicket, receiptKind)">إيصال واتساب</button>
         <button type="button" class="btn" data-repair-receipt-print @click="printReceipt">طباعة</button>
         <button type="button" class="btn ghost" @click="receiptTicket = null">إغلاق</button>
       </template>
@@ -2072,7 +2165,7 @@ onMounted(async () => {
             <span class="lbl">
               {{
                 deliverTarget.serviceKind === 'software'
-                  ? `التكلفة الداخلية (${moneyUnitWord()})`
+                  ? `تكلفة كريدت/شير (${moneyUnitWord()})`
                   : `تكلفة قطع الغيار (${moneyUnitWord()})`
               }}
             </span>
@@ -2168,19 +2261,19 @@ onMounted(async () => {
                 {{ w.label }}
               </option>
             </select>
-            <span v-if="deliverWarrantyDays > 0" class="sub muted small" data-deliver-warranty-end>
-              الضمان ينتهي {{ new Date(Date.now() + deliverWarrantyDays * 86400000).toLocaleDateString('ar-EG') }}
+            <span v-if="deliverWarrantyDays > 0" class="hint" data-deliver-warranty-end>
+              الضمان ينتهي <bdi class="num">{{ fmtDate(new Date(Date.now() + deliverWarrantyDays * 86400000)) }}</bdi>
             </span>
           </label>
         </div>
 
-        <div v-if="(deliverTarget as any).partLines?.length" class="field" data-deliver-part-lines>
+        <div v-if="deliverTarget.serviceKind === 'hardware' && (deliverTarget as any).partLines?.length" class="field" data-deliver-part-lines>
           <span class="lbl">القطع: أكّد المستخدمة فعلًا قبل التسليم</span>
           <div v-for="line in (deliverTarget as any).partLines" :key="line.id" class="row" style="justify-content: space-between; gap: 8px">
             <span><bdi dir="auto">{{ line.partName }}</bdi> · {{ line.state === 'used' ? 'مستخدمة' : line.state === 'removed' ? 'اتشالت' : 'متوقعة' }}</span>
             <span v-if="canSeeCost" class="num">{{ egp(line.priceMinor ?? 0) }}</span>
           </div>
-          <span class="sub muted small">تأكيد القطع هنا بموافقة المالك برقمه.</span>
+          <span class="hint">تأكيد القطع هنا بموافقة المالك برقمه.</span>
           <div v-for="line in (deliverTarget as any).partLines.filter((l:any)=>l.state==='expected')" :key="'confirm-'+line.id" class="row" style="gap:6px;align-items:center">
             <span class="small">{{ line.partName }}:</span>
             <button type="button" class="btn sm" :class="{primary: deliverConfirmStates[line.id]==='used'}" :data-deliver-confirm-used="line.id" @click="deliverConfirmStates[line.id]='used'">اتركبت فعلًا</button>
@@ -2331,8 +2424,26 @@ onMounted(async () => {
               v-model="detailTech"
               type="text"
               class="input"
+              list="repair-tech-history"
               data-detail-tech
             />
+            <datalist id="repair-tech-history"><option v-for="t in knownTechNames" :key="t" :value="t" /></datalist>
+          </label>
+
+          <label class="field">
+            <span class="lbl">نوع الخدمة (تصحيحه بموافقة المالك)</span>
+            <select v-model="detailKind" class="input" data-detail-kind>
+              <option value="hardware">صيانة هاردوير</option>
+              <option value="software">سوفت وير</option>
+            </select>
+          </label>
+
+          <label class="field">
+            <span class="lbl">مدة الضمان</span>
+            <select v-model="detailWarrantyDays" class="input" data-detail-warranty>
+              <option v-for="w in REPAIR_WARRANTY_OPTIONS" :key="w.days" :value="w.days">{{ w.label }}</option>
+            </select>
+            <span v-if="detailWarrantyDays > 0" class="hint">الضمان ينتهي <bdi class="num">{{ fmtDate(new Date((detailTarget.deliveredAt ?? Date.now()) + detailWarrantyDays * 86400000)) }}</bdi></span>
           </label>
 
           <label class="field">
@@ -2350,8 +2461,7 @@ onMounted(async () => {
 
           <label v-if="canSeeCost" class="field">
             <span class="lbl">
-              {{ detailTarget.status === 'delivered' ? 'التكلفة النهائية' : 'التكلفة التقديرية' }}
-              {{ detailTarget.serviceKind === 'software' ? 'الداخلية' : 'للقطع' }} ({{ moneyUnitWord() }})
+              {{ detailKind === 'software' ? 'تكلفة كريدت/شير' : (detailTarget.status === 'delivered' ? 'تكلفة القطع النهائية' : 'تكلفة القطع التقديرية') }} ({{ moneyUnitWord() }})
             </span>
             <input
               v-model="detailPartsCostEgp"
@@ -2363,21 +2473,21 @@ onMounted(async () => {
               :disabled="detailPartIssues.length > 0"
               data-detail-parts-cost
             />
-            <span v-if="detailTarget.status !== 'delivered'" class="sub muted small">لا تدخل صافي الربح الفعلي إلا بعد التسليم.</span>
+            <span v-if="detailTarget.status !== 'delivered'" class="hint">لا تدخل صافي الربح الفعلي إلا بعد التسليم.</span>
           </label>
 
           <label class="field">
-            <span class="lbl">اسم القطعة</span>
+            <span class="lbl">{{ detailKind === 'software' ? 'المصدر/السيرفر' : 'اسم القطعة' }}</span>
             <input
               v-model="detailPartName"
               type="text"
               class="input"
-              placeholder="مثال: شاشة A15 أصلية"
+              :placeholder="detailKind === 'software' ? 'اسم السيرفر أو مصدر الكريدت' : 'مثال: شاشة A15 أصلية'"
               data-detail-part-name
             />
           </label>
 
-          <label class="field">
+          <label v-if="detailKind === 'hardware'" class="field">
             <span class="lbl">المورد</span>
             <input
               v-model="detailPartSupplier"
@@ -2390,7 +2500,7 @@ onMounted(async () => {
         </div>
 
         <div v-if="detailTarget.status !== 'cancelled'" class="form-grid" data-detail-full-edit>
-          <label class="field"><span class="lbl">رقم العميل</span><input v-model="detailCustomerPhone" class="input" data-detail-phone /></label>
+          <label class="field"><span class="lbl">رقم العميل</span><input v-model="detailCustomerPhone" type="tel" dir="ltr" class="input" data-detail-phone /></label>
           <label class="field"><span class="lbl">اسم العميل (اختياري)</span><input v-model="detailCustomerName" class="input" data-detail-customer /></label>
           <label class="field"><span class="lbl">الشركة</span><select v-model="detailBrandId" class="input" data-detail-brand><option value="">من غير شركة</option><option v-for="b in brands.filter(x=>!x.hidden)" :key="b.id" :value="b.id">{{ b.name }}</option></select></label>
           <label class="field"><span class="lbl">الموديل</span><input v-model="detailModel" class="input" list="repair-model-history" data-detail-model /></label>
@@ -2401,15 +2511,15 @@ onMounted(async () => {
           <label class="field"><span class="lbl">موعد التسليم</span><input v-model="detailDueDate" type="date" class="input" data-detail-due /></label>
           <label class="field"><span class="lbl">العربون ({{ moneyUnitWord() }})</span><input v-model="detailDepositEgp" type="number" min="0" class="input" data-detail-deposit /></label>
           <label v-if="toMinorFromEgpInput(detailDepositEgp)>0" class="field"><span class="lbl">طريقة دفع العربون</span><select v-model="detailDepositMethod" class="input" data-detail-deposit-method><option v-for="m in REPAIR_PAY_METHODS" :key="m.id" :value="m.id">{{ m.label }}</option></select><WalletNumberChips :method="detailDepositMethod" v-model="detailDepositWalletId" /></label>
-          <label class="field"><span class="lbl">IMEI (اختياري)</span><input v-model="detailImei" class="input" data-detail-imei /></label>
+          <label class="field"><span class="lbl">IMEI (اختياري)</span><input v-model="detailImei" dir="ltr" class="input" data-detail-imei /></label>
           <label class="field"><span class="lbl">رمز قفل جديد (اختياري، بموافقة المالك)</span><input v-model="detailNewLock" type="password" autocomplete="off" class="input" data-detail-new-lock /></label>
           <label class="row" style="gap:8px;align-items:center"><input v-model="detailClearLock" type="checkbox" data-detail-clear-lock /><span>امسح رمز القفل</span></label>
         </div>
-        <div v-if="detailTarget.status !== 'cancelled'" class="field" data-detail-lines-edit>
+        <div v-if="detailTarget.status !== 'cancelled' && detailKind === 'hardware'" class="field" data-detail-lines-edit>
           <span class="lbl">القطع المتوقعة</span>
           <div v-for="(line,i) in detailLines" :key="line.id ?? i" class="row" style="gap:6px;flex-wrap:wrap">
             <input v-model="line.partName" class="input" placeholder="اسم القطعة" :data-detail-line-name="i" />
-            <input v-model="line.priceEgp" type="number" min="0" class="input" placeholder="سعرها" :data-detail-line-price="i" />
+            <input v-if="canSeeCost" v-model="line.priceEgp" type="number" min="0" class="input" placeholder="سعرها" :data-detail-line-price="i" />
             <select v-model="line.supplierId" class="input" :data-detail-line-supplier="i"><option value="">من غير مورد</option><option v-for="sup in suppliers" :key="sup.id" :value="sup.id">{{ sup.name }}</option></select>
             <button type="button" class="btn sm ghost" @click="detailLines.splice(i,1)">شيل</button>
           </div>

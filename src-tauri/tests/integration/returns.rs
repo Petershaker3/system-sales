@@ -896,3 +896,207 @@ async fn concurrent_historical_repair_and_normal_refund_share_the_same_capacity(
     let total: i64 = sqlx::query_scalar("SELECT SUM(amount_minor) FROM refund_allocation_effective WHERE original_payment_id='p'").fetch_one(&pool).await.expect("sum");
     assert_eq!(total, 100);
 }
+
+#[tokio::test]
+async fn invoice_correction_ownership_seller_own_only_manager_all() {
+    let (pool, tokens, manager_uid, seller_uid, cable_id, charger_id) =
+        setup_shop_for_returns().await;
+    // Setup ends logged in as the first seller (Youssef).
+    let line = |product_id: &String, quantity: i64| SaleLineWithUnitInput {
+        product_id: product_id.clone(),
+        quantity,
+        warranty_start: None,
+        warranty_end: None,
+        imei: None,
+    };
+    let seller_sale = sales::record_sale_with_discounts(
+        &pool, tokens.as_ref(), &[line(&cable_id, 3)], Some(60_000), None, None, 0, &[0],
+    )
+    .await
+    .expect("seller sale");
+    let seller_line = sales::inspect_sale_for_return(&pool, tokens.as_ref(), &seller_sale.sale_id)
+        .await
+        .expect("seller inspects own invoice")
+        .lines[0]
+        .line_id
+        .clone();
+
+    // Manager records a sale of their own and creates a second seller.
+    auth::login(&pool, tokens.as_ref(), manager_uid, PASSWORD)
+        .await
+        .expect("manager login");
+    session::reauthenticate(&pool, tokens.as_ref(), PASSWORD)
+        .await
+        .expect("manager reauthenticate");
+    let manager_sale = sales::record_sale_with_discounts(
+        &pool, tokens.as_ref(), &[line(&charger_id, 1)], Some(35_000), None, None, 0, &[0],
+    )
+    .await
+    .expect("manager sale");
+    let manager_session = session::resolve(&pool, tokens.as_ref())
+        .await
+        .expect("manager session");
+    let other_seller_uid = users::create_user(
+        &pool,
+        &manager_session,
+        "Marina",
+        "marina",
+        Role::Sales,
+        PASSWORD,
+    )
+    .await
+    .expect("create other seller");
+
+    // Manager sees and inspects every invoice.
+    let manager_list = sales::list_recent_sales_for_return(&pool, tokens.as_ref(), None, None, None)
+        .await
+        .expect("manager correction list");
+    assert!(manager_list.iter().any(|r| r.sale_id == seller_sale.sale_id));
+    assert!(manager_list.iter().any(|r| r.sale_id == manager_sale.sale_id));
+    sales::inspect_sale_for_return(&pool, tokens.as_ref(), &seller_sale.sale_id)
+        .await
+        .expect("manager inspects seller invoice");
+
+    // The other seller: list holds neither invoice, and inspect / return /
+    // exchange / cancel on the first seller's invoice are all refused in
+    // the backend, owner PIN approval notwithstanding.
+    auth::login(&pool, tokens.as_ref(), other_seller_uid, PASSWORD)
+        .await
+        .expect("other seller login");
+    let other_list = sales::list_recent_sales_for_return(&pool, tokens.as_ref(), None, None, None)
+        .await
+        .expect("other seller correction list");
+    assert!(!other_list.iter().any(|r| r.sale_id == seller_sale.sale_id));
+    assert!(!other_list.iter().any(|r| r.sale_id == manager_sale.sale_id));
+    let denied = |err: SaleServiceError| {
+        assert!(
+            matches!(err, SaleServiceError::Identity(DomainError::PermissionDenied)),
+            "expected PermissionDenied, got {err:?}"
+        );
+    };
+    denied(
+        sales::inspect_sale_for_return(&pool, tokens.as_ref(), &seller_sale.sale_id)
+            .await
+            .expect_err("other seller cannot inspect"),
+    );
+    let return_input = [SaleReturnLineInput {
+        sale_line_id: seller_line.clone(),
+        quantity: 1,
+        condition: "intact".to_owned(),
+    }];
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approves");
+    denied(
+        sales::record_sale_return(
+            &pool, tokens.as_ref(), &seller_sale.sale_id, &return_input, "رغبة العميل", None,
+        )
+        .await
+        .expect_err("other seller cannot return"),
+    );
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approves exchange");
+    denied(
+        sales::record_sale_exchange(
+            &pool,
+            tokens.as_ref(),
+            &seller_sale.sale_id,
+            &return_input,
+            "استبدال",
+            None,
+            &[line(&charger_id, 1)],
+            &[0],
+            0,
+            Some(&[SalePaymentInput {
+                method: "cash".to_owned(),
+                amount_minor: 35_000,
+                reference: None,
+                wallet_id: None,
+            }]),
+            None,
+        )
+        .await
+        .expect_err("other seller cannot exchange"),
+    );
+    denied(
+        sales::cancel_sale(&pool, tokens.as_ref(), &seller_sale.sale_id, "إلغاء")
+            .await
+            .expect_err("other seller cannot cancel"),
+    );
+
+    // The owning seller: list holds only their invoice; return and then
+    // exchange on it both work under the owner PIN.
+    auth::login(&pool, tokens.as_ref(), seller_uid, PASSWORD)
+        .await
+        .expect("owning seller login");
+    let own_list = sales::list_recent_sales_for_return(&pool, tokens.as_ref(), None, None, None)
+        .await
+        .expect("owning seller correction list");
+    assert!(own_list.iter().any(|r| r.sale_id == seller_sale.sale_id));
+    assert!(!own_list.iter().any(|r| r.sale_id == manager_sale.sale_id));
+    denied(
+        sales::inspect_sale_for_return(&pool, tokens.as_ref(), &manager_sale.sale_id)
+            .await
+            .expect_err("seller cannot inspect manager invoice"),
+    );
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approves own return");
+    let returned = sales::record_sale_return(
+        &pool, tokens.as_ref(), &seller_sale.sale_id, &return_input, "رغبة العميل", None,
+    )
+    .await
+    .expect("owning seller returns own invoice");
+    assert_eq!(returned.refund_minor, 20_000);
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approves own exchange");
+    let exchanged = sales::record_sale_exchange(
+        &pool,
+        tokens.as_ref(),
+        &seller_sale.sale_id,
+        &return_input,
+        "استبدال",
+        None,
+        &[line(&charger_id, 1)],
+        &[0],
+        0,
+        Some(&[SalePaymentInput {
+            method: "cash".to_owned(),
+            amount_minor: 35_000,
+            reference: None,
+            wallet_id: None,
+        }]),
+        None,
+    )
+    .await
+    .expect("owning seller exchanges own invoice");
+    assert_eq!(exchanged.net_difference_minor, 15_000);
+
+    // Manager cancels the manager's own sale, and can also cancel a fresh
+    // seller invoice outright (manager = all invoices).
+    auth::login(&pool, tokens.as_ref(), seller_uid, PASSWORD)
+        .await
+        .expect("seller login again");
+    let fresh_seller_sale = sales::record_sale_with_discounts(
+        &pool, tokens.as_ref(), &[line(&cable_id, 1)], Some(20_000), None, None, 0, &[0],
+    )
+    .await
+    .expect("fresh seller sale");
+    auth::login(&pool, tokens.as_ref(), manager_uid, PASSWORD)
+        .await
+        .expect("manager login again");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approves cancel");
+    sales::cancel_sale(&pool, tokens.as_ref(), &fresh_seller_sale.sale_id, "إلغاء")
+        .await
+        .expect("manager cancels seller invoice");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+        .await
+        .expect("owner approves second cancel");
+    sales::cancel_sale(&pool, tokens.as_ref(), &manager_sale.sale_id, "إلغاء")
+        .await
+        .expect("manager cancels own invoice");
+}

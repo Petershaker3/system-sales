@@ -30,6 +30,7 @@ import { appearance, discountLimitPctNum, enabledPayMethods } from '../../ui/app
 import { countWord, kindsWord, money, monthsTxt, num, pcsWord } from '../../ui/format';
 
 import Icon from '../../ui/Icon.vue';
+import Modal from '../../ui/Modal.vue';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import type { ScanReading } from '../../ui/scan';
 import { beep, toast } from '../../ui/toast';
@@ -81,7 +82,7 @@ const query = ref('');
 const highlighted = ref(0);
 const chip = ref<string>('top');
 const modal = ref<
-  null | 'pay' | 'qty' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns'
+  null | 'pay' | 'qty' | 'clear' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns'
 >(null);
 /** «إضافة صيانة / سوفت وير» من غير ما يسيب الفاتورة (2026-11-02). */
 const quickRepair = ref(false);
@@ -686,6 +687,13 @@ function newTab(): void {
     return;
   }
   cart.hold(state);
+  focusSearch();
+}
+
+function clearCart(): void {
+  cart.clear(state);
+  modal.value = null;
+  toast('اتمسحت السلة', 'info');
   focusSearch();
 }
 
@@ -1655,6 +1663,17 @@ const KEYS: readonly [string, string][] = [
           >
             انتظار <kbd>F8</kbd>
           </button>
+          <button
+            id="pos-clear-btn"
+            type="button"
+            class="btn ghost danger"
+            :disabled="empty"
+            title="مسح السلة"
+            data-pos-clear-cart
+            @click="modal = 'clear'"
+          >
+            <Icon name="trash-2" /> مسح السلة
+          </button>
         </div>
       </aside>
     </div>
@@ -1747,6 +1766,13 @@ const KEYS: readonly [string, string][] = [
       @exchanged="onExchanged"
       @cancelled="onReturned"
     />
+    <Modal v-if="modal === 'clear'" title="مسح السلة؟" size="sm" @close="closeModal">
+      <p>هتتشال كل السطور من السلة الحالية. فواتير الانتظار مش هتتأثر.</p>
+      <template #foot>
+        <button type="button" class="btn danger-solid" data-autofocus data-pos-clear-cart-confirm @click="clearCart">مسح السلة</button>
+        <button type="button" class="btn ghost" @click="closeModal">رجوع</button>
+      </template>
+    </Modal>
     <VariantPickerModal
       v-if="openFamily !== null"
       :parent-name="openFamily.parentName"

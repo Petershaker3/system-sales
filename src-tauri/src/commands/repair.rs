@@ -797,6 +797,10 @@ pub async fn update_repair(
     clear_imei: Option<bool>,
     device_lock: Option<String>,
     clear_device_lock: Option<bool>,
+    warranty_days: Option<i64>,
+    service_kind: Option<String>,
+    part_name: Option<String>,
+    part_supplier: Option<String>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
     fn nullable<T>(value: Option<T>, clear: Option<bool>) -> Option<Option<T>> {
         if clear.unwrap_or(false) {
@@ -847,6 +851,10 @@ pub async fn update_repair(
             }),
             imei: nullable(imei, clear_imei),
             device_lock: nullable(device_lock, clear_device_lock),
+            warranty_days,
+            service_kind,
+            part_name,
+            part_supplier,
         },
     )
     .await?;
