@@ -364,6 +364,7 @@ const appearance = {
   serviceFeeMode: 'manual',
   serviceFeePct: '1',
   serviceFeeMin: '5',
+  serviceFeeTiers: '',
   billFee: '5',
   backupOnShift: 'on',
   backupEvery2h: 'on',
@@ -1177,6 +1178,8 @@ interface DemoWalletOp {
   amountMinor: number;
   feeMinor: number;
   note: string | null;
+  customerNumber: string | null;
+  requestId: string | null;
   createdBy: string;
   createdAt: number;
   voidedBy: string | null;
@@ -2791,6 +2794,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       'ui.service_fee_mode': 'serviceFeeMode',
       'ui.service_fee_pct': 'serviceFeePct',
       'ui.service_fee_min': 'serviceFeeMin',
+      'ui.service_fee_tiers': 'serviceFeeTiers',
       'ui.bill_fee': 'billFee',
       'ui.backup_on_shift': 'backupOnShift',
       'ui.backup_every_2h': 'backupEvery2h',
@@ -2821,6 +2825,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       key === 'serviceFeeMode' ||
       key === 'serviceFeePct' ||
       key === 'serviceFeeMin' ||
+      key === 'serviceFeeTiers' ||
       key === 'billFee' ||
       key === 'backupOnShift' ||
       key === 'backupEvery2h' ||
@@ -2847,6 +2852,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
       const n = Number(val);
       if (!Number.isInteger(n) || n < 0 || n > 60) fail('SETTING_VALUE_INVALID');
       appearance[key] = String(n);
+    } else if (key === 'serviceFeeTiers') {
+      if (val !== '' && !/^(\d{1,7}|\*):\d{1,2}(\.\d{1,2})?:\d{1,5}(,(\d{1,7}|\*):\d{1,2}(\.\d{1,2})?:\d{1,5})*$/.test(val)) {
+        fail('SETTING_VALUE_INVALID');
+      }
+      appearance[key] = val;
     } else if (key === 'serviceFeeMode') {
       const lower = val.toLowerCase();
       if (!['manual', 'auto'].includes(lower)) fail('SETTING_VALUE_INVALID');
@@ -5660,7 +5670,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
       .map((w) => ({ id: w.id, name: w.name, number: w.number }));
   },
   wallets_overview: (args) => {
-    requireUser();
+    const viewer = requireUser();
+    const moneyHidden = viewer.role !== 'manager';
     const todayFromMs = Math.max(0, numArg(args, 'todayFromMs'));
     const periodFromMs = Math.max(0, numArg(args, 'periodFromMs'));
     const periodToMs = Math.max(0, numArg(args, 'periodToMs'));
@@ -5670,14 +5681,18 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const sortedWallets = [...demoWallets].sort(
       (a, b) => a.sort - b.sort || a.createdAt - b.createdAt
     );
+    const zeroStats = (st: ReturnType<typeof demoWalletPeriodStats>) =>
+      moneyHidden
+        ? { ...st, depMinor: 0, witMinor: 0, feesMinor: 0, usedMinor: 0, salesInMinor: 0 }
+        : st;
     const wallets = sortedWallets.map((w) => {
       const balanceMinor = demoComputeWalletBalanceMinor(w);
       return {
         wallet: { ...w },
-        balanceMinor,
+        balanceMinor: moneyHidden ? 0 : balanceMinor,
         state: demoWalletState(balanceMinor, w.minAlertMinor, w.maxLimitMinor),
-        today: demoWalletPeriodStats(w, todayFromMs, Number.MAX_SAFE_INTEGER),
-        period: demoWalletPeriodStats(w, periodFromMs, periodToMs),
+        today: zeroStats(demoWalletPeriodStats(w, todayFromMs, Number.MAX_SAFE_INTEGER)),
+        period: zeroStats(demoWalletPeriodStats(w, periodFromMs, periodToMs)),
       };
     });
 
@@ -5693,13 +5708,17 @@ const handlers: Record<string, (args: Args) => unknown> = {
       .slice(0, limit)
       .map((op) => ({
         ...op,
+        feeMinor: moneyHidden ? 0 : op.feeMinor,
         drawerDeltaMinor: demoOpDrawerDelta(op),
       }));
 
+    const servicesWindow = demoServicesWindowTotals(periodFromMs, periodToMs);
     return {
       wallets,
       ops,
-      servicesWindow: demoServicesWindowTotals(periodFromMs, periodToMs),
+      servicesWindow: moneyHidden
+        ? { ...servicesWindow, servicesFeeMinor: 0 }
+        : servicesWindow,
     };
   },
   report_wallet_fee_events: (args) => {
@@ -5717,6 +5736,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   record_wallet_op: (args) => {
     const user = requireUser();
+    const requestId = str(args, 'requestId').trim() || null;
+    const existing = requestId
+      ? demoWalletOps.find((op) => op.requestId === requestId)
+      : undefined;
+    if (existing) return { ...existing, drawerDeltaMinor: demoOpDrawerDelta(existing) };
     const walletId = str(args, 'walletId').trim();
     const kind = str(args, 'kind').trim();
     if (kind !== 'deposit' && kind !== 'withdraw') fail('WALLET_OP_KIND_INVALID');
@@ -5744,6 +5768,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
       amountMinor,
       feeMinor,
       note: str(args, 'note').trim() || null,
+      customerNumber: str(args, 'customerNumber').trim() || null,
+      requestId,
       createdBy: user.id,
       createdAt: now(),
       voidedBy: null,
@@ -5755,6 +5781,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   record_service_op: (args) => {
     const user = requireUser();
+    const requestId = str(args, 'requestId').trim() || null;
+    const existing = requestId
+      ? demoWalletOps.find((op) => op.requestId === requestId)
+      : undefined;
+    if (existing) return { ...existing, drawerDeltaMinor: demoOpDrawerDelta(existing) };
     const kind = str(args, 'kind').trim();
     if (kind !== 'bill' && kind !== 'card' && kind !== 'software') {
       fail('WALLET_OP_KIND_INVALID');
@@ -5783,6 +5814,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
       amountMinor: typedKind === 'software' ? 0 : rawAmountMinor,
       feeMinor,
       note: str(args, 'note').trim() || null,
+      customerNumber: null,
+      requestId,
       createdBy: user.id,
       createdAt: now(),
       voidedBy: null,
@@ -5794,6 +5827,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   record_wallet_movement: (args) => {
     const user = requireManager();
+    const requestId = str(args, 'requestId').trim() || null;
+    const existing = requestId
+      ? demoWalletOps.find((op) => op.requestId === requestId)
+      : undefined;
+    if (existing) return { ...existing, drawerDeltaMinor: demoOpDrawerDelta(existing) };
     const kind = str(args, 'kind').trim();
     if (kind !== 'topup' && kind !== 'unload' && kind !== 'move') {
       fail('WALLET_OP_KIND_INVALID');
@@ -5836,6 +5874,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
       amountMinor,
       feeMinor: 0,
       note: str(args, 'note').trim() || null,
+      customerNumber: null,
+      requestId,
       createdBy: user.id,
       createdAt: now(),
       voidedBy: null,
@@ -5847,6 +5887,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   reconcile_wallet: (args) => {
     const user = requireManager();
+    const requestId = str(args, 'requestId').trim() || null;
+    const existing = requestId
+      ? demoWalletOps.find((op) => op.requestId === requestId)
+      : undefined;
+    if (existing) return { ...existing, drawerDeltaMinor: 0 };
     const walletId = str(args, 'walletId').trim();
     const w = demoWallets.find((x) => x.id === walletId) ?? fail('WALLET_NOT_FOUND');
     const realBalanceMinor = numArg(args, 'realBalanceMinor');
@@ -5868,6 +5913,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
       amountMinor: diffMinor,
       feeMinor: 0,
       note: extra ? `جرد: ${reason}، ${extra}` : `جرد: ${reason}`,
+      customerNumber: null,
+      requestId,
       createdBy: user.id,
       createdAt: now(),
       voidedBy: null,
@@ -5920,7 +5967,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     return { ...wallet };
   },
   update_wallet: (args) => {
-    requireManager();
+    const user = requireManager();
     const walletId = str(args, 'walletId').trim();
     const w = demoWallets.find((x) => x.id === walletId) ?? fail('WALLET_NOT_FOUND');
     const name = str(args, 'name').trim();
@@ -5935,10 +5982,26 @@ const handlers: Record<string, (args: Args) => unknown> = {
     // wallet never clears the link on another one.
     const company = str(args, 'company').trim();
     if (company.length > 80) fail('WALLET_COMPANY_INVALID');
+    const nextOpening = Math.max(0, numArg(args, 'openingBalanceMinor'));
+    const openingReason = str(args, 'openingReason').trim();
+    if (nextOpening !== w.openingBalanceMinor && !openingReason) {
+      fail('WALLET_OPENING_REASON_REQUIRED');
+    }
+    if (nextOpening !== w.openingBalanceMinor) {
+      // Documented, zero-amount: the opening change itself moves the balance.
+      demoWalletOps.push({
+        id: newId('wop'), walletId: w.id, toWalletId: null, kind: 'adjust',
+        via: null, serviceType: null, reference: null, amountMinor: 0, feeMinor: 0,
+        note: `تغيير رصيد افتتاحي: ${openingReason}`,
+        customerNumber: null, requestId: null,
+        createdBy: user.id, createdAt: now(),
+        voidedBy: null, voidedAt: null, voidReason: null,
+      });
+    }
     w.name = name;
     w.number = str(args, 'number').trim();
     w.color = str(args, 'color').trim().toLowerCase() || w.color;
-    w.openingBalanceMinor = Math.max(0, numArg(args, 'openingBalanceMinor'));
+    w.openingBalanceMinor = nextOpening;
     w.minAlertMinor = Math.max(0, numArg(args, 'minAlertMinor'));
     w.monthlyLimitMinor = Math.max(0, numArg(args, 'monthlyLimitMinor'));
     w.maxLimitMinor = Math.max(0, numArg(args, 'maxLimitMinor'));

@@ -93,6 +93,8 @@ export interface WalletOp {
   readonly feeMinor: number;
   readonly drawerDeltaMinor: number;
   readonly note: string | null;
+  /** The customer's own number for this op, when typed (`0038`); absent on older rows. */
+  readonly customerNumber?: string | null;
   readonly createdBy: string;
   readonly createdAt: number;
   readonly voidedBy: string | null;
@@ -128,6 +130,8 @@ export interface UpdateWalletPayload {
   readonly company: string | null;
   readonly sort: number;
   readonly hidden: boolean;
+  /** Required by the backend when `openingBalanceMinor` actually changes. */
+  readonly openingReason?: string | null;
 }
 
 export function walletsOverview(
@@ -151,7 +155,9 @@ export function recordWalletOp(
   kind: 'deposit' | 'withdraw',
   amountMinor: number,
   feeMinor: number,
-  note: string | null = null
+  note: string | null = null,
+  customerNumber: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp> {
   return invoke<WalletOp>('record_wallet_op', {
     walletId,
@@ -159,6 +165,8 @@ export function recordWalletOp(
     amountMinor,
     feeMinor,
     note,
+    customerNumber,
+    requestId,
   });
 }
 
@@ -168,7 +176,8 @@ export function recordServiceOp(
   reference: string | null,
   amountMinor: number,
   feeMinor: number,
-  note: string | null = null
+  note: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp> {
   return invoke<WalletOp>('record_service_op', {
     kind,
@@ -177,6 +186,7 @@ export function recordServiceOp(
     amountMinor,
     feeMinor,
     note,
+    requestId,
   });
 }
 
@@ -186,7 +196,8 @@ export function recordWalletMovement(
   toWalletId: string | null,
   via: WalletVia | null,
   amountMinor: number,
-  note: string | null = null
+  note: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp> {
   return invoke<WalletOp>('record_wallet_movement', {
     kind,
@@ -195,6 +206,7 @@ export function recordWalletMovement(
     via,
     amountMinor,
     note,
+    requestId,
   });
 }
 
@@ -202,13 +214,15 @@ export function reconcileWallet(
   walletId: string,
   realBalanceMinor: number,
   reason: string,
-  note: string | null = null
+  note: string | null = null,
+  requestId: string | null = null
 ): Promise<WalletOp | null> {
   return invoke<WalletOp | null>('reconcile_wallet', {
     walletId,
     realBalanceMinor,
     reason,
     note,
+    requestId,
   });
 }
 
