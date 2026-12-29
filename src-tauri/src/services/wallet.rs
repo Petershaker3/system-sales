@@ -212,6 +212,12 @@ pub async fn wallets_overview(
             }
         }
         services_window.services_fee_minor = 0;
+        // The window's cash totals carry the same commissions in aggregate
+        // (cash in = amounts + fees), so they hide with the fee total; the
+        // count stays, it derives nothing.
+        services_window.services_cash_in_minor = 0;
+        services_window.services_cash_out_minor = 0;
+        services_window.wallet_drawer_net_minor = 0;
     }
 
     Ok(WalletsOverview {

@@ -1013,6 +1013,12 @@ async fn seller_overview_hides_balances_and_commissions_but_keeps_counts() {
     assert_eq!(vf.period.wit_count, 1, "counts stay: the counter worked one op");
     assert!(vf.wallet.max_limit_minor > 0, "limits stay");
     assert_eq!(overview.services_window.services_fee_minor, 0);
+    assert_eq!(
+        overview.services_window.services_cash_in_minor, 0,
+        "aggregate cash in carries the fees; it hides too"
+    );
+    assert_eq!(overview.services_window.services_cash_out_minor, 0);
+    assert_eq!(overview.services_window.wallet_drawer_net_minor, 0);
     assert_eq!(overview.services_window.services_count, 1);
 
     // At the transport boundary neither the fee nor the drawer delta that
