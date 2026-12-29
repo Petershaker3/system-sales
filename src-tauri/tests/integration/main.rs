@@ -864,3 +864,7 @@ mod untracked_imei;
 // balance, the owner's direct stock edit, optional IMEI on a whole delivery,
 // and pre-0060 history keeping its figures through the backfill.
 mod stock_redesign;
+
+// Repairs redesign (`0062`): expected part lines, server-classified edits,
+// lock masking/reveal, deposit provenance and delivery refunds.
+mod repairs_redesign;

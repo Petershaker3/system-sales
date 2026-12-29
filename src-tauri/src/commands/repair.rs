@@ -2,17 +2,18 @@
 //!
 //! Transport boundary only: no SQL and no session construction appears here.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::domain::repair::{
-    RepairKindFinancialBucket, RepairTechnicianSummary, RepairTicket, RepairsOverview,
-    UndatedRepairCancellation,
+    RepairBrandOption, RepairFaultPreset, RepairKindFinancialBucket, RepairPartLine,
+    RepairTechnicianSummary, RepairTicket, RepairsOverview, UndatedRepairCancellation,
 };
 use crate::services::identity::IdentityContext;
 use crate::services::repair::{
-    self as use_cases, CreateRepairInput, DeliverRepairInput, RepairPartDisposition, RepairServiceError,
-    UpdateRepairStatusInput,
+    self as use_cases, CreateRepairInput, CustomerApprovalInput, DeliverRepairInput,
+    ExpectedPartInput, PartLineConfirmation, PartLinePatch, RepairPartDisposition,
+    RepairServiceError, UpdateRepairInput, UpdateRepairStatusInput,
 };
 
 type Ctx<'a> = State<'a, IdentityContext>;
@@ -64,6 +65,141 @@ pub struct RepairTicketDto {
     pub cancelled_at: Option<i64>,
     pub cancelled_parts_status: Option<String>,
     pub cancelled_parts_cost_minor: Option<i64>,
+    pub has_device_lock: bool,
+    pub brand_id: Option<String>,
+    pub model_name: Option<String>,
+    pub device_condition: String,
+    pub due_at: Option<i64>,
+    pub ready_at: Option<i64>,
+    pub waiting_reason: Option<String>,
+    pub approved_price_minor: Option<i64>,
+    pub approved_at: Option<i64>,
+    pub approved_by: Option<String>,
+    pub approval_method: Option<String>,
+    pub original_estimated_price_minor: Option<i64>,
+    pub deposit_pay_method: Option<String>,
+    pub deposit_wallet_id: Option<String>,
+    pub refund_minor: Option<i64>,
+    pub refund_pay_method: Option<String>,
+    pub refund_wallet_id: Option<String>,
+    pub refunded_at: Option<i64>,
+    pub part_lines: Vec<RepairPartLineDto>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairPartLineDto {
+    pub id: String,
+    pub repair_id: String,
+    pub state: String,
+    pub part_name: String,
+    pub price_minor: Option<i64>,
+    pub supplier_id: Option<String>,
+    pub supplier_name: String,
+    pub product_id: Option<String>,
+    pub created_by: String,
+    pub created_at: i64,
+    pub confirmed_by: Option<String>,
+    pub confirmed_at: Option<i64>,
+    pub removed_by: Option<String>,
+    pub removed_at: Option<i64>,
+}
+
+impl From<RepairPartLine> for RepairPartLineDto {
+    fn from(l: RepairPartLine) -> Self {
+        Self {
+            id: l.id,
+            repair_id: l.repair_id,
+            state: l.state,
+            part_name: l.part_name,
+            price_minor: l.price_minor,
+            supplier_id: l.supplier_id,
+            supplier_name: l.supplier_name,
+            product_id: l.product_id,
+            created_by: l.created_by,
+            created_at: l.created_at,
+            confirmed_by: l.confirmed_by,
+            confirmed_at: l.confirmed_at,
+            removed_by: l.removed_by,
+            removed_at: l.removed_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairFaultPresetDto {
+    pub id: String,
+    pub label: String,
+    pub service_kind: String,
+    pub sort_order: i64,
+    pub hidden: bool,
+}
+
+impl From<RepairFaultPreset> for RepairFaultPresetDto {
+    fn from(p: RepairFaultPreset) -> Self {
+        Self {
+            id: p.id,
+            label: p.label,
+            service_kind: p.service_kind,
+            sort_order: p.sort_order,
+            hidden: p.hidden,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RepairBrandOptionDto {
+    pub id: String,
+    pub name: String,
+    pub hidden: bool,
+    pub sort_order: i64,
+}
+
+impl From<RepairBrandOption> for RepairBrandOptionDto {
+    fn from(b: RepairBrandOption) -> Self {
+        Self {
+            id: b.id,
+            name: b.name,
+            hidden: b.hidden,
+            sort_order: b.sort_order,
+        }
+    }
+}
+
+/// Expected part at intake (`0062`).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExpectedPartDto {
+    pub part_name: String,
+    pub price_minor: i64,
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartLineConfirmationDto {
+    pub line_id: String,
+    pub state: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PartLinePatchDto {
+    pub id: Option<String>,
+    pub part_name: String,
+    pub price_minor: i64,
+    pub supplier_id: Option<String>,
+    pub supplier_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CustomerApprovalDto {
+    pub approved_price_minor: i64,
+    pub approval_method: String,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -176,6 +312,25 @@ impl From<RepairTicket> for RepairTicketDto {
             cancelled_at: t.cancelled_at,
             cancelled_parts_status: t.cancelled_parts_status,
             cancelled_parts_cost_minor: t.cancelled_parts_cost_minor,
+            has_device_lock: t.has_device_lock,
+            brand_id: t.brand_id,
+            model_name: t.model_name,
+            device_condition: t.device_condition,
+            due_at: t.due_at,
+            ready_at: t.ready_at,
+            waiting_reason: t.waiting_reason,
+            approved_price_minor: t.approved_price_minor,
+            approved_at: t.approved_at,
+            approved_by: t.approved_by,
+            approval_method: t.approval_method,
+            original_estimated_price_minor: t.original_estimated_price_minor,
+            deposit_pay_method: t.deposit_pay_method,
+            deposit_wallet_id: t.deposit_wallet_id,
+            refund_minor: t.refund_minor,
+            refund_pay_method: t.refund_pay_method,
+            refund_wallet_id: t.refund_wallet_id,
+            refunded_at: t.refunded_at,
+            part_lines: t.part_lines.into_iter().map(RepairPartLineDto::from).collect(),
         }
     }
 }
@@ -275,6 +430,10 @@ pub struct RepairsOverviewDto {
     pub combined: RepairKindFinancialBucketDto,
     pub technicians: Vec<RepairTechnicianSummaryDto>,
     pub undated_cancellations: Vec<UndatedRepairCancellation>,
+    pub fault_presets: Vec<RepairFaultPresetDto>,
+    pub model_suggestions: Vec<String>,
+    pub technician_suggestions: Vec<String>,
+    pub brands: Vec<RepairBrandOptionDto>,
 }
 
 impl From<RepairsOverview> for RepairsOverviewDto {
@@ -290,6 +449,14 @@ impl From<RepairsOverview> for RepairsOverviewDto {
                 .map(RepairTechnicianSummaryDto::from)
                 .collect(),
             undated_cancellations: o.undated_cancellations,
+            fault_presets: o
+                .fault_presets
+                .into_iter()
+                .map(RepairFaultPresetDto::from)
+                .collect(),
+            model_suggestions: o.model_suggestions,
+            technician_suggestions: o.technician_suggestions,
+            brands: o.brands.into_iter().map(RepairBrandOptionDto::from).collect(),
         }
     }
 }
@@ -424,6 +591,11 @@ pub async fn create_repair(
     warranty_days: Option<i64>,
     note: Option<String>,
     deliver_now: Option<bool>,
+    brand_id: Option<String>,
+    model_name: Option<String>,
+    device_condition: Option<String>,
+    due_at: Option<i64>,
+    expected_part: Option<ExpectedPartDto>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
     let ticket = use_cases::create_repair(
         &ctx.pool,
@@ -449,6 +621,16 @@ pub async fn create_repair(
             warranty_days,
             note,
             deliver_now: deliver_now.unwrap_or(false),
+            brand_id,
+            model_name,
+            device_condition,
+            due_at,
+            expected_part: expected_part.map(|part| ExpectedPartInput {
+                part_name: part.part_name,
+                price_minor: part.price_minor,
+                supplier_id: part.supplier_id,
+                supplier_name: part.supplier_name,
+            }),
         },
     )
     .await?;
@@ -466,6 +648,7 @@ pub async fn update_repair_status(
     part_name: Option<String>,
     part_supplier: Option<String>,
     note: Option<String>,
+    waiting_reason: Option<String>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
     let ticket = use_cases::update_repair_status(
         &ctx.pool,
@@ -479,6 +662,7 @@ pub async fn update_repair_status(
             part_name,
             part_supplier,
             note,
+            waiting_reason,
         },
     )
     .await?;
@@ -497,6 +681,9 @@ pub async fn deliver_repair(
     technician_name: Option<String>,
     warranty_days: Option<i64>,
     note: Option<String>,
+    refund_pay_method: Option<String>,
+    refund_wallet_id: Option<String>,
+    confirm_part_lines: Option<Vec<PartLineConfirmationDto>>,
 ) -> Result<RepairTicketDto, RepairCommandError> {
     let ticket = use_cases::deliver_repair(
         &ctx.pool,
@@ -510,6 +697,17 @@ pub async fn deliver_repair(
             technician_name,
             warranty_days,
             note,
+            refund_pay_method,
+            refund_wallet_id,
+            confirm_part_lines: confirm_part_lines.map(|lines| {
+                lines
+                    .into_iter()
+                    .map(|line| PartLineConfirmation {
+                        line_id: line.line_id,
+                        state: line.state,
+                    })
+                    .collect()
+            }),
         },
     )
     .await?;
@@ -532,4 +730,161 @@ pub async fn cancel_repair(
         cash_payout_confirmed.unwrap_or(false),
     ).await?;
     Ok(RepairTicketDto::from(ticket))
+}
+
+/// Server-classified edit (`0062`): simple fields free, money/part fields
+/// require the owner's PIN approval (consumed in the service transaction).
+/// `clear_*` flags clear a nullable field; absent fields stay as they were.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn update_repair(
+    ctx: Ctx<'_>,
+    id: String,
+    customer_name: Option<String>,
+    customer_phone: Option<String>,
+    device_name: Option<String>,
+    brand_id: Option<String>,
+    clear_brand: Option<bool>,
+    model_name: Option<String>,
+    clear_model: Option<bool>,
+    issue: Option<String>,
+    accessories: Option<String>,
+    device_condition: Option<String>,
+    due_label: Option<String>,
+    due_at: Option<i64>,
+    clear_due_at: Option<bool>,
+    technician_name: Option<String>,
+    clear_technician: Option<bool>,
+    note: Option<String>,
+    waiting_reason: Option<String>,
+    clear_waiting_reason: Option<bool>,
+    estimated_price_minor: Option<i64>,
+    final_price_minor: Option<i64>,
+    parts_cost_minor: Option<i64>,
+    deposit_minor: Option<i64>,
+    deposit_pay_method: Option<String>,
+    deposit_wallet_id: Option<String>,
+    clear_deposit_wallet: Option<bool>,
+    part_lines: Option<Vec<PartLinePatchDto>>,
+    customer_approval: Option<CustomerApprovalDto>,
+) -> Result<RepairTicketDto, RepairCommandError> {
+    fn nullable<T>(value: Option<T>, clear: Option<bool>) -> Option<Option<T>> {
+        if clear.unwrap_or(false) {
+            Some(None)
+        } else {
+            value.map(Some)
+        }
+    }
+    let ticket = use_cases::update_repair(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        UpdateRepairInput {
+            id,
+            customer_name,
+            customer_phone,
+            device_name,
+            brand_id: nullable(brand_id, clear_brand),
+            model_name: nullable(model_name, clear_model),
+            issue,
+            accessories,
+            device_condition,
+            due_label,
+            due_at: nullable(due_at, clear_due_at),
+            technician_name: nullable(technician_name, clear_technician),
+            note,
+            waiting_reason: nullable(waiting_reason, clear_waiting_reason),
+            estimated_price_minor,
+            final_price_minor,
+            parts_cost_minor,
+            deposit_minor,
+            deposit_pay_method,
+            deposit_wallet_id: nullable(deposit_wallet_id, clear_deposit_wallet),
+            part_lines: part_lines.map(|lines| {
+                lines
+                    .into_iter()
+                    .map(|line| PartLinePatch {
+                        id: line.id,
+                        part_name: line.part_name,
+                        price_minor: line.price_minor,
+                        supplier_id: line.supplier_id,
+                        supplier_name: line.supplier_name,
+                    })
+                    .collect()
+            }),
+            customer_approval: customer_approval.map(|approval| CustomerApprovalInput {
+                approved_price_minor: approval.approved_price_minor,
+                approval_method: approval.approval_method,
+            }),
+        },
+    )
+    .await?;
+    Ok(RepairTicketDto::from(ticket))
+}
+
+/// Confirm expected part lines at completion (owner PIN required).
+#[tauri::command]
+pub async fn confirm_repair_part_lines(
+    ctx: Ctx<'_>,
+    repair_id: String,
+    confirmations: Vec<PartLineConfirmationDto>,
+) -> Result<RepairTicketDto, RepairCommandError> {
+    let ticket = use_cases::confirm_repair_part_lines(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        &repair_id,
+        confirmations
+            .into_iter()
+            .map(|line| PartLineConfirmation {
+                line_id: line.line_id,
+                state: line.state,
+            })
+            .collect(),
+    )
+    .await?;
+    Ok(RepairTicketDto::from(ticket))
+}
+
+/// Reveal a lock code (manager-only, audited without the value).
+#[tauri::command]
+pub async fn reveal_repair_lock(
+    ctx: Ctx<'_>,
+    repair_id: String,
+) -> Result<String, RepairCommandError> {
+    Ok(use_cases::reveal_repair_lock(&ctx.pool, ctx.tokens.as_ref(), &repair_id).await?)
+}
+
+#[tauri::command]
+pub async fn list_repair_fault_presets(
+    ctx: Ctx<'_>,
+    include_hidden: Option<bool>,
+) -> Result<Vec<RepairFaultPresetDto>, RepairCommandError> {
+    Ok(use_cases::list_repair_fault_presets(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        include_hidden.unwrap_or(false),
+    )
+    .await?
+    .into_iter()
+    .map(RepairFaultPresetDto::from)
+    .collect())
+}
+
+#[tauri::command]
+pub async fn add_repair_fault_preset(
+    ctx: Ctx<'_>,
+    label: String,
+    service_kind: String,
+) -> Result<RepairFaultPresetDto, RepairCommandError> {
+    Ok(RepairFaultPresetDto::from(
+        use_cases::add_repair_fault_preset(&ctx.pool, ctx.tokens.as_ref(), &label, &service_kind)
+            .await?,
+    ))
+}
+
+#[tauri::command]
+pub async fn hide_repair_fault_preset(
+    ctx: Ctx<'_>,
+    preset_id: String,
+) -> Result<(), RepairCommandError> {
+    Ok(use_cases::hide_repair_fault_preset(&ctx.pool, ctx.tokens.as_ref(), &preset_id).await?)
 }

@@ -275,3 +275,10 @@ pub const SUPPLIERS_PURCHASE_INVOICES: &str =
 /// retried without receiving the carton twice. Additive only.
 pub const SUPPLIER_PAYMENTS_RECEIVING_REQUESTS: &str =
     include_str!("0061_supplier_payments_receiving_requests.sql");
+
+/// `0062`: repairs redesign — brand/model/condition/due/ready/waiting-reason
+/// and customer-approval columns on `repairs`, deposit/refund provenance,
+/// fault presets (`repair_fault_presets`) and expected/used/removed part
+/// lines (`repair_part_lines`). Additive only; historical tickets and money
+/// are untouched and legacy part fields keep their meaning.
+pub const REPAIRS_REDESIGN: &str = include_str!("0062_repairs_redesign.sql");

@@ -116,6 +116,7 @@ async fn no_column_is_named_as_if_it_would_hold_a_payload() {
             let drawer_reference = (table == "cash_drawer_transfers" && (name == "from_drawer_id" || name == "to_drawer_id")) || name == "drawer_id" && [
                 "cash_drawer_default", "cash_drawer_configuration_events",
                 "shift_drawers", "cash_source_postings", "cash_drawer_physical_counts", "repair_cash_refund_reviews",
+                "repair_money_adjustments",
             ].contains(&table.as_str());
             !drawer_reference && declared.eq_ignore_ascii_case("text")
                 && [

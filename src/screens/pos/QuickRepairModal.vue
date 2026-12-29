@@ -36,6 +36,7 @@ const partName = ref('');
 const partSupplier = ref('');
 const partCostText = ref('');
 const paidNow = ref(true);
+const freeConfirm = ref(false);
 const payMethod = ref<RepairPayMethod>('cash');
 /**
  * On which number the money landed. Electronic payments require an explicit
@@ -82,6 +83,10 @@ async function submit(): Promise<void> {
     return;
   }
   const priceMinor = parseMoney(priceText.value) ?? 0;
+  if (paidNow.value && priceMinor === 0 && !freeConfirm.value) {
+    error.value = 'السعر صفر والتذكرة هتتقفل متسلّمة — أكّد إنها خدمة مجانية أو اكتب السعر.';
+    return;
+  }
   if (priceMinor < 0) {
     error.value = 'السعر مش صحيح.';
     return;
@@ -141,7 +146,7 @@ nextTick(() => deviceInput.value?.focus());
           class="seg-b"
           :class="{ on: kind === 'software' }"
           data-quick-repair-kind="software"
-          @click="kind = 'software'"
+          @click="kind = 'software'; paidNow = true"
         >
           <Icon name="wrench" /> سوفت وير
         </button>
@@ -150,7 +155,7 @@ nextTick(() => deviceInput.value?.focus());
           class="seg-b"
           :class="{ on: kind === 'hardware' }"
           data-quick-repair-kind="hardware"
-          @click="kind = 'hardware'"
+          @click="kind = 'hardware'; paidNow = false"
         >
           <Icon name="smartphone" /> صيانة
         </button>
@@ -213,6 +218,10 @@ nextTick(() => deviceInput.value?.focus());
         </label>
       </div>
 
+      <label v-if="paidNow && !((parseMoney(priceText) ?? 0) > 0)" class="qr-check">
+        <input v-model="freeConfirm" type="checkbox" data-quick-repair-free />
+        <span>خدمة مجانية فعلًا (سعر صفر)</span>
+      </label>
       <label class="qr-check">
         <input v-model="paidNow" type="checkbox" data-quick-repair-paid />
         <span>مدفوع واتسلّم دلوقتي (يظهر في الدرج ويروح للتقارير)</span>

@@ -686,7 +686,7 @@ async fn every_money_flow_names_the_number_that_took_it() {
     repair_service::create_repair(
         &pool,
         tokens.as_ref(),
-        CreateRepairInput {
+        CreateRepairInput { brand_id: None, model_name: None, device_condition: None, due_at: None, expected_part: None, 
             service_kind: "hardware".to_owned(),
             customer_name: "عميل الصيانة".to_owned(),
             customer_phone: "01099887766".to_owned(),

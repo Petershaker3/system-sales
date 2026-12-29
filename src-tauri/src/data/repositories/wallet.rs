@@ -284,9 +284,31 @@ pub async fn compute_wallet_balance_minor(
     .fetch_one(&mut *conn)
     .await?;
 
+    // Repairs redesign (`0062`): a deposit that landed in this wallet is in
+    // the wallet from intake, not only the delivery remainder. Historical
+    // rows have no `deposit_wallet_id`, so their balance reads as before.
+    // A cancelled ticket's deposit went back, so it no longer counts; an
+    // explicit delivery refund out of this wallet subtracts exactly once.
+    let repair_deposits_minor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(deposit_minor), 0)
+         FROM repairs
+         WHERE status <> 'cancelled' AND deposit_wallet_id = ?1",
+    )
+    .bind(wid)
+    .fetch_one(&mut *conn)
+    .await?;
+    let repair_refunds_minor: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(refund_minor), 0)
+         FROM repairs
+         WHERE refund_wallet_id = ?1 AND refund_minor IS NOT NULL",
+    )
+    .bind(wid)
+    .fetch_one(&mut *conn)
+    .await?;
+
     Ok(
         wallet.opening_balance_minor + ops_delta + payments_minor + credit_payments_minor
-            + repairs_in_minor,
+            + repairs_in_minor + repair_deposits_minor - repair_refunds_minor,
     )
 }
 /// Compute statistics for one wallet in a `[from_ms, to_ms]` time window (`walletStats` in `analytics.js`).
@@ -358,13 +380,24 @@ pub async fn compute_wallet_period_stats(
     .await?;
 
     let repairs_in_minor: i64 = sqlx::query_scalar(
-        "SELECT COALESCE(SUM(MAX(0, final_price_minor - deposit_minor)), 0)
-         FROM repairs
-         WHERE status = 'delivered'
-           AND pay_wallet_id = ?1
-           AND delivered_at IS NOT NULL
-           AND delivered_at >= ?2
-           AND delivered_at <= ?3",
+        "SELECT COALESCE(SUM(amount), 0) FROM (
+            SELECT MAX(0, final_price_minor - deposit_minor) AS amount
+              FROM repairs
+             WHERE status = 'delivered'
+               AND pay_wallet_id = ?1
+               AND delivered_at IS NOT NULL
+               AND delivered_at >= ?2
+               AND delivered_at <= ?3
+            UNION ALL
+            SELECT deposit_minor FROM repairs
+             WHERE status <> 'cancelled' AND deposit_wallet_id = ?1
+               AND created_at >= ?2 AND created_at <= ?3
+            UNION ALL
+            SELECT -refund_minor FROM repairs
+             WHERE refund_wallet_id = ?1 AND refund_minor IS NOT NULL
+               AND refunded_at IS NOT NULL
+               AND refunded_at >= ?2 AND refunded_at <= ?3
+         )",
     )
     .bind(wid)
     .bind(from_ms)

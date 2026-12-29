@@ -296,7 +296,9 @@ export const ErrorCode = {
   COMPANION_INTAKE_NOT_RECEIVABLE: 'COMPANION_INTAKE_NOT_RECEIVABLE',
   REPAIR_NOT_FOUND: 'REPAIR_NOT_FOUND',
   REPAIR_ALREADY_DELIVERED: 'REPAIR_ALREADY_DELIVERED',
-  REPAIR_ALREADY_CANCELLED: 'REPAIR_ALREADY_CANCELLED'
+  REPAIR_ALREADY_CANCELLED: 'REPAIR_ALREADY_CANCELLED',
+  REPAIR_CUSTOMER_APPROVAL_REQUIRED: 'REPAIR_CUSTOMER_APPROVAL_REQUIRED',
+  REPAIR_TICKET_CLOSED_FOR_MONEY_EDIT: 'REPAIR_TICKET_CLOSED_FOR_MONEY_EDIT'
 } as const;
 
 export type ErrorCodeValue = (typeof ErrorCode)[keyof typeof ErrorCode];
@@ -751,6 +753,10 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'التذكرة دي اتسلّمت أو اتلغت قبل كده.',
   [ErrorCode.REPAIR_ALREADY_CANCELLED]:
     'التذكرة دي اتراجع عنها قبل كده — الفلوس رجعت مرة واحدة بس.',
+  [ErrorCode.REPAIR_CUSTOMER_APPROVAL_REQUIRED]:
+    'السعر ده أعلى من اللي اتفقتوا عليه في الاستلام — سجّل موافقة العميل (واتساب أو مكالمة أو في المحل) الأول.',
+  [ErrorCode.REPAIR_TICKET_CLOSED_FOR_MONEY_EDIT]:
+    'التذكرة دي اتسلّمت أو اتلغت، ففلوسها ما تتعدّلش — التراجع عنها هو الطريق الصح.',
 
   // الموبايلات المستعملة وفحص الـ IMEI (البند 2.2، ADR-032)
   [ErrorCode.IMEI_SECONDARY_MATCHES_PRIMARY]:

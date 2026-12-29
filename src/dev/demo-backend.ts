@@ -1396,6 +1396,13 @@ interface DemoRepair {
   deliveredAt: number | null;
   cancelledAt?: number | null;
   cancelledPartsStatus?: string | null;
+  brandId?: string | null;
+  modelName?: string | null;
+  deviceCondition?: string;
+  dueAt?: number | null;
+  readyAt?: number | null;
+  waitingReason?: string | null;
+  partLines?: Array<{ id: string; state: string; partName: string; priceMinor: number; supplierId: string | null; supplierName: string | null }>;
 }
 
 interface DemoRepairPartIssue {
@@ -2230,7 +2237,15 @@ function repairTicketDto(rep: DemoRepair, includeCost: boolean) {
     customerPhone: rep.customerPhone,
     deviceName: rep.deviceName,
     imei: rep.imei,
-    deviceLock: rep.deviceLock,
+    deviceLock: '',
+    hasDeviceLock: Boolean(rep.deviceLock),
+    brandId: rep.brandId ?? null,
+    modelName: rep.modelName ?? null,
+    deviceCondition: rep.deviceCondition ?? '',
+    dueAt: rep.dueAt ?? null,
+    readyAt: rep.readyAt ?? null,
+    waitingReason: rep.waitingReason ?? null,
+    partLines: rep.partLines ?? [],
     issue: rep.issue,
     accessories: rep.accessories,
     dueLabel: rep.dueLabel,
@@ -6163,6 +6178,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       typeof args?.['warrantyDays'] === 'number' ? Math.trunc(args['warrantyDays']) : 0;
     const note = typeof args?.['note'] === 'string' ? args['note'].trim() : '';
     const deliverNow = Boolean(args?.['deliverNow']);
+    const expectedPart = (args?.['expectedPart'] ?? null) as any;
 
     let maxNum = 1094;
     for (const r of demoRepairs) {
@@ -6186,9 +6202,14 @@ const handlers: Record<string, (args: Args) => unknown> = {
       status: deliverNow ? 'delivered' : 'received',
       estimatedPriceMinor,
       finalPriceMinor: deliverNow ? estimatedPriceMinor : 0,
-      partsCostMinor,
-      partName,
-      partSupplier,
+      partsCostMinor: expectedPart ? 0 : partsCostMinor,
+      partName: expectedPart ? '' : partName,
+      partSupplier: expectedPart ? '' : partSupplier,
+      brandId: typeof args?.['brandId'] === 'string' ? args['brandId'] : null,
+      modelName: typeof args?.['modelName'] === 'string' ? args['modelName'] : null,
+      deviceCondition: typeof args?.['deviceCondition'] === 'string' ? args['deviceCondition'] : '',
+      dueAt: typeof args?.['dueAt'] === 'number' ? args['dueAt'] : null,
+      partLines: expectedPart ? [{ id: newId('rpl'), state: 'expected', partName: String(expectedPart.partName ?? expectedPart.name ?? ''), priceMinor: Math.trunc(expectedPart.priceMinor ?? 0), supplierId: expectedPart.supplierId ?? null, supplierName: expectedPart.supplierName ?? null }] : [],
       depositMinor: deliverNow ? 0 : depositMinor,
       payMethod,
       payWalletId,
@@ -6201,6 +6222,21 @@ const handlers: Record<string, (args: Args) => unknown> = {
     };
     demoRepairs.unshift(created);
     return repairTicketDto(created, u.role === 'manager');
+  },
+  reveal_repair_lock: (args) => {
+    requireUser();
+    const rep = demoRepairs.find((r) => r.id === str(args, 'repairId')) ?? fail('REPAIR_NOT_FOUND');
+    return rep.deviceLock;
+  },
+  confirm_repair_part_lines: (args) => {
+    requireUser();
+    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    const rep = demoRepairs.find((r) => r.id === str(args, 'repairId')) ?? fail('REPAIR_NOT_FOUND');
+    const confs = Array.isArray(args?.['confirmations']) ? args['confirmations'] as any[] : [];
+    for (const line of rep.partLines ?? []) { const c = confs.find((x) => x.lineId === line.id); if (c) line.state = c.state; }
+    rep.partsCostMinor = (rep.partLines ?? []).filter((l) => l.state === 'used').reduce((a, l) => a + l.priceMinor, 0);
+    approvedOnce = false;
+    return repairTicketDto(rep, true);
   },
   update_repair_status: (args) => {
     const u = requireUser();

@@ -431,7 +431,7 @@ pub async fn compute_shift_totals(
 
     let rep_row = sqlx::query(
         "SELECT
-            COALESCE(SUM(CASE WHEN status != 'cancelled' AND created_at >= ?1 AND created_at <= ?2 AND deposit_minor > 0 AND NOT EXISTS (SELECT 1 FROM cash_source_postings p WHERE p.source_kind='repair_deposit' AND p.source_id=repairs.id) THEN deposit_minor ELSE 0 END), 0) AS deposit_cash_minor,
+            COALESCE(SUM(CASE WHEN status != 'cancelled' AND created_at >= ?1 AND created_at <= ?2 AND deposit_minor > 0 AND (deposit_pay_method IS NULL OR deposit_pay_method = 'cash') AND NOT EXISTS (SELECT 1 FROM cash_source_postings p WHERE p.source_kind='repair_deposit' AND p.source_id=repairs.id) THEN deposit_minor ELSE 0 END), 0) AS deposit_cash_minor,
             COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'cash' AND NOT EXISTS (SELECT 1 FROM cash_source_postings p WHERE p.source_kind='repair_delivery' AND p.source_id=repairs.id) THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_cash_minor,
             COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'vf' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_vf_minor,
             COALESCE(SUM(CASE WHEN status = 'delivered' AND delivered_at >= ?1 AND delivered_at <= ?2 AND pay_method = 'instapay' THEN MAX(0, final_price_minor - deposit_minor) ELSE 0 END), 0) AS deliv_instapay_minor,
@@ -456,7 +456,7 @@ pub async fn compute_shift_totals(
     // Captured repair receipts and proven cash refunds are immutable events.
     // Their shift identity remains valid even after the ticket is cancelled.
     // Old tickets without these postings still use the incomplete legacy estimate.
-    let repair_cash_events: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(signed_minor),0) FROM cash_source_postings WHERE shift_id=?1 AND source_kind IN ('repair_deposit','repair_delivery','repair_cash_refund')")
+    let repair_cash_events: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(signed_minor),0) FROM (SELECT signed_minor FROM cash_source_postings WHERE shift_id=?1 AND source_kind IN ('repair_deposit','repair_delivery','repair_cash_refund') UNION ALL SELECT signed_minor FROM repair_money_adjustments WHERE shift_id=?1 AND pay_method='cash')")
         .bind(shift.id.as_str()).fetch_one(&mut *conn).await?;
 
     // Transfers are physical outflows from the assigned drawer, not owner

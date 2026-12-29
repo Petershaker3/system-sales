@@ -174,7 +174,10 @@ export function computeOverdueRepairs(
   const out: OverdueRepairAlert[] = [];
   for (const t of tickets) {
     if (t.status === 'delivered' || t.status === 'cancelled') continue;
-    const ageMs = Math.max(0, nowMs - t.createdAt);
+    const readyAt = (t as { readyAt?: number | null }).readyAt ?? null;
+    const dueAt = (t as { dueAt?: number | null }).dueAt ?? null;
+    const ageBase = t.status === 'ready' && readyAt ? readyAt : t.createdAt;
+    const ageMs = Math.max(0, nowMs - ageBase);
     const ageHours = Math.floor(ageMs / 3_600_000);
     const ageDays = Math.max(1, Math.floor(ageHours / 24));
     const remainingMinor = Math.max(
@@ -196,6 +199,7 @@ export function computeOverdueRepairs(
     }
 
     const promisedSoon =
+      (dueAt !== null && dueAt <= nowMs + 86_400_000) ||
       t.dueLabel.includes('النهارده') ||
       t.dueLabel.includes('اليوم') ||
       t.dueLabel.includes('أمس') ||
