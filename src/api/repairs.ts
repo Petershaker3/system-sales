@@ -246,6 +246,7 @@ export interface DeliverRepairParams {
   readonly refundPayMethod?: RepairPayMethod | null;
   readonly refundWalletId?: string | null;
   readonly confirmPartLines?: readonly PartLineConfirmation[] | null;
+  readonly customerApproval?: CustomerApprovalParams | null;
 }
 
 /** Server-classified edit: simple fields free, money/part fields need the
@@ -281,6 +282,11 @@ export interface UpdateRepairParams {
   /** Full desired expected-line set; omitted expected lines are removed. */
   readonly partLines?: readonly PartLinePatch[] | null;
   readonly customerApproval?: CustomerApprovalParams | null;
+  readonly imei?: string | null;
+  readonly clearImei?: boolean;
+  /** New lock code; sensitive, owner PIN required. Never echoed back. */
+  readonly deviceLock?: string | null;
+  readonly clearDeviceLock?: boolean;
 }
 
 export async function repairsOverview(params?: {
@@ -365,6 +371,7 @@ export async function deliverRepair(params: DeliverRepairParams): Promise<Repair
     refundPayMethod: params.refundPayMethod ?? null,
     refundWalletId: params.refundWalletId ?? null,
     confirmPartLines: params.confirmPartLines ?? null,
+    customerApproval: params.customerApproval ?? null,
   });
 }
 
@@ -406,6 +413,10 @@ export async function updateRepair(params: UpdateRepairParams): Promise<RepairTi
         }))
       : null,
     customerApproval: params.customerApproval ?? null,
+    imei: params.imei ?? null,
+    clearImei: params.clearImei ?? false,
+    deviceLock: params.deviceLock ?? null,
+    clearDeviceLock: params.clearDeviceLock ?? false,
   });
 }
 
@@ -443,11 +454,15 @@ export async function cancelRepair(
   id: string,
   note?: string | null,
   cashPayoutConfirmed = false,
+  refundPayMethod?: RepairPayMethod | null,
+  refundWalletId?: string | null,
 ): Promise<RepairTicket> {
   return invoke<RepairTicket>('cancel_repair', {
     id,
     note: note ?? null,
     cashPayoutConfirmed,
+    refundPayMethod: refundPayMethod ?? null,
+    refundWalletId: refundWalletId ?? null,
   });
 }
 

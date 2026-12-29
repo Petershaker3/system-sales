@@ -8,6 +8,7 @@ import {
   repairsOverview,
   recordManualRepairCancellationDate,
   updateRepairStatus,
+  updateRepair,
   issueRepairPart,
   repairPartIssues,
   repairPartProducts,
@@ -235,6 +236,15 @@ const deliverPayWalletId = ref<string | null>(null);
 const deliverTech = ref('');
 const deliverWarrantyDays = ref<number>(14);
 const deliverNote = ref('');
+const deliverApprovalMethod = ref<'whatsapp'|'call'|'in_shop'>('whatsapp');
+const deliverCustomerApproved = ref(false);
+const deliverConfirmStates = ref<Record<string, 'used'|'removed'>>({});
+const deliverApprovalThreshold = computed(() => {
+  const t = deliverTarget.value as any;
+  if (!t) return 0;
+  return Math.max(t.originalEstimatedPriceMinor ?? t.estimatedPriceMinor ?? 0, t.approvedPriceMinor ?? 0);
+});
+const deliverNeedsApproval = computed(() => !!deliverTarget.value && toMinorFromEgpInput(deliverFinalPriceEgp.value) > deliverApprovalThreshold.value);
 
 // Detail / edit modal state
 const detailTarget = ref<RepairTicket | null>(null);
@@ -245,6 +255,16 @@ const detailPartsCostEgp = ref('');
 const detailPartName = ref('');
 const detailPartSupplier = ref('');
 const detailNote = ref('');
+const detailCustomerName = ref(''); const detailCustomerPhone = ref('');
+const detailBrandId = ref(''); const detailModel = ref(''); const detailDeviceName = ref('');
+const detailIssue = ref(''); const detailAccessories = ref(''); const detailCondition = ref('');
+const detailDueDate = ref(''); const detailDepositEgp = ref('0');
+const detailDepositMethod = ref<RepairPayMethod>('cash'); const detailDepositWalletId = ref<string|null>(null);
+const detailImei = ref(''); const detailNewLock = ref(''); const detailClearLock = ref(false);
+const detailApprovalMethod = ref<'whatsapp'|'call'|'in_shop'>('whatsapp');
+const detailCustomerApproved = ref(false);
+type DetailLine = { id?: string|null; partName: string; priceEgp: string; supplierId: string; supplierName: string };
+const detailLines = ref<DetailLine[]>([]);
 const detailSubmitting = ref(false);
 const detailError = ref('');
 const detailReadError = ref('');
@@ -815,6 +835,9 @@ async function openDeliverModal(ticket: RepairTicket): Promise<void> {
         ? 0
         : 14;
   deliverNote.value = ticket.note ?? '';
+  deliverCustomerApproved.value = false;
+  deliverConfirmStates.value = {};
+  for (const line of ((ticket as any).partLines ?? [])) if (line.state === 'expected') deliverConfirmStates.value[line.id] = 'used';
 }
 
 const deliverRemainingMinor = computed(() => {
@@ -839,18 +862,31 @@ async function submitDeliver(): Promise<void> {
     return;
   }
 
+  if (deliverNeedsApproval.value && !deliverCustomerApproved.value) {
+    deliverError.value = 'السعر النهائي أكبر من المتفق عليه — سجّل موافقة العميل الأول.';
+    return;
+  }
   deliverSubmitting.value = true;
   try {
-    const delivered = await deliverRepair({
-      id: deliverTarget.value.id,
+    const confirmations = Object.entries(deliverConfirmStates.value).map(([lineId, state]) => ({ lineId, state }));
+    const hasExpected = ((deliverTarget.value as any).partLines ?? []).some((l: any) => l.state === 'expected');
+    const save = () => deliverRepair({
+      id: deliverTarget.value!.id,
       finalPriceMinor: finalMinor,
-      partsCostMinor: intakeDeliverNow.value ? partsCostForSubmission(canSeeCost.value, partsMinor) : null,
+      partsCostMinor: hasExpected ? null : partsCostForSubmission(canSeeCost.value, partsMinor),
       payMethod: deliverPayMethod.value,
       payWalletId: deliverPayWalletId.value,
       technicianName: deliverTech.value.trim() || null,
       warrantyDays: deliverWarrantyDays.value,
       note: deliverNote.value.trim() || null,
+      confirmPartLines: confirmations.length ? confirmations : null,
+      customerApproval: deliverNeedsApproval.value ? { approvedPriceMinor: finalMinor, approvalMethod: deliverApprovalMethod.value } : null,
     });
+    const outcome = confirmations.length
+      ? await withOwnerApproval(save, 'تأكيد قطع مستخدمة عند تسليم صيانة')
+      : { status: 'done' as const, value: await save() };
+    if ((outcome as any).status === 'cancelled') return;
+    const delivered = (outcome as any).value;
     deliverTarget.value = null;
     okBanner.value = `تم تسليم جهاز ${delivered.deviceName} (${delivered.ticketNo}) وتحصيل الحساب بنجاح`;
     await loadOverview();
@@ -879,6 +915,18 @@ async function openDetailModal(ticket: RepairTicket): Promise<void> {
   detailPartName.value = ticket.partName ?? '';
   detailPartSupplier.value = ticket.partSupplier ?? '';
   detailNote.value = ticket.note ?? '';
+  detailCustomerName.value = ticket.customerName ?? ''; detailCustomerPhone.value = ticket.customerPhone ?? '';
+  detailBrandId.value = (ticket as any).brandId ?? ''; detailModel.value = (ticket as any).modelName ?? '';
+  detailDeviceName.value = ticket.deviceName ?? ''; detailIssue.value = ticket.issue ?? '';
+  detailAccessories.value = ticket.accessories ?? ''; detailCondition.value = (ticket as any).deviceCondition ?? '';
+  detailDueDate.value = (ticket as any).dueAt ? new Date((ticket as any).dueAt).toISOString().slice(0,10) : '';
+  detailDepositEgp.value = moneyInputValue(ticket.depositMinor);
+  detailDepositMethod.value = ((ticket as any).depositPayMethod ?? ticket.payMethod ?? 'cash') as RepairPayMethod;
+  detailDepositWalletId.value = (ticket as any).depositWalletId ?? null;
+  detailImei.value = ticket.imei ?? ''; detailNewLock.value = ''; detailClearLock.value = false;
+  detailCustomerApproved.value = false;
+  detailLines.value = ((ticket as any).partLines ?? []).filter((l:any)=>l.state==='expected').map((l:any)=>({ id:l.id, partName:l.partName, priceEgp: moneyInputValue(l.priceMinor ?? 0), supplierId:l.supplierId ?? '', supplierName:l.supplierName ?? '' }));
+  void loadBrandsSuppliers();
   detailPartIssues.value = [];
   repairPartProductOptions.value = [];
   repairPartEvidence.value = '';
@@ -1099,31 +1147,55 @@ async function saveHistoricalPartsCost(): Promise<void> {
 async function saveDetailChanges(): Promise<void> {
   if (!detailTarget.value) return;
   detailError.value = '';
+  const t = detailTarget.value as any;
   const estMinor = toMinorFromEgpInput(detailEstPriceEgp.value);
   const partsMinor = toMinorFromEgpInput(detailPartsCostEgp.value);
-  if (estMinor < 0 || partsMinor < 0) {
-    detailError.value = 'تأكد من صحة الأسعار المدخلة.';
-    return;
-  }
-
-  const moneyPartChanged =
-    estMinor !== detailTarget.value.estimatedPriceMinor ||
-    (detailTarget.value.partsCostMinor !== null && partsMinor !== detailTarget.value.partsCostMinor) ||
-    detailPartName.value.trim() !== (detailTarget.value.partName ?? '') ||
-    detailPartSupplier.value.trim() !== (detailTarget.value.partSupplier ?? '');
+  const depositMinor = toMinorFromEgpInput(detailDepositEgp.value);
+  if (estMinor < 0 || partsMinor < 0 || depositMinor < 0) { detailError.value = 'تأكد من صحة الأسعار المدخلة.'; return; }
+  const threshold = Math.max(t.originalEstimatedPriceMinor ?? t.estimatedPriceMinor ?? 0, t.approvedPriceMinor ?? 0);
+  const needsApproval = estMinor > threshold && estMinor !== t.estimatedPriceMinor;
+  if (needsApproval && !detailCustomerApproved.value) { detailError.value = 'السعر أكبر من المتفق عليه — سجّل موافقة العميل.'; return; }
+  const lines = detailLines.value.filter(l=>l.partName.trim()).map(l=>({ id:l.id ?? null, partName:l.partName.trim(), priceMinor: Math.max(0,toMinorFromEgpInput(l.priceEgp)), supplierId:l.supplierId || null, supplierName: suppliers.value.find(x=>x.id===l.supplierId)?.name ?? (l.supplierName.trim() || null) }));
+  const oldLines = (t.partLines ?? []).filter((l:any)=>l.state==='expected');
+  const linesChanged = JSON.stringify(lines.map(l=>[l.id,l.partName,l.priceMinor,l.supplierId])) !== JSON.stringify(oldLines.map((l:any)=>[l.id,l.partName,l.priceMinor ?? 0,l.supplierId ?? null]));
+  const moneyPartChanged = estMinor !== t.estimatedPriceMinor || depositMinor !== t.depositMinor ||
+    (depositMinor>0 && (detailDepositMethod.value !== (t.depositPayMethod ?? t.payMethod) || detailDepositWalletId.value !== (t.depositWalletId ?? null))) ||
+    linesChanged || !!detailNewLock.value.trim() || detailClearLock.value ||
+    (oldLines.length===0 && ((t.partsCostMinor !== null && partsMinor !== t.partsCostMinor) || detailPartName.value.trim() !== (t.partName ?? '') || detailPartSupplier.value.trim() !== (t.partSupplier ?? '')));
   detailSubmitting.value = true;
   try {
-    const ticketId = detailTarget.value.id;
-    const save = () => updateRepairStatus({
-      id: ticketId,
-      status: detailStatus.value,
-      technicianName: detailTech.value.trim() || null,
-      estimatedPriceMinor: estMinor,
-      partsCostMinor: partsMinor,
-      partName: detailPartName.value.trim(),
-      partSupplier: detailPartSupplier.value.trim(),
-      note: detailNote.value.trim(),
-    });
+    const ticketId = t.id;
+    const brand = brands.value.find(b=>b.id===detailBrandId.value);
+    const model = detailModel.value.trim();
+    const save = async () => {
+      // Status/technician/note ride the status endpoint only when changed;
+      // everything else is one classified updateRepair patch (atomic).
+      let updated = await updateRepair({
+        id: ticketId,
+        customerName: detailCustomerName.value.trim(), customerPhone: detailCustomerPhone.value.trim(),
+        brandId: detailBrandId.value || null, clearBrand: !detailBrandId.value,
+        modelName: model || null, clearModel: !model,
+        deviceName: detailDeviceName.value.trim() || (brand && model ? `${brand.name} ${model}` : model),
+        issue: detailIssue.value.trim(), accessories: detailAccessories.value.trim(),
+        deviceCondition: detailCondition.value.trim(),
+        dueAt: detailDueDate.value ? new Date(`${detailDueDate.value}T20:00:00`).getTime() : null,
+        clearDueAt: !detailDueDate.value,
+        technicianName: detailTech.value.trim() || null, clearTechnician: !detailTech.value.trim(),
+        note: detailNote.value.trim(),
+        estimatedPriceMinor: estMinor,
+        partsCostMinor: oldLines.length || lines.length ? null : partsCostForSubmission(canSeeCost.value, partsMinor),
+        depositMinor, depositPayMethod: depositMinor>0 ? detailDepositMethod.value : null,
+        depositWalletId: detailDepositWalletId.value, clearDepositWallet: !detailDepositWalletId.value,
+        partLines: (oldLines.length || lines.length) ? lines : null,
+        customerApproval: needsApproval ? { approvedPriceMinor: estMinor, approvalMethod: detailApprovalMethod.value } : null,
+        imei: detailImei.value.trim() || null, clearImei: !detailImei.value.trim(),
+        deviceLock: detailNewLock.value.trim() || null, clearDeviceLock: detailClearLock.value,
+      });
+      if (detailStatus.value !== t.status) {
+        updated = await updateRepairStatus({ id: ticketId, status: detailStatus.value });
+      }
+      return updated;
+    };
     const outcome = moneyPartChanged
       ? await withOwnerApproval(save, 'تعديل فلوس أو قطعة في صيانة')
       : { status: 'done' as const, value: await save() };
@@ -1132,11 +1204,8 @@ async function saveDetailChanges(): Promise<void> {
     detailTarget.value = null;
     okBanner.value = `تم تحديث بيانات تذكرة ${updated.ticketNo}`;
     await loadOverview();
-  } catch (e) {
-    detailError.value = describeError(e);
-  } finally {
-    detailSubmitting.value = false;
-  }
+  } catch (e) { detailError.value = describeError(e); }
+  finally { detailSubmitting.value = false; }
 }
 
 // --- One press undo (`ADR-046`) ---------------------------------------------
@@ -1149,6 +1218,8 @@ async function saveDetailChanges(): Promise<void> {
 const undoTarget = ref<RepairTicket | null>(null);
 const undoReason = ref('');
 const undoCashConfirmed = ref(false);
+const undoRefundMethod = ref<RepairPayMethod>('cash');
+const undoRefundWalletId = ref<string|null>(null);
 const undoSubmitting = ref(false);
 
 /** What the customer gets back if this ticket is undone, in money. */
@@ -1162,6 +1233,8 @@ function askUndo(ticket: RepairTicket): void {
   undoTarget.value = ticket;
   undoReason.value = '';
   undoCashConfirmed.value = false;
+  undoRefundMethod.value = (((ticket as any).depositPayMethod ?? ticket.payMethod ?? 'cash') as RepairPayMethod);
+  undoRefundWalletId.value = (ticket as any).depositWalletId ?? null;
   errorBanner.value = '';
   detailTarget.value = null;
 }
@@ -1176,7 +1249,9 @@ async function confirmUndo(): Promise<void> {
       () => cancelRepair(
         ticket.id,
         undoReason.value.trim() || 'تراجع عن العملية',
-        undoCashConfirmed.value,
+        undoCashConfirmed.value || undoRefundMethod.value === 'cash',
+        undoRefundMethod.value,
+        undoRefundWalletId.value,
       ),
       `التراجع عن تذكرة ${ticket.ticketNo}`
     );
@@ -1668,6 +1743,7 @@ onMounted(async () => {
               </div>
 
               <div class="row" style="gap: 4px; flex-wrap: wrap">
+                <button type="button" class="btn sm ghost" title="تعديل / تفاصيل" :data-repair-detail="r.ticketNo" @click="openDetailModal(r)">تفاصيل</button>
                 <template v-if="r.status === 'ready'">
                   <button
                     v-if="r.customerPhone"
@@ -1703,15 +1779,6 @@ onMounted(async () => {
                 </template>
 
                 <template v-else>
-                  <button
-                    type="button"
-                    class="btn sm ghost"
-                    title="تعديل / تفاصيل"
-                    :data-repair-detail="r.ticketNo"
-                    @click="openDetailModal(r)"
-                  >
-                    تفاصيل
-                  </button>
                   <button
                     type="button"
                     class="btn sm"
@@ -1825,7 +1892,7 @@ onMounted(async () => {
       <!-- الأساسيات: السعر والعربون فوق خالص -->
       <div class="form-grid cols-3" data-intake-basics>
         <label class="field">
-          <span class="lbl">سعر البيع ({{ moneyUnitWord() }})</span>
+          <span class="lbl">{{ intakeDeliverNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span>
           <input v-model="intakePriceEgp" type="number" min="0" class="input" placeholder="0" data-intake-price data-autofocus />
         </label>
         <label v-if="!intakeDeliverNow" class="field">
@@ -2049,6 +2116,12 @@ onMounted(async () => {
           </div>
         </div>
 
+        <div v-if="deliverNeedsApproval" class="card" style="padding:12px" data-deliver-approval>
+          <label class="row" style="gap:8px"><input v-model="deliverCustomerApproved" type="checkbox" data-deliver-customer-approved /><span>العميل وافق على السعر النهائي الأكبر من المتفق عليه</span></label>
+          <select v-model="deliverApprovalMethod" class="input" data-deliver-approval-method style="margin-top:8px">
+            <option value="whatsapp">الموافقة واتساب</option><option value="call">الموافقة مكالمة</option><option value="in_shop">الموافقة في المحل</option>
+          </select>
+        </div>
         <div class="field">
           <span class="lbl">طريقة تحصيل الباقي</span>
           <div class="seg" role="radiogroup" aria-label="طريقة التحصيل">
@@ -2107,7 +2180,12 @@ onMounted(async () => {
             <span><bdi dir="auto">{{ line.partName }}</bdi> · {{ line.state === 'used' ? 'مستخدمة' : line.state === 'removed' ? 'اتشالت' : 'متوقعة' }}</span>
             <span v-if="canSeeCost" class="num">{{ egp(line.priceMinor ?? 0) }}</span>
           </div>
-          <span class="sub muted small">تأكيد القطعة من تفاصيل التذكرة، وتعديل الفلوس والقطع بموافقة المالك.</span>
+          <span class="sub muted small">تأكيد القطع هنا بموافقة المالك برقمه.</span>
+          <div v-for="line in (deliverTarget as any).partLines.filter((l:any)=>l.state==='expected')" :key="'confirm-'+line.id" class="row" style="gap:6px;align-items:center">
+            <span class="small">{{ line.partName }}:</span>
+            <button type="button" class="btn sm" :class="{primary: deliverConfirmStates[line.id]==='used'}" :data-deliver-confirm-used="line.id" @click="deliverConfirmStates[line.id]='used'">اتركبت فعلًا</button>
+            <button type="button" class="btn sm" :class="{primary: deliverConfirmStates[line.id]==='removed'}" :data-deliver-confirm-removed="line.id" @click="deliverConfirmStates[line.id]='removed'">ما اتركبتش</button>
+          </div>
         </div>
 
         <label class="field">
@@ -2182,6 +2260,13 @@ onMounted(async () => {
           <span class="muted small">يُسجّل كاش فقط لو مصادر التحصيل تثبت إن المبلغ كله كان نقداً؛ وإلا تفضل طريقة الرد غير محسومة.</span>
         </label>
         <p class="muted small">ستبقى تسوية قطع الصيانة خارج التقرير حتى تُربط القطع المصروفة بالتذكرة ويُوثق مصير كل وحدة بدليل.</p>
+        <div v-if="undoRefundMinor > 0" class="field" data-undo-refund-method>
+          <span class="lbl">الفلوس هترجع للعميل إزاي فعلًا؟</span>
+          <select v-model="undoRefundMethod" class="input">
+            <option v-for="m in REPAIR_PAY_METHODS" :key="m.id" :value="m.id">{{ m.label }}</option>
+          </select>
+          <WalletNumberChips :method="undoRefundMethod" v-model="undoRefundWalletId" />
+        </div>
         <label class="field">
           <span class="lbl">سبب التراجع (اختياري)</span>
           <input
@@ -2251,7 +2336,7 @@ onMounted(async () => {
           </label>
 
           <label class="field">
-            <span class="lbl">التكلفة المتوقعة ({{ moneyUnitWord() }})</span>
+            <span class="lbl">سعر البيع المتفق عليه ({{ moneyUnitWord() }})</span>
             <input
               v-model="detailEstPriceEgp"
               type="number"
@@ -2304,6 +2389,36 @@ onMounted(async () => {
           </label>
         </div>
 
+        <div v-if="detailTarget.status !== 'cancelled'" class="form-grid" data-detail-full-edit>
+          <label class="field"><span class="lbl">رقم العميل</span><input v-model="detailCustomerPhone" class="input" data-detail-phone /></label>
+          <label class="field"><span class="lbl">اسم العميل (اختياري)</span><input v-model="detailCustomerName" class="input" data-detail-customer /></label>
+          <label class="field"><span class="lbl">الشركة</span><select v-model="detailBrandId" class="input" data-detail-brand><option value="">من غير شركة</option><option v-for="b in brands.filter(x=>!x.hidden)" :key="b.id" :value="b.id">{{ b.name }}</option></select></label>
+          <label class="field"><span class="lbl">الموديل</span><input v-model="detailModel" class="input" list="repair-model-history" data-detail-model /></label>
+          <label class="field"><span class="lbl">الجهاز</span><input v-model="detailDeviceName" class="input" data-detail-device /></label>
+          <label class="field"><span class="lbl">العيب</span><input v-model="detailIssue" class="input" data-detail-issue /></label>
+          <label class="field"><span class="lbl">الملحقات المستلمة</span><input v-model="detailAccessories" class="input" data-detail-accessories /></label>
+          <label class="field"><span class="lbl">حالة الجهاز</span><input v-model="detailCondition" class="input" data-detail-condition /></label>
+          <label class="field"><span class="lbl">موعد التسليم</span><input v-model="detailDueDate" type="date" class="input" data-detail-due /></label>
+          <label class="field"><span class="lbl">العربون ({{ moneyUnitWord() }})</span><input v-model="detailDepositEgp" type="number" min="0" class="input" data-detail-deposit /></label>
+          <label v-if="toMinorFromEgpInput(detailDepositEgp)>0" class="field"><span class="lbl">طريقة دفع العربون</span><select v-model="detailDepositMethod" class="input" data-detail-deposit-method><option v-for="m in REPAIR_PAY_METHODS" :key="m.id" :value="m.id">{{ m.label }}</option></select><WalletNumberChips :method="detailDepositMethod" v-model="detailDepositWalletId" /></label>
+          <label class="field"><span class="lbl">IMEI (اختياري)</span><input v-model="detailImei" class="input" data-detail-imei /></label>
+          <label class="field"><span class="lbl">رمز قفل جديد (اختياري، بموافقة المالك)</span><input v-model="detailNewLock" type="password" autocomplete="off" class="input" data-detail-new-lock /></label>
+          <label class="row" style="gap:8px;align-items:center"><input v-model="detailClearLock" type="checkbox" data-detail-clear-lock /><span>امسح رمز القفل</span></label>
+        </div>
+        <div v-if="detailTarget.status !== 'cancelled'" class="field" data-detail-lines-edit>
+          <span class="lbl">القطع المتوقعة</span>
+          <div v-for="(line,i) in detailLines" :key="line.id ?? i" class="row" style="gap:6px;flex-wrap:wrap">
+            <input v-model="line.partName" class="input" placeholder="اسم القطعة" :data-detail-line-name="i" />
+            <input v-model="line.priceEgp" type="number" min="0" class="input" placeholder="سعرها" :data-detail-line-price="i" />
+            <select v-model="line.supplierId" class="input" :data-detail-line-supplier="i"><option value="">من غير مورد</option><option v-for="sup in suppliers" :key="sup.id" :value="sup.id">{{ sup.name }}</option></select>
+            <button type="button" class="btn sm ghost" @click="detailLines.splice(i,1)">شيل</button>
+          </div>
+          <button type="button" class="btn sm" data-detail-add-line @click="detailLines.push({id:null,partName:'',priceEgp:'0',supplierId:'',supplierName:''})">+ قطعة متوقعة</button>
+        </div>
+        <div v-if="toMinorFromEgpInput(detailEstPriceEgp) > Math.max((detailTarget as any).originalEstimatedPriceMinor ?? detailTarget.estimatedPriceMinor, (detailTarget as any).approvedPriceMinor ?? 0)" class="card" style="padding:12px" data-detail-approval>
+          <label class="row" style="gap:8px"><input v-model="detailCustomerApproved" type="checkbox" data-detail-customer-approved /><span>العميل وافق على السعر الأكبر من المتفق عليه</span></label>
+          <select v-model="detailApprovalMethod" class="input" style="margin-top:8px"><option value="whatsapp">الموافقة واتساب</option><option value="call">الموافقة مكالمة</option><option value="in_shop">الموافقة في المحل</option></select>
+        </div>
         <div v-if="(detailTarget as any).hasDeviceLock" class="row" style="gap: 8px; align-items: center" data-detail-lock>
           <span class="lbl">رمز القفل:</span>
           <bdi dir="auto">{{ detailLockValue || '••••' }}</bdi>

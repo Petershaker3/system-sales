@@ -962,6 +962,7 @@ function onKey(event: KeyboardEvent): void {
   if (key === 'F2') return openQty();
   if (key === 'F3') return openDiscount();
   if (key === 'F4') return openCustomerPicker();
+  if (key === 'F6' && showQuickAction('repair')) { quickRepair.value = true; return; }
   if (key === 'F8') return hold();
   if (key === 'F9') {
     modal.value = 'services';
@@ -1125,6 +1126,7 @@ const KEYS: readonly [string, string][] = [
   ['F3', 'خصم'],
   ['F4', 'العميل'],
   ['F8', 'انتظار'],
+  ['F6', 'صيانة / سوفت وير'],
   ['F9', 'خدمات'],
   ['F10', 'مرتجع / استبدال'],
   ['F12', 'دفع'],
@@ -1259,7 +1261,7 @@ const KEYS: readonly [string, string][] = [
           title="سجّل جهاز صيانة أو سوفت وير من غير ما تسيب الفاتورة"
           @click="quickRepair = true"
         >
-          <Icon name="wrench" /><span>إضافة صيانة / سوفت وير</span>
+          <Icon name="wrench" /><span>إضافة صيانة / سوفت وير</span><kbd>F6</kbd>
         </button>
         <button
           v-if="showQuickAction('imei')"
