@@ -236,6 +236,7 @@ export const ErrorCode = {
   CUSTOMER_PAYMENT_METHOD_INVALID: 'CUSTOMER_PAYMENT_METHOD_INVALID',
   CUSTOMER_PAYMENT_WALLET_INVALID: 'CUSTOMER_PAYMENT_WALLET_INVALID',
   CUSTOMER_NOTE_INVALID: 'CUSTOMER_NOTE_INVALID',
+  WHATSAPP_LOG_INVALID: 'WHATSAPP_LOG_INVALID',
 
   // الوردية والدرج والمصروفات (البند 1.9، ADR-024)
   CASH_DRAWER_INVALID: 'CASH_DRAWER_INVALID',
@@ -654,6 +655,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'اختار رقم المحفظة اللي استلم المبلغ وتأكد إنه بيستقبل الطريقة دي.',
   [ErrorCode.CUSTOMER_NOTE_INVALID]:
     'الملاحظة طويلة زيادة عن اللزوم.',
+  [ErrorCode.WHATSAPP_LOG_INVALID]:
+    'سجل فتح محادثة الواتساب غير صالح — الرقم أو نوع الرسالة مش مظبوط.',
 
   // الوردية والدرج والمصروفات (البند 1.9، ADR-024)
   [ErrorCode.REPAIR_CASH_REFUND_EVIDENCE_INVALID]: 'لا يمكن إثبات رد نقدي كامل بهذه البيانات. راجع دليل التحصيل والوردية والدرج ووقت الصرف؛ لا تُخمّن مصدر المرتجع.',

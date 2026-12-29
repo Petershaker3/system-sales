@@ -42,6 +42,7 @@ import ReceiptSettingsCard from './ReceiptSettingsCard.vue';
 import RailSettingsCard from './RailSettingsCard.vue';
 import RecoveryCodeCard from './RecoveryCodeCard.vue';
 import ShopProfileCard from './ShopProfileCard.vue';
+import WhatsAppLogCard from './WhatsAppLogCard.vue';
 import {
   isTabSectionVisible,
   selectSettingsTab,
@@ -180,6 +181,7 @@ async function onResetSettings(): Promise<void> {
         <!-- 1. المحل -->
         <div v-show="showSection('shop')" class="s-sec" data-settings-panel="shop">
           <ShopProfileCard />
+          <WhatsAppLogCard />
         </div>
 
         <!-- 2. الشكل -->

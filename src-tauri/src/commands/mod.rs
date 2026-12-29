@@ -24,4 +24,5 @@ pub mod shell;
 pub mod shift;
 pub mod shortage;
 pub mod wallet;
+pub mod whatsapp;
 

@@ -13,6 +13,7 @@ import {
   shopLogo,
 } from '../../ui/appearance';
 import Icon from '../../ui/Icon.vue';
+import { isDummyPhone, normalizeEgyptianPhone } from '../../ui/phone';
 import { toast } from '../../ui/toast';
 import type { ReceiptData } from '../pos/receipt';
 import ReceiptPreview from '../pos/ReceiptPreview.vue';
@@ -20,6 +21,7 @@ import { approxKilobytes, shrinkImageFile } from '../store/image';
 
 const shopNameDraft = ref(appearance.shopName);
 const shopPhoneDraft = ref(appearance.shopPhone);
+const ownerWhatsappDraft = ref(appearance.ownerWhatsapp);
 const shopAddressDraft = ref(appearance.shopAddress);
 const logoBusy = ref(false);
 
@@ -33,6 +35,12 @@ watch(
   () => appearance.shopPhone,
   (v) => {
     shopPhoneDraft.value = v;
+  }
+);
+watch(
+  () => appearance.ownerWhatsapp,
+  (v) => {
+    ownerWhatsappDraft.value = v;
   }
 );
 watch(
@@ -81,18 +89,42 @@ const sampleReceipt = computed<ReceiptData>(() => ({
 }));
 
 async function saveShopField(
-  field: 'shopName' | 'shopPhone' | 'shopAddress'
+  field: 'shopName' | 'shopPhone' | 'ownerWhatsapp' | 'shopAddress'
 ): Promise<void> {
   const val =
     field === 'shopName'
       ? shopNameDraft.value.trim()
       : field === 'shopPhone'
         ? shopPhoneDraft.value.trim()
-        : shopAddressDraft.value.trim();
+        : field === 'ownerWhatsapp'
+          ? ownerWhatsappDraft.value.trim()
+          : shopAddressDraft.value.trim();
 
   if (field === 'shopName' && val === '') {
     toast('اسم المحل ماينفعش يبقى فاضي', 'err');
     shopNameDraft.value = appearance.shopName;
+    return;
+  }
+  if (field === 'ownerWhatsapp' && val !== '') {
+    // Owner reports go to this number only, so it must be a real one: an
+    // invalid or dummy number is refused here instead of failing silently
+    // at report time.
+    const normalized = normalizeEgyptianPhone(val);
+    if (!normalized || isDummyPhone(val)) {
+      toast('حط رقم واتساب المالك الحقيقي في الإعدادات — 11 رقم يبدأ بـ 010 أو 011 أو 012 أو 015', 'err');
+      ownerWhatsappDraft.value = appearance.ownerWhatsapp;
+      return;
+    }
+    if (normalized === appearance.ownerWhatsapp) {
+      ownerWhatsappDraft.value = normalized;
+      return;
+    }
+    try {
+      await setAppearance({ ownerWhatsapp: normalized });
+      toast('اتحفظ واتساب المالك — تقارير المالك هتروح له هو بس', 'info');
+    } catch (err) {
+      toast(describeError(err), 'err');
+    }
     return;
   }
   if (val === appearance[field]) return;
@@ -160,19 +192,36 @@ async function onRemoveLogo(): Promise<void> {
               inputmode="tel"
               maxlength="40"
               autocomplete="off"
+              placeholder="01xxxxxxxxx"
               @change="saveShopField('shopPhone')"
             />
+            <span class="hint">رقم المحل اللي بيظهر على الإيصال.</span>
           </div>
           <div class="field">
-            <label for="set-shopAddress">العنوان</label>
+            <label for="set-ownerWhatsapp">واتساب المالك (لتقارير المالك)</label>
             <input
-              id="set-shopAddress"
-              v-model="shopAddressDraft"
-              maxlength="200"
+              id="set-ownerWhatsapp"
+              v-model="ownerWhatsappDraft"
+              dir="ltr"
+              inputmode="tel"
+              maxlength="20"
               autocomplete="off"
-              @change="saveShopField('shopAddress')"
+              placeholder="01xxxxxxxxx"
+              data-owner-whatsapp
+              @change="saveShopField('ownerWhatsapp')"
             />
+            <span class="hint">ملخص اليوم وتقرير الوردية بيروحوا للرقم ده بس، مش لرقم المحل.</span>
           </div>
+        </div>
+        <div class="field">
+          <label for="set-shopAddress">العنوان</label>
+          <input
+            id="set-shopAddress"
+            v-model="shopAddressDraft"
+            maxlength="200"
+            autocomplete="off"
+            @change="saveShopField('shopAddress')"
+          />
         </div>
         <div class="field">
           <span class="label">اللوجو</span>

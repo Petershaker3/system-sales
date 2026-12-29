@@ -868,3 +868,6 @@ mod stock_redesign;
 // Repairs redesign (`0062`): expected part lines, server-classified edits,
 // lock masking/reveal, deposit provenance and delivery refunds.
 mod repairs_redesign;
+
+/// WhatsApp open-conversation log (`0066`).
+mod whatsapp;

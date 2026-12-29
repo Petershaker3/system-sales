@@ -222,6 +222,9 @@ pub fn run() {
             // A WhatsApp chat opens in the machine's own browser: a webview
             // cannot leave the window by itself.
             commands::shell::open_external_url,
+            commands::whatsapp::record_whatsapp_open,
+            commands::whatsapp::list_whatsapp_open_log,
+            commands::customer::update_customer_contact,
             commands::companion::companion_overview,
             commands::companion::pair_companion_device,
             commands::companion::unpair_companion_device,

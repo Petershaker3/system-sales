@@ -91,16 +91,28 @@ function isAutomated(): boolean {
  * (so it cannot be told apart from a blocked popup), and an anchor click is what
  * a popup blocker treats as the person's own navigation.
  */
-export function openChatUrl(url: string, deps?: { readonly desktop?: boolean }): ChatOpenResult {
+export function openChatUrl(
+  url: string,
+  deps?: {
+    readonly desktop?: boolean;
+    /** The OS accepted the URL (desktop browser / Android intent). */
+    readonly onNativeSuccess?: () => void;
+    /** The OS refused — the caller must say so and offer the copy fallback. */
+    readonly onNativeFailure?: () => void;
+  }
+): ChatOpenResult {
   if (!isChatUrl(url)) return 'refused';
 
   if (deps?.desktop ?? isDesktopShell()) {
-    // Fire and forget: the browser outlives this click. If the OS refuses — the
-    // Android companion has no desktop browser to hand a URL to — the click falls
-    // back to a link, so the chat is still one tap away instead of a dead button.
-    void openExternalUrl(url).catch(() => {
-      clickLink(url);
-    });
+    // The hand-off is asynchronous but needs no gesture. Its result is
+    // reported through the callbacks: success is when the opening may be
+    // logged, and failure (the Android companion has no browser door) must
+    // reach the person as a clear message plus a copy fallback — never as a
+    // silent anchor click inside a webview that goes nowhere.
+    void openExternalUrl(url).then(
+      () => deps?.onNativeSuccess?.(),
+      () => deps?.onNativeFailure?.()
+    );
     return 'native';
   }
 
@@ -150,7 +162,7 @@ export function chatOpenNote(result: ChatOpenResult): string {
     case 'window':
       return 'الرسالة جاهزة في واتساب — الصق صورة الإيصال (Ctrl+V) وابعت';
     case 'blocked':
-      return 'المتصفح منع فتح واتساب — دوس «فتح محادثة واتساب» تحت، والصورة متنسخة';
+      return 'المتصفح منع فتح واتساب — ما اتبعتش حاجة. دوس «فتح محادثة واتساب» تحت';
     case 'refused':
       return 'الرابط مش رابط واتساب، فما اتفتحش';
   }

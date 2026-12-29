@@ -106,15 +106,26 @@ fn open_in_system_browser(url: &str) -> std::io::Result<()> {
             .spawn()
             .map(|_| ())
     }
-    // The Android app is the companion, not the till: it has no WhatsApp hand-off
-    // to make, and the screen falls back to a link it can long-press.
+    // Android: hand the link to the OS as a VIEW intent, so WhatsApp (or the
+    // browser) opens on the chat. No shell plugin is bundled, so this goes
+    // through the system `am` tool with the URL as one argument — it was
+    // already proven a wa.me link above, and no shell ever parses it. When
+    // `am` is unreachable from the app sandbox the error reaches the screen,
+    // which says so in Arabic and copies the message for manual pasting
+    // instead of pretending the chat opened.
     #[cfg(target_os = "android")]
     {
-        let _ = url;
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "opening a browser is a desktop action",
-        ))
+        let status = std::process::Command::new("/system/bin/am")
+            .args(["start", "-a", "android.intent.action.VIEW", "-d", url])
+            .status()?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "android VIEW intent was refused",
+            ))
+        }
     }
 }
 

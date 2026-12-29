@@ -209,3 +209,23 @@ fn row_to_customer(    row: sqlx::sqlite::SqliteRow,
         updated_at: Timestamp::from_millis(row.try_get("updated_at")?),
     })
 }
+
+/// Replace a customer's contact (the number typed at receipt time), stamping
+/// the change. Returns rows changed; archived records are not touched.
+pub async fn set_contact(
+    conn: &mut SqliteConnection,
+    id: &str,
+    contact: &str,
+    at: Timestamp,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE customers SET contact = ?1, updated_at = ?2
+         WHERE id = ?3 AND archived = 0",
+    )
+    .bind(contact)
+    .bind(at.as_millis())
+    .bind(id)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}

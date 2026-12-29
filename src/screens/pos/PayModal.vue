@@ -4,6 +4,7 @@
 import { computed, nextTick, reactive, ref, watch } from 'vue';
 
 import type { Customer } from '../../api/customer';
+import { updateCustomerContact } from '../../api/customer';
 import { describeError } from '../../api/errors';
 import * as salesApi from '../../api/sales';
 import type { SaleOutcome } from '../../api/sales';
@@ -17,7 +18,8 @@ import {
   type PayMethodId,
   shopLogo,
 } from '../../ui/appearance';
-import { chatOpenNote, openChatUrl } from '../../ui/external';
+import { isDummyPhone } from '../../ui/phone';
+import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import { dg, money, moneyInputValue, num, parseMoney, pcsWord } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
@@ -39,7 +41,6 @@ import {
   remainingDue,
 } from './payments';
 import {
-  buildWhatsAppUrl,
   copyReceiptCanvasToClipboard,
   defaultInvoiceReceiptMode,
   formatWhatsAppMessage,
@@ -117,6 +118,10 @@ const done = ref<{
   waMessage: string;
   waUrl: string;
   imageCopied: boolean;
+  /** Visible image-copy state: never silent, failure warns against pasting. */
+  imageStatus: 'pending' | 'copied' | 'failed' | '';
+  waOpened: boolean;
+  customerSavedNote: string;
 } | null>(null);
 
 const askWaAfterDone = ref(false);
@@ -290,36 +295,71 @@ async function dispatchWhatsAppReceipt(
   phoneRaw: string
 ): Promise<void> {
   const normalized = normalizeEgyptianPhone(phoneRaw);
-  if (!normalized) return;
+  if (!normalized || isDummyPhone(phoneRaw)) {
+    toast(
+      isDummyPhone(phoneRaw)
+        ? 'الرقم ده هو الرقم الافتراضي الوهمي (01000000000) — اكتب رقم العميل الحقيقي، ما اتفتحش حاجة'
+        : 'رقم واتساب العميل مش صحيح — لازم 11 رقم يبدأ بـ 010 أو 011 أو 012 أو 015، ما اتفتحش حاجة',
+      'err',
+      5000
+    );
+    return;
+  }
 
-  const warrantyDate = warrantyLabelForReceipt(receipt);
   const message = formatWhatsAppMessage(appearance.waTemplate, {
     customerName: receipt.customerName,
     reference: receipt.reference,
     shopName: appearance.shopName,
     totalMinor: receipt.totalMinor,
-    warrantyDate,
+    warrantyDate: warrantyLabelForReceipt(receipt),
   });
-  const url = buildWhatsAppUrl(normalized, message);
 
-  // Open the chat **before** the first `await`. The receipt image is rendered and
-  // copied below, but a `window.open` that happens after those awaits is no longer
-  // "the click", and the browser blocks it — which is exactly the button that used
-  // to do nothing (`src/ui/external.ts`).
-  const opened = openChatUrl(url);
+  // Open the chat **before** the first `await`. The receipt image is rendered
+  // and copied below, but a window opened after those awaits is no longer
+  // "the click", and the browser blocks it (`src/ui/external.ts`).
+  const outcome = openWhatsAppChat({
+    phone: normalized,
+    message,
+    kind: 'receipt',
+    reference: receipt.reference,
+  });
+
+  if (done.value) {
+    done.value.waPhone = normalized;
+    done.value.waMessage = outcome.message;
+    done.value.waUrl = outcome.url;
+    done.value.waOpened = outcome.ok;
+    done.value.imageStatus = 'pending';
+    if (done.value.receiptMode === 'none') {
+      done.value.receiptMode = 'wa';
+    } else if (done.value.receiptMode === 'print') {
+      done.value.receiptMode = 'both';
+    }
+  }
 
   const canvas = await renderReceiptCanvas(receipt, currentShopProfile());
   const { copied, dataUrl } = await copyReceiptCanvasToClipboard(canvas);
 
   if (done.value) {
-    done.value.waPhone = normalized;
-    done.value.waMessage = message;
-    done.value.waUrl = url;
     done.value.imageCopied = copied;
-    if (done.value.receiptMode === 'none') {
-      done.value.receiptMode = 'wa';
-    } else if (done.value.receiptMode === 'print') {
-      done.value.receiptMode = 'both';
+    done.value.imageStatus = copied ? 'copied' : 'failed';
+  }
+
+  // A number typed for this receipt is saved on the customer's record, so
+  // the next invoice does not ask for it again.
+  let savedNote = '';
+  const customer = props.selectedCustomer;
+  if (customer && normalizeEgyptianPhone(customer.contact) !== normalized) {
+    try {
+      await updateCustomerContact(customer.id, normalized);
+      savedNote = 'الرقم اتحفظ على حساب العميل.';
+      if (done.value) done.value.customerSavedNote = savedNote;
+    } catch (err) {
+      toast(
+        `الإيصال اتجهز، بس الرقم ما اتحفظش على حساب العميل: ${describeError(err)}`,
+        'err',
+        5000
+      );
     }
   }
 
@@ -332,22 +372,28 @@ async function dispatchWhatsAppReceipt(
         imageDataUrl: string;
         copied: boolean;
         opened: string;
+        ok: boolean;
       };
     }
   ).__lastWhatsAppSent = {
     phone: normalized,
-    message,
-    url,
+    message: outcome.message,
+    url: outcome.url,
     imageDataUrl: dataUrl,
     copied,
-    opened,
+    opened: outcome.opened,
+    ok: outcome.ok,
   };
 
+  const imageNote = copied
+    ? 'صورة الإيصال اتنسخت، الصقها في المحادثة (Ctrl+V) وابعت.'
+    : 'الصورة ما اتنسختش — ما تلصقش دلوقتي، الحافظة ممكن يكون فيها إيصال عميل قبله. دوس «انسخ الصورة تاني».';
   toast(
-    opened === 'refused'
-      ? `الرقم ${normalized} اتكتب، بس الرابط مش رابط واتساب فما اتفتحش`
-      : `واتساب على ${normalized}: ${chatOpenNote(opened)}`,
-    opened === 'blocked' || opened === 'refused' ? 'info' : 'ok'
+    outcome.ok
+      ? `واتساب على ${normalized}: ${imageNote}${savedNote ? ` ${savedNote}` : ''}`
+      : `${outcome.note} ${imageNote}`,
+    outcome.ok && copied ? 'ok' : 'err',
+    outcome.ok && copied ? 3500 : 6000
   );
 }
 
@@ -358,11 +404,26 @@ async function onCopyReceiptImage(): Promise<void> {
     currentShopProfile()
   );
   const { copied } = await copyReceiptCanvasToClipboard(canvas);
+  done.value.imageCopied = copied;
+  done.value.imageStatus = copied ? 'copied' : 'failed';
   toast(
     copied
-      ? 'اتنسخت صورة الإيصال، جاهزة للصق (Ctrl+V) في واتساب'
-      : 'اتجهزت صورة الإيصال',
-    'info'
+      ? 'صورة الإيصال اتنسخت، الصقها في المحادثة (Ctrl+V)'
+      : 'الصورة ما اتنسختش — ما تلصقش، الحافظة ممكن يكون فيها إيصال عميل قبله',
+    copied ? 'ok' : 'err',
+    copied ? 2800 : 6000
+  );
+}
+
+async function onCopyWaMessage(): Promise<void> {
+  if (!done.value?.waMessage) return;
+  const copied = await copyWhatsAppMessage(done.value.waMessage);
+  toast(
+    copied
+      ? 'رسالة الواتساب اتنسخت، الصقها في المحادثة وابعت'
+      : 'الرسالة ما اتنسختش — انسخها يدويًا من الشاشة',
+    copied ? 'ok' : 'err',
+    5000
   );
 }
 
@@ -394,8 +455,10 @@ async function onClickDoneWhatsApp(): Promise<void> {
 async function submitDoneWhatsApp(): Promise<void> {
   if (!done.value) return;
   const normalized = normalizeEgyptianPhone(doneWaDraft.value);
-  if (!normalized) {
-    doneWaError.value = 'رقم الواتساب لازم يكون 11 رقم ويبدأ بـ 01';
+  if (!normalized || isDummyPhone(doneWaDraft.value)) {
+    doneWaError.value = isDummyPhone(doneWaDraft.value)
+      ? 'الرقم ده هو الرقم الافتراضي الوهمي — اكتب رقم العميل الحقيقي'
+      : 'رقم الواتساب لازم يكون 11 رقم ويبدأ بـ 010 أو 011 أو 012 أو 015';
     return;
   }
   askWaAfterDone.value = false;
@@ -456,10 +519,10 @@ async function pay(): Promise<void> {
 
   if (
     (receiptMode.value === 'wa' || receiptMode.value === 'both') &&
-    !isValidEgyptianPhone(waPhone.value)
+    (!isValidEgyptianPhone(waPhone.value) || isDummyPhone(waPhone.value))
   ) {
     error.value =
-      'اكتب رقم واتساب صحيح (11 رقم يبدأ بـ 01) أو غيّر طريقة الإيصال لـ «بدون»';
+      'اكتب رقم واتساب صحيح (11 رقم يبدأ بـ 010 أو 011 أو 012 أو 015) أو غيّر طريقة الإيصال لـ «بدون»';
     return;
   }
 
@@ -593,16 +656,21 @@ async function pay(): Promise<void> {
       waMessage: '',
       waUrl: '',
       imageCopied: false,
+      imageStatus: '',
+      waOpened: false,
+      customerSavedNote: '',
     };
 
+    // WhatsApp first: the print render is an await that would spend what is
+    // left of the click before the chat opens.
+    if (receiptMode.value === 'wa' || receiptMode.value === 'both') {
+      await dispatchWhatsAppReceipt(receiptData, normalizedWa);
+    }
     if (
       appearance.printerEnabled === 'on' &&
       (receiptMode.value === 'print' || receiptMode.value === 'both')
     ) {
       await onReprintReceipt();
-    }
-    if (receiptMode.value === 'wa' || receiptMode.value === 'both') {
-      await dispatchWhatsAppReceipt(receiptData, normalizedWa);
     }
 
     await nextTick();
@@ -1029,17 +1097,46 @@ function onEnter(): void {
           <Icon name="message-circle" />
           <div class="stack" style="gap: 4px; flex: 1">
             <span>{{ done.waMessage }}</span>
-            <a
-              v-if="done.waUrl"
-              :href="done.waUrl"
-              target="_blank"
-              rel="noopener noreferrer"
-              class="link-btn"
-              style="justify-self: start"
-              data-wa-direct-link
+            <span
+              v-if="done.imageStatus === 'copied'"
+              data-wa-image-status="copied"
             >
-              فتح محادثة واتساب ({{ done.waPhone }})
-            </a>
+              صورة الإيصال اتنسخت، الصقها في المحادثة (Ctrl+V) وابعت.
+            </span>
+            <span
+              v-else-if="done.imageStatus === 'failed'"
+              data-wa-image-status="failed"
+              role="alert"
+            >
+              الصورة ما اتنسختش — ما تلصقش دلوقتي، الحافظة ممكن يكون فيها
+              إيصال عميل قبله. دوس «انسخ الصورة تاني» الأول.
+            </span>
+            <span v-else-if="done.imageStatus === 'pending'" data-wa-image-status="pending">
+              صورة الإيصال بتتجهز للنسخ…
+            </span>
+            <span v-if="done.customerSavedNote" data-wa-customer-saved>
+              {{ done.customerSavedNote }}
+            </span>
+            <span class="row wrap" style="gap: 8px">
+              <a
+                v-if="done.waUrl"
+                :href="done.waUrl"
+                target="_blank"
+                rel="noopener noreferrer"
+                class="link-btn"
+                data-wa-direct-link
+              >
+                فتح محادثة واتساب ({{ done.waPhone }})
+              </a>
+              <button
+                type="button"
+                class="btn sm ghost"
+                data-wa-copy-message
+                @click="onCopyWaMessage"
+              >
+                انسخ الرسالة
+              </button>
+            </span>
           </div>
         </div>
 
@@ -1061,7 +1158,7 @@ function onEnter(): void {
             class="btn"
             @click="onCopyReceiptImage"
           >
-            <Icon name="image" /> نسخ صورة الإيصال
+            <Icon name="image" /> {{ done.imageStatus === 'failed' ? 'انسخ الصورة تاني' : 'نسخ صورة الإيصال' }}
           </button>
           <button
             v-if="appearance.printerEnabled === 'on'"

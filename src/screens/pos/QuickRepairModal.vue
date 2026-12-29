@@ -7,10 +7,10 @@ import { describeError } from '../../api/errors';
 import { addRepairFaultPreset, createRepair, repairsOverview, type RepairPayMethod, type RepairServiceKind, type RepairTicket } from '../../api/repairs';
 import { listBrands, createBrand, type BrandEntry } from '../../api/brands';
 import { listSuppliers, createSupplier, type Supplier } from '../../api/inventory';
-import { buildRepairWhatsAppUrl, HARDWARE_QUICK_ISSUES, REPAIR_ACCESSORIES, REPAIR_PAY_METHODS, REPAIR_WARRANTY_OPTIONS, SOFTWARE_QUICK_ISSUES } from '../repairs/repairs';
+import { buildRepairWhatsAppMessage, HARDWARE_QUICK_ISSUES, REPAIR_ACCESSORIES, REPAIR_PAY_METHODS, REPAIR_WARRANTY_OPTIONS, SOFTWARE_QUICK_ISSUES } from '../repairs/repairs';
 import { fmtDate, money, moneyUnitWord, parseMoney } from '../../ui/format';
 import { appearance } from '../../ui/appearance';
-import { openChatUrl } from '../../ui/external';
+import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
@@ -32,6 +32,7 @@ const lock = ref(''); const imei = ref('');
 const busy = ref(false); const error = ref(''); const deviceInput = ref<HTMLInputElement | null>(null);
 const receiptTicket = ref<RepairTicket | null>(null);
 const receiptKind = ref<'intake' | 'delivered'>('intake');
+const receiptStatus = ref('');
 const technician = ref(''); const technicians = ref<readonly string[]>([]);
 const warrantyDays = ref(0);
 const canSeeCost = ref(false);
@@ -133,9 +134,25 @@ async function submit(): Promise<void> {
 function printReceipt(): void { window.print(); }
 function sendReceipt(): void {
   if (!receiptTicket.value) return;
-  const url = buildRepairWhatsAppUrl(receiptTicket.value, appearance.shopName || 'المحل', receiptKind.value);
-  if (!url) { error.value='رقم تليفون العميل غير صالح لإرسال واتساب.'; return; }
-  openChatUrl(url);
+  const outcome = openWhatsAppChat({
+    phone: receiptTicket.value.customerPhone,
+    message: buildRepairWhatsAppMessage(receiptTicket.value, appearance.shopName || 'المحل', receiptKind.value),
+    kind: receiptKind.value === 'delivered' ? 'repair_delivered' : 'repair_intake',
+    reference: receiptTicket.value.ticketNo,
+  });
+  receiptStatus.value = outcome.note;
+  error.value = outcome.ok ? '' : outcome.note;
+  toast(outcome.note, outcome.ok ? 'ok' : 'err', outcome.ok ? 3500 : 6000);
+}
+async function copyReceiptMessage(): Promise<void> {
+  if (!receiptTicket.value) return;
+  const copied = await copyWhatsAppMessage(
+    buildRepairWhatsAppMessage(receiptTicket.value, appearance.shopName || 'المحل', receiptKind.value)
+  );
+  receiptStatus.value = copied
+    ? 'رسالة الإيصال اتنسخت، الصقها في واتساب وابعت.'
+    : 'الرسالة ما اتنسختش — انسخها يدويًا من الشاشة.';
+  toast(receiptStatus.value, copied ? 'ok' : 'err', 5000);
 }
 onMounted(loadLists);
 nextTick(()=>deviceInput.value?.focus());
@@ -146,6 +163,7 @@ nextTick(()=>deviceInput.value?.focus());
     <div v-if="receiptTicket" data-quick-repair-receipt>
       <p>{{ receiptKind === 'delivered' ? `التذكرة ${receiptTicket.ticketNo} اتسلّمت واتحصّلت. ابعت إيصال التسليم واتساب، الرسالة جاهزة وانت اللي تدوس إرسال.` : `التذكرة ${receiptTicket.ticketNo} اتحفظت. ابعت إيصال الاستلام واتساب، الرسالة جاهزة وانت اللي تدوس إرسال.` }}</p>
       <p v-if="!receiptTicket.customerPhone" class="sub muted">مفيش رقم عميل، فواتساب مش متاح. الطباعة موجودة لو عندك مكنة.</p>
+      <p v-if="receiptStatus" role="status" data-quick-repair-wa-status>{{ receiptStatus }}</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
     </div>
     <form v-else id="quick-repair-form" class="qr" data-quick-repair @submit.prevent="submit">
@@ -203,6 +221,7 @@ nextTick(()=>deviceInput.value?.focus());
     <template #foot>
       <template v-if="receiptTicket">
         <button type="button" class="btn primary" :disabled="!receiptTicket.customerPhone" data-quick-repair-receipt-wa @click="sendReceipt">إيصال واتساب</button>
+        <button type="button" class="btn" data-quick-repair-receipt-copy @click="copyReceiptMessage">انسخ الرسالة</button>
         <button type="button" class="btn" data-quick-repair-receipt-print @click="printReceipt">طباعة</button>
         <button type="button" class="btn ghost" @click="emit('close')">إغلاق</button>
       </template>

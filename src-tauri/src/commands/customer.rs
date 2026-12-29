@@ -176,3 +176,14 @@ pub async fn list_customer_ledger(
         .map(CustomerLedgerEntryDto::from)
         .collect())
 }
+
+/// Save the WhatsApp number typed at receipt time onto the customer record.
+#[tauri::command]
+pub async fn update_customer_contact(
+    ctx: Ctx<'_>,
+    id: String,
+    contact: String,
+) -> Result<CustomerDto, CustomerCommandError> {
+    let customer = use_cases::update_contact(&ctx.pool, ctx.tokens.as_ref(), &id, &contact).await?;
+    Ok(customer.into())
+}

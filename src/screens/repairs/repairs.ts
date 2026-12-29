@@ -7,6 +7,7 @@ import type {
 } from '../../api/repairs.ts';
 import { normalize as normalizeArabic } from '../../ui/arabic.ts';
 import { fmtDate, money } from '../../ui/format.ts';
+import { buildWhatsAppLink, normalizeEgyptianPhone } from '../../ui/phone.ts';
 
 export interface RepairStatusMeta {
   readonly id: RepairStatusId;
@@ -218,25 +219,18 @@ export function filterRepairTickets(
 }
 
 export function normalizeEgyptianWhatsAppPhone(raw: string): string | null {
-  const digits = raw.replace(/\D+/g, '');
-  if (/^01[0125]\d{8}$/.test(digits)) {
-    return `2${digits}`;
-  }
-  if (/^201[0125]\d{8}$/.test(digits)) {
-    return digits;
-  }
-  return null;
+  // The one shared rule (`ui/phone.ts`): real prefixes only, Arabic digits
+  // and +20/0020 accepted — the same number behaves the same in every screen.
+  const local = normalizeEgyptianPhone(raw);
+  return local ? `2${local}` : null;
 }
 
-export function buildRepairWhatsAppUrl(
+/** The repair message text alone (for the copy fallback beside the link). */
+export function buildRepairWhatsAppMessage(
   ticket: RepairTicket,
   shopName: string,
   kind: 'intake' | 'ready' | 'delivered'
-): string | null {
-  const phone = normalizeEgyptianWhatsAppPhone(ticket.customerPhone);
-  if (!phone) {
-    return null;
-  }
+): string {
   const track = ticket.serviceKind === 'software' ? 'السوفت وير' : 'الصيانة';
   // Totals are spoken in the shop's unit (`ADR-044`), and the remainder is
   // subtracted in piastres so a half-pound never rounds away.
@@ -277,5 +271,18 @@ export function buildRepairWhatsAppUrl(
         ? `\nضمان ${track}: ${ticket.warrantyDays} يوم، ينتهي ${fmtDate(warrantyEnd)}.`
         : '');
   }
-  return `https://wa.me/${phone}?text=${encodeURIComponent(text)}`;
+  return text;
+}
+
+export function buildRepairWhatsAppUrl(
+  ticket: RepairTicket,
+  shopName: string,
+  kind: 'intake' | 'ready' | 'delivered'
+): string | null {
+  // Dummy/invalid numbers and the 4096 link ceiling are handled by the one
+  // link builder: refused, or cut with a notice inside the message.
+  return buildWhatsAppLink(
+    ticket.customerPhone,
+    buildRepairWhatsAppMessage(ticket, shopName, kind)
+  )?.url ?? null;
 }

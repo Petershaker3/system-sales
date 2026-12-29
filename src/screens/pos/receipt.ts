@@ -1,8 +1,25 @@
 // Arabic receipt formatting, WhatsApp message/link builder, and 2x high-DPI
 // canvas receipt renderer (`docs/ui/mockup-v1/pos.js`, `docs/PLAN.md` §10, `ADR-022`).
 
-import { dg, fmtDate, fmtTime, money, monthsTxt, num, toLatinDigits } from '../../ui/format.ts';
+import { dg, fmtDate, fmtTime, money, monthsTxt, num } from '../../ui/format.ts';
+import {
+  buildWhatsAppLink,
+  buildWhatsAppUrl,
+  isDummyPhone,
+  isValidEgyptianPhone,
+  normalizeEgyptianPhone,
+} from '../../ui/phone.ts';
 import { type DraftPayment, methodLabel } from './payments.ts';
+
+// The one phone rule lives in `ui/phone.ts`; re-exported so existing screens
+// keep their imports and every flow normalizes (and refuses) identically.
+export {
+  buildWhatsAppLink,
+  buildWhatsAppUrl,
+  isDummyPhone,
+  isValidEgyptianPhone,
+  normalizeEgyptianPhone,
+};
 
 export type ReceiptMode = 'wa' | 'none' | 'print' | 'both';
 export type PrinterEnabled = 'on' | 'off';
@@ -43,27 +60,6 @@ export interface ShopReceiptProfile {
   readonly shopLogo?: string | null;
 }
 
-/**
- * Normalize an Egyptian mobile number to 11 Latin digits (`01xxxxxxxxx`).
- * Accepts `01xxxxxxxxx`, `201xxxxxxxxx`, or `+201xxxxxxxxx` (with spaces/dashes
- * or Arabic-Indic digits). Returns `''` when not a valid 11-digit Egyptian mobile.
- */
-export function normalizeEgyptianPhone(raw: string | null | undefined): string {
-  if (!raw) return '';
-  let digitsOnly = toLatinDigits(raw).replace(/\D/g, '');
-  if (digitsOnly.length === 12 && digitsOnly.startsWith('201')) {
-    digitsOnly = digitsOnly.slice(1);
-  } else if (digitsOnly.length === 14 && digitsOnly.startsWith('00201')) {
-    digitsOnly = digitsOnly.slice(3);
-  }
-  return /^01[0125]\d{8}$/.test(digitsOnly) || /^01\d{9}$/.test(digitsOnly)
-    ? digitsOnly
-    : '';
-}
-
-export function isValidEgyptianPhone(raw: string | null | undefined): boolean {
-  return normalizeEgyptianPhone(raw) !== '';
-}
 
 /**
  * Available receipt choices in PayModal and Settings (`docs/ui/mockup-v1/app.js` `receiptOpts`).
@@ -143,28 +139,34 @@ export function addMonthsDate(base: Date, months: number): Date {
 }
 
 /**
- * Compute the warranty label to substitute into `{تاريخ_الضمان}` in the WhatsApp
- * message template. Uses the latest explicit `warrantyEnd` or `warrantyMonths` on
- * the invoice lines, falling back to 12 months from the sale date.
+ * The warranty lines this receipt actually recorded, one per line that has
+ * one: «Samsung A16 (12 شهر، لحد 18 أكتوبر 2027)». A line with no recorded
+ * warranty contributes nothing — there is no 12-month fallback and the
+ * longest warranty is never generalized over the whole invoice, because a
+ * written promise to the customer must be one the shop actually made.
+ */
+export function warrantyLinesForReceipt(receipt: ReceiptData): string[] {
+  const lines: string[] = [];
+  for (const line of receipt.lines) {
+    const months = line.warrantyMonths ?? 0;
+    const end = line.warrantyEnd?.trim() ?? '';
+    if (months > 0) {
+      const endLabel = end !== '' ? end : fmtDate(addMonthsDate(receipt.occurredAt, months));
+      lines.push(`${line.name} (${monthsTxt(months)}، لحد ${endLabel})`);
+    } else if (end !== '') {
+      lines.push(`${line.name} (لحد ${end})`);
+    }
+  }
+  return lines;
+}
+
+/**
+ * The `{تاريخ_الضمان}` value: the per-line warranties joined, or `''` when
+ * none was recorded (the placeholder then substitutes empty, and
+ * `formatWhatsAppMessage` drops the dangling «الضمان لحد .» sentence).
  */
 export function warrantyLabelForReceipt(receipt: ReceiptData): string {
-  let maxMonths = 0;
-  let explicitEnd = '';
-  for (const line of receipt.lines) {
-    if (line.warrantyMonths && line.warrantyMonths > maxMonths) {
-      maxMonths = line.warrantyMonths;
-    }
-    if (!explicitEnd && line.warrantyEnd && line.warrantyEnd.trim() !== '') {
-      explicitEnd = line.warrantyEnd.trim();
-    }
-  }
-  if (maxMonths > 0) {
-    return fmtDate(addMonthsDate(receipt.occurredAt, maxMonths));
-  }
-  if (explicitEnd !== '') {
-    return explicitEnd;
-  }
-  return fmtDate(addMonthsDate(receipt.occurredAt, 12));
+  return warrantyLinesForReceipt(receipt).join('؛ ');
 }
 
 /**
@@ -178,6 +180,7 @@ export function formatWhatsAppMessage(
     readonly reference: string;
     readonly shopName: string;
     readonly totalMinor: number;
+    /** Per-line warranty label (`warrantyLabelForReceipt`); `''` = none recorded. */
     readonly warrantyDate: string;
   }
 ): string {
@@ -185,28 +188,31 @@ export function formatWhatsAppMessage(
     params.customerName && params.customerName.trim() !== ''
       ? params.customerName.trim()
       : 'عميلنا العزيز';
+  const warranty = params.warrantyDate.trim();
+  // `{الضمان}` is the whole clause, `{تاريخ_الضمان}` the label inside the
+  // shop's own sentence. A template carrying both gets the list once, in the
+  // date slot, so the customer never reads the same warranty twice.
+  const bothSlots = template.includes('{الضمان}') && template.includes('{تاريخ_الضمان}');
   const warrantyClause =
-    params.warrantyDate.trim() !== ''
-      ? ` الضمان ساري لحد ${params.warrantyDate.trim()}.`
-      : '';
-  return template
+    warranty !== '' && !bothSlots ? ` الضمان: ${warranty}.` : '';
+  let message = template
     .replaceAll('{الاسم}', name)
     .replaceAll('{رقم}', dg(params.reference))
     .replaceAll('{المحل}', params.shopName.trim() || 'موبايل ستور')
     .replaceAll('{الإجمالي}', money(params.totalMinor))
-    .replaceAll('{تاريخ_الضمان}', params.warrantyDate)
+    .replaceAll('{تاريخ_الضمان}', warranty)
     .replaceAll('{الضمان}', warrantyClause);
-}
-
-/**
- * Build the `https://wa.me/201xxxxxxxxx?text=...` URL for a normalized Egyptian
- * mobile number (`ADR-022` §2.3).
- */
-export function buildWhatsAppUrl(phoneRaw: string, message: string): string {
-  const normalized = normalizeEgyptianPhone(phoneRaw);
-  if (!normalized) return '';
-  const intlPhone = `2${normalized}`;
-  return `https://wa.me/${intlPhone}?text=${encodeURIComponent(message)}`;
+  if (warranty === '') {
+    // No recorded warranty = no warranty sentence, even when a stored
+    // template still says «الضمان لحد {تاريخ_الضمان}.» around the empty slot.
+    message = message
+      .replace(/الضمان(?: ساري)? لحد\s*\./g, '')
+      .replace(/الضمان:\s*\./g, '')
+      .replace(/ {2,}/g, ' ')
+      .replace(/ \./g, '.')
+      .trim();
+  }
+  return message;
 }
 
 /**
@@ -279,7 +285,7 @@ export async function renderReceiptCanvas(
     ctx.fillText(profile.shopAddress.trim(), widthCss / 2, y, contentW);
     y += 17;
   }
-  if (profile.shopPhone.trim() !== '') {
+  if (profile.shopPhone.trim() !== '' && !isDummyPhone(profile.shopPhone)) {
     ctx.fillText(`تليفون: ${profile.shopPhone.trim()}`, widthCss / 2, y, contentW);
     y += 17;
   }

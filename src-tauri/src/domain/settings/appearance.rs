@@ -37,6 +37,9 @@ pub enum AppearanceKey {
     DiscountLimitPct,
     ShopName,
     ShopPhone,
+    /// The owner's own WhatsApp (`ui.owner_whatsapp`): owner reports go here
+    /// and nowhere else — never the printed shop phone, never the dummy.
+    OwnerWhatsapp,
     ShopAddress,
     ReceiptFooter,
     WaTemplate,
@@ -75,7 +78,7 @@ pub enum AppearanceKey {
 }
 
 impl AppearanceKey {
-    pub const ALL: [AppearanceKey; 38] = [
+    pub const ALL: [AppearanceKey; 39] = [
         AppearanceKey::Look,
         AppearanceKey::Theme,
         AppearanceKey::Accent,
@@ -91,6 +94,7 @@ impl AppearanceKey {
         AppearanceKey::DiscountLimitPct,
         AppearanceKey::ShopName,
         AppearanceKey::ShopPhone,
+        AppearanceKey::OwnerWhatsapp,
         AppearanceKey::ShopAddress,
         AppearanceKey::ReceiptFooter,
         AppearanceKey::WaTemplate,
@@ -135,6 +139,7 @@ impl AppearanceKey {
             AppearanceKey::DiscountLimitPct => "ui.discount_limit_pct",
             AppearanceKey::ShopName => "ui.shop_name",
             AppearanceKey::ShopPhone => "ui.shop_phone",
+            AppearanceKey::OwnerWhatsapp => "ui.owner_whatsapp",
             AppearanceKey::ShopAddress => "ui.shop_address",
             AppearanceKey::ReceiptFooter => "ui.receipt_footer",
             AppearanceKey::WaTemplate => "ui.wa_template",
@@ -188,6 +193,7 @@ impl AppearanceKey {
                 | AppearanceKey::DiscountLimitPct
                 | AppearanceKey::ShopName
                 | AppearanceKey::ShopPhone
+                | AppearanceKey::OwnerWhatsapp
                 | AppearanceKey::ShopAddress
                 | AppearanceKey::ReceiptFooter
                 | AppearanceKey::WaTemplate
@@ -556,6 +562,50 @@ fn validate_phone_text(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
+/// The shipped placeholder shop phone. A recipient it is not: owner reports
+/// to it would go to nobody while the screen claimed success.
+pub const DUMMY_PHONE: &str = "01000000000";
+
+/// Canonicalize the owner's WhatsApp: empty means «not set» and is allowed;
+/// anything written must be a real Egyptian mobile (010/011/012/015, Arabic
+/// digits and +20/0020 accepted) and never the dummy placeholder. Returns the
+/// 11-digit local form the frontend stores and dials.
+pub fn parse_owner_whatsapp(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Some(String::new());
+    }
+    let mut digits = String::new();
+    for c in trimmed.chars() {
+        match c {
+            '0'..='9' => digits.push(c),
+            '\u{660}'..='\u{669}' => {
+                digits.push(char::from_digit(c as u32 - 0x660, 10)?);
+            }
+            '\u{6f0}'..='\u{6f9}' => {
+                digits.push(char::from_digit(c as u32 - 0x6f0, 10)?);
+            }
+            '+' | '-' | ' ' | '(' | ')' => {}
+            _ => return None,
+        }
+    }
+    let local = if digits.len() == 12 && digits.starts_with("201") {
+        digits[1..].to_owned()
+    } else if digits.len() == 14 && digits.starts_with("00201") {
+        digits[3..].to_owned()
+    } else {
+        digits
+    };
+    let bytes = local.as_bytes();
+    let real_prefix = bytes.len() == 11
+        && &local[..2] == "01"
+        && matches!(bytes[2], b'0' | b'1' | b'2' | b'5');
+    if !real_prefix || local == DUMMY_PHONE {
+        return None;
+    }
+    Some(local)
+}
+
 /// The current display, POS, shop, and receipt choices, defaults applied for anything never set.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Appearance {
@@ -576,6 +626,8 @@ pub struct Appearance {
     pub discount_limit_pct: String,
     pub shop_name: String,
     pub shop_phone: String,
+    /// `ui.owner_whatsapp`: empty until the owner writes a real number.
+    pub owner_whatsapp: String,
     pub shop_address: String,
     pub receipt_footer: String,
     pub wa_template: String,
@@ -631,6 +683,7 @@ impl Default for Appearance {
             discount_limit_pct: DEFAULT_DISCOUNT_LIMIT_PCT.to_owned(),
             shop_name: DEFAULT_SHOP_NAME.to_owned(),
             shop_phone: DEFAULT_SHOP_PHONE.to_owned(),
+            owner_whatsapp: String::new(),
             shop_address: DEFAULT_SHOP_ADDRESS.to_owned(),
             receipt_footer: DEFAULT_RECEIPT_FOOTER.to_owned(),
             wa_template: DEFAULT_WA_TEMPLATE.to_owned(),
@@ -749,6 +802,16 @@ impl Appearance {
                 self.shop_phone = clean;
                 return Ok(());
             }
+            AppearanceKey::OwnerWhatsapp => {
+                let clean = parse_owner_whatsapp(value).ok_or_else(|| {
+                    SettingsError::MalformedValue {
+                        key: parsed.as_str().to_owned(),
+                        reason: "owner WhatsApp must be empty or a real Egyptian mobile (010/011/012/015), never the dummy placeholder",
+                    }
+                })?;
+                self.owner_whatsapp = clean;
+                return Ok(());
+            }
             AppearanceKey::ShopAddress => {
                 let clean =
                     validate_single_line_text(value, true, 200).ok_or_else(|| {
@@ -864,6 +927,7 @@ impl Appearance {
             | AppearanceKey::DiscountLimitPct
             | AppearanceKey::ShopName
             | AppearanceKey::ShopPhone
+            | AppearanceKey::OwnerWhatsapp
             | AppearanceKey::ShopAddress
             | AppearanceKey::ReceiptFooter
             | AppearanceKey::WaTemplate
@@ -911,6 +975,7 @@ impl Appearance {
             | AppearanceKey::DiscountLimitPct
             | AppearanceKey::ShopName
             | AppearanceKey::ShopPhone
+            | AppearanceKey::OwnerWhatsapp
             | AppearanceKey::ShopAddress
             | AppearanceKey::ReceiptFooter
             | AppearanceKey::WaTemplate
@@ -1011,6 +1076,31 @@ mod tests {
         assert_eq!(
             a.set("ui.warranty_used", "61").map_err(|e| e.code()),
             Err("SETTING_VALUE_INVALID")
+        );
+    }
+
+    #[test]
+    fn owner_whatsapp_is_a_real_number_or_nothing() {
+        let mut a = Appearance::default();
+        assert_eq!(a.owner_whatsapp, "", "not set until the owner writes it");
+        assert!(a.set("ui.owner_whatsapp", "+20 111 234 5678").is_ok());
+        assert_eq!(a.owner_whatsapp, "01112345678", "stored normalized");
+        assert!(a.set("ui.owner_whatsapp", "00201212345678").is_ok());
+        assert_eq!(a.owner_whatsapp, "01212345678");
+        assert!(a.set("ui.owner_whatsapp", "").is_ok(), "clearing is allowed");
+        assert_eq!(a.owner_whatsapp, "");
+        // The dummy placeholder and fake prefixes are refused, unchanged.
+        for bad in ["01000000000", "01312345678", "01412345678", "123", "abcdefghijk"] {
+            assert_eq!(
+                a.set("ui.owner_whatsapp", bad).map_err(|e| e.code()),
+                Err("SETTING_VALUE_INVALID"),
+                "{bad}"
+            );
+            assert_eq!(a.owner_whatsapp, "");
+        }
+        assert_eq!(
+            AppearanceKey::parse("ui.owner_whatsapp"),
+            Some(AppearanceKey::OwnerWhatsapp)
         );
     }
 

@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 65;
+pub const CURRENT_SCHEMA_VERSION: i64 = 66;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -310,3 +310,8 @@ pub const STOCK_COUNT_SESSION_MOVEMENTS: &str =
 /// rows keep NULL in both.
 pub const WALLETS_CUSTOMER_REQUEST: &str =
     include_str!("0065_wallets_customer_request.sql");
+
+/// `0066`: the WhatsApp open-conversation log (`whatsapp_open_log`) — when a
+/// chat was opened, by whom, to which number, for what. An opening, never a
+/// send. Additive only.
+pub const WHATSAPP_OPEN_LOG: &str = include_str!("0066_whatsapp_open_log.sql");

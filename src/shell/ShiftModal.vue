@@ -152,11 +152,11 @@ function sendWhatsAppReport(): void {
   const sent = sendShiftReportViaWhatsApp(
     open,
     appearance.shopName,
-    appearance.shopPhone,
+    appearance.ownerWhatsapp,
     countedCashMinor.value,
     closeNote.value.trim() || null
   );
-  toast(`تقرير الوردية للمالك: ${sent.note}`, 'ok');
+  toast(sent.ok ? `تقرير الوردية للمالك: ${sent.note}` : sent.note, sent.ok ? 'ok' : 'err', sent.ok ? 2800 : 5000);
 }
 
 async function submitCashCount(): Promise<void> {

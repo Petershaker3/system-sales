@@ -25,6 +25,8 @@ export interface AppearanceDto {
   readonly discountLimitPct?: string;
   readonly shopName?: string;
   readonly shopPhone?: string;
+  /** Owner's WhatsApp for owner reports (`ui.owner_whatsapp`); empty = not set. */
+  readonly ownerWhatsapp?: string;
   readonly shopAddress?: string;
   readonly receiptFooter?: string;
   readonly waTemplate?: string;
@@ -70,6 +72,7 @@ export type AppearanceKey =
   | 'ui.discount_limit_pct'
   | 'ui.shop_name'
   | 'ui.shop_phone'
+  | 'ui.owner_whatsapp'
   | 'ui.shop_address'
   | 'ui.receipt_footer'
   | 'ui.wa_template'

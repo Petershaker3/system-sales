@@ -351,6 +351,7 @@ const appearance = {
   discountLimitPct: '5',
   shopName: 'محل النور للموبايلات',
   shopPhone: '01012345678',
+  ownerWhatsapp: '01112345678',
   shopAddress: 'شارع الجمهورية، أسيوط',
   receiptFooter: 'شكراً لزيارتكم · الاستبدال خلال 14 يوم بالفاتورة والعلبة بحالتها',
   waTemplate: 'أهلاً {الاسم}، إيصال فاتورة رقم {رقم} من {المحل} بمبلغ {الإجمالي}.{الضمان} شكراً لزيارتكم.',
@@ -650,6 +651,15 @@ interface DemoCustomerLedgerEntry {
   occurredAt: number;
 }
 const customerLedger: DemoCustomerLedgerEntry[] = [];
+// WhatsApp open-conversation log (0066): openings only, never sends.
+const whatsappOpenLog: {
+  id: string;
+  occurredAt: number;
+  actorName: string | null;
+  phone: string;
+  kind: string;
+  reference: string | null;
+}[] = [];
 interface DemoSaleLine {
   id: string;
   lineNo: number;
@@ -2783,6 +2793,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       'ui.discount_limit_pct': 'discountLimitPct',
       'ui.shop_name': 'shopName',
       'ui.shop_phone': 'shopPhone',
+      'ui.owner_whatsapp': 'ownerWhatsapp',
       'ui.shop_address': 'shopAddress',
       'ui.receipt_footer': 'receiptFooter',
       'ui.wa_template': 'waTemplate',
@@ -2815,6 +2826,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       key === 'discountLimitPct' ||
       key === 'shopName' ||
       key === 'shopPhone' ||
+      key === 'ownerWhatsapp' ||
       key === 'shopAddress' ||
       key === 'receiptFooter' ||
       key === 'waTemplate' ||
@@ -2874,6 +2886,22 @@ const handlers: Record<string, (args: Args) => unknown> = {
       const n = Number(val);
       if (!Number.isInteger(n) || n < 0) fail('SETTING_VALUE_INVALID');
       appearance[key] = String(n);
+    } else if (key === 'ownerWhatsapp') {
+      // Same rule as Rust `parse_owner_whatsapp`: empty = not set; otherwise a
+      // real Egyptian mobile, never the dummy placeholder.
+      const digits = val
+        .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+        .replace(/\D/g, '');
+      const local =
+        digits.length === 12 && digits.startsWith('201')
+          ? digits.slice(1)
+          : digits.length === 14 && digits.startsWith('00201')
+            ? digits.slice(3)
+            : digits;
+      if (val !== '' && (!/^01[0125]\d{8}$/.test(local) || local === '01000000000')) {
+        fail('SETTING_VALUE_INVALID');
+      }
+      appearance[key] = val === '' ? '' : local;
     } else if (
       key === 'shopName' ||
       key === 'shopPhone' ||
@@ -6146,6 +6174,51 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (!url.startsWith('https://')) throw { code: 'EXTERNAL_URL_NOT_ALLOWED' };
     (window as unknown as { __lastExternalOpen?: string }).__lastExternalOpen = url;
     return null;
+  },
+  record_whatsapp_open: (args) => {
+    const user = requireUser();
+    const phoneRaw = str(args, 'phone');
+    const digits = phoneRaw
+      .replace(/[٠-٩]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/\D/g, '');
+    const phone =
+      digits.length === 12 && digits.startsWith('201')
+        ? digits.slice(1)
+        : digits.length === 14 && digits.startsWith('00201')
+          ? digits.slice(3)
+          : digits;
+    const kind = str(args, 'kind').trim();
+    const kinds = [
+      'receipt', 'repair_ready', 'repair_delivered', 'repair_intake',
+      'owner_summary', 'shift', 'overdue', 'service',
+    ];
+    if (!/^01[0125]\d{8}$/.test(phone) || phone === '01000000000' || !kinds.includes(kind)) {
+      fail('WHATSAPP_LOG_INVALID');
+    }
+    const entry = {
+      id: newId('wa'),
+      occurredAt: now(),
+      actorName: user.displayName,
+      phone,
+      kind,
+      reference: str(args, 'reference').trim() || null,
+    };
+    whatsappOpenLog.unshift(entry);
+    return { ...entry };
+  },
+  list_whatsapp_open_log: (args) => {
+    requireManager(false);
+    const limit = Math.min(200, Math.max(1, numArg(args, 'limit') || 30));
+    return whatsappOpenLog.slice(0, limit).map((e) => ({ ...e }));
+  },
+  update_customer_contact: (args) => {
+    requireUser();
+    const c = customers.find((x) => x.id === str(args, 'id')) ?? fail('CUSTOMER_NOT_FOUND');
+    if (c.archived) fail('CUSTOMER_IS_ARCHIVED');
+    const contact = str(args, 'contact').trim();
+    if (!contact || contact.length > 64) fail('CUSTOMER_CONTACT_INVALID');
+    c.contact = contact;
+    return { ...c };
   },
 
   // automatic backup policy (Plan item 1.12, ADR-027)

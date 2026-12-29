@@ -466,6 +466,8 @@ fn rust_error_codes() -> Vec<String> {
     // non-vacuity rule below — which is why the scan is added here rather than
     // by widening the domain walk.
     codes.extend(literal_code_arms(&COSTING_SERVICE));
+    // The WhatsApp log service likewise owns one code beside the domain ones.
+    codes.extend(literal_code_arms(&WHATSAPP_SERVICE));
     codes
 }
 
@@ -1833,6 +1835,7 @@ const SALE_PAYMENTS_MIGRATION: &str =
 const SALE_DISCOUNTS_MIGRATION: &str =
     include_str!("../../src/data/migrations/0022_sale_discounts.sql");
 const COSTING_SERVICE: &str = include_str!("../../src/services/inventory/stock.rs");
+const WHATSAPP_SERVICE: &str = include_str!("../../src/services/whatsapp.rs");
 const INVENTORY_COMMANDS: &str = include_str!("../../src/commands/inventory.rs");
 const FRONTEND_INVENTORY_API: &str = include_str!("../../../src/api/inventory.ts");
 const FRONTEND_STOCK_PANEL: &str = include_str!("../../../src/components/StockPanel.vue");

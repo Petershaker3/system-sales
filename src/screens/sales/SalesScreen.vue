@@ -29,7 +29,9 @@ import {
   monthName,
   num,
 } from '../../ui/format';
-import { chatOpenNote, openChatUrl } from '../../ui/external';
+import { isDummyPhone } from '../../ui/phone';
+import { openWhatsAppChat } from '../../ui/whatsapp';
+import { updateCustomerContact } from '../../api/customer';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import ReturnModal from '../pos/ReturnModal.vue';
@@ -39,7 +41,6 @@ import RefundRepair from './RefundRepair.vue';
 import { posCatalog, type PosProduct } from '../../api/pos';
 import { toast } from '../../ui/toast';
 import {
-  buildWhatsAppUrl,
   copyReceiptCanvasToClipboard,
   formatWhatsAppMessage,
   isValidEgyptianPhone,
@@ -155,6 +156,7 @@ function onSaleEdited(): void {
   emit('changed');
 }
 const resendPhoneDraft = ref('');
+const resendStatus = ref('');
 
 const selectedSale = computed<SaleHistoryEntry | null>(() => {
   if (!selectedSaleId.value) return null;
@@ -452,6 +454,7 @@ async function onCorrectionRecorded(): Promise<void> {
 function openInvoiceModal(sale: SaleHistoryEntry): void {
   selectedSaleId.value = sale.saleId;
   resendPhoneDraft.value = sale.customerPhone ?? '';
+  resendStatus.value = '';
 }
 
 function closeInvoiceModal(): void {
@@ -459,11 +462,14 @@ function closeInvoiceModal(): void {
 }
 
 async function resendReceiptWhatsApp(sale: SaleHistoryEntry): Promise<void> {
-  const targetPhone = normalizeEgyptianPhone(
-    sale.customerPhone || resendPhoneDraft.value
-  );
-  if (!targetPhone) {
-    toast('اكتب رقم موبايل مصري صحيح (11 رقم يبدأ بـ 01) لإرسال الإيصال', 'err');
+  // A number typed here wins over the recorded one — it is the correction.
+  const typed = resendPhoneDraft.value.trim();
+  const targetPhone = normalizeEgyptianPhone(typed || sale.customerPhone);
+  if (!targetPhone || isDummyPhone(typed || sale.customerPhone)) {
+    resendStatus.value = isDummyPhone(typed || sale.customerPhone)
+      ? 'الرقم ده هو الرقم الافتراضي الوهمي (01000000000) — اكتب رقم العميل الحقيقي، ما اتفتحش حاجة'
+      : 'اكتب رقم موبايل مصري صحيح (11 رقم يبدأ بـ 010 أو 011 أو 012 أو 015) لإرسال الإيصال — ما اتفتحش حاجة';
+    toast(resendStatus.value, 'err', 5000);
     return;
   }
 
@@ -502,8 +508,15 @@ async function resendReceiptWhatsApp(sale: SaleHistoryEntry): Promise<void> {
     totalMinor: sale.totalMinor,
     warrantyDate: warrantyLabelForReceipt(receiptData),
   });
-  const url = buildWhatsAppUrl(targetPhone, message);
-  const opened = openChatUrl(url);
+  const outcome = openWhatsAppChat({
+    phone: targetPhone,
+    message,
+    kind: 'receipt',
+    reference: sale.reference,
+  });
+  resendStatus.value = outcome.ok
+    ? 'صورة الإيصال بتتجهز للنسخ…'
+    : outcome.note;
 
   try {
     const canvas = await renderReceiptCanvas(receiptData, {
@@ -514,13 +527,34 @@ async function resendReceiptWhatsApp(sale: SaleHistoryEntry): Promise<void> {
       receiptPaper: appearance.receiptPaper,
       shopLogo: shopLogo.value,
     });
-    await copyReceiptCanvasToClipboard(canvas);
-    toast(`واتساب على ${targetPhone}: ${chatOpenNote(opened)}`, 'ok');
+    const { copied } = await copyReceiptCanvasToClipboard(canvas);
+    const imageNote = copied
+      ? 'صورة الإيصال اتنسخت، الصقها في المحادثة (Ctrl+V) وابعت.'
+      : 'الصورة ما اتنسختش — ما تلصقش دلوقتي، الحافظة ممكن يكون فيها إيصال عميل قبله. دوس «ابعت الإيصال تاني واتساب» عشان تنسخها تاني.';
+    let savedNote = '';
+    if (sale.customerId && normalizeEgyptianPhone(sale.customerPhone) !== targetPhone) {
+      try {
+        await updateCustomerContact(sale.customerId, targetPhone);
+        savedNote = ' الرقم اتحفظ على حساب العميل.';
+      } catch (err) {
+        savedNote = ` الرقم ما اتحفظش على حساب العميل: ${describeError(err)}`;
+      }
+    }
+    resendStatus.value = outcome.ok
+      ? `${imageNote}${savedNote}`
+      : `${outcome.note} ${imageNote}${savedNote}`;
+    toast(
+      outcome.ok
+        ? `واتساب على ${targetPhone}: ${imageNote}${savedNote}`
+        : resendStatus.value,
+      outcome.ok && copied ? 'ok' : 'err',
+      outcome.ok && copied ? 3500 : 6000
+    );
   } catch (err) {
+    resendStatus.value = describeError(err);
     toast(describeError(err), 'err');
   }
 }
-
 
 function exportCsv(): void {
   if (!rows.value.length) {
@@ -1349,6 +1383,9 @@ onBeforeUnmount(() => {
             style="flex: 1; min-width: 210px"
           />
         </div>
+        <p v-if="resendStatus" class="hint" role="status" data-sales-resend-status>
+          {{ resendStatus }}
+        </p>
 
       </div>
 

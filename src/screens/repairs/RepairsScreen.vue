@@ -37,13 +37,13 @@ import { withOwnerApproval } from '../../shell/approval';
 import { describeError } from '../../api/errors';
 import { fmtDate, fmtLong, money, moneyInputValue, moneyUnitWord, parseMoney } from '../../ui/format';
 import WalletNumberChips from '../pos/WalletNumberChips.vue';
-import { openChatUrl } from '../../ui/external';
+import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import type { ScanReading } from '../../ui/scan';
 import Modal from '../../ui/Modal.vue';
 import {
-  buildRepairWhatsAppUrl,
+  buildRepairWhatsAppMessage,
   filterRepairTickets,
   HARDWARE_QUICK_ISSUES,
   nextKanbanStatus,
@@ -1348,20 +1348,44 @@ function sendTicketWhatsApp(
   ticket: RepairTicket,
   kind: 'intake' | 'ready' | 'delivered'
 ): void {
-  const url = buildRepairWhatsAppUrl(ticket, shopName.value, kind);
-  if (!url) {
-    errorBanner.value = 'رقم تليفون العميل غير صالح لإرسال رسالة واتساب.';
-    return;
+  const outcome = openWhatsAppChat({
+    phone: ticket.customerPhone,
+    message: buildRepairWhatsAppMessage(ticket, shopName.value, kind),
+    kind:
+      kind === 'ready'
+        ? 'repair_ready'
+        : kind === 'delivered'
+          ? 'repair_delivered'
+          : 'repair_intake',
+    reference: ticket.ticketNo,
+  });
+  // Success only when the conversation actually opened.
+  if (outcome.ok) {
+    errorBanner.value = '';
+    okBanner.value =
+      kind === 'ready'
+        ? `اتفتحت محادثة واتساب للعميل ${ticket.customerName} إن الجهاز جاهز للاستلام — راجع الرسالة ودوس إرسال بنفسك`
+        : `اتفتحت محادثة واتساب لتذكرة ${ticket.ticketNo} — راجع الرسالة ودوس إرسال بنفسك`;
+  } else {
+    okBanner.value = '';
+    errorBanner.value = outcome.note;
   }
-  // Same door as the receipt: the OS opens the chat on the desktop, the browser
-  // does it in the demo (`src/ui/external.ts`).
-  const opened = openChatUrl(url);
-  okBanner.value =
-    opened === 'blocked'
-      ? `المتصفح منع فتح واتساب — الرسالة جاهزة، بس افتح واتساب بنفسك وابعت للعميل ${ticket.customerName}`
-      : kind === 'ready'
-        ? `تم تجهيز رسالة واتساب للعميل ${ticket.customerName} إن الجهاز جاهز للاستلام`
-        : `تم تجهيز رسالة واتساب لتذكرة ${ticket.ticketNo}`;
+}
+
+async function copyTicketWhatsApp(
+  ticket: RepairTicket,
+  kind: 'intake' | 'ready' | 'delivered'
+): Promise<void> {
+  const copied = await copyWhatsAppMessage(
+    buildRepairWhatsAppMessage(ticket, shopName.value, kind)
+  );
+  if (copied) {
+    errorBanner.value = '';
+    okBanner.value = 'رسالة الواتساب اتنسخت، الصقها في المحادثة وابعت.';
+  } else {
+    okBanner.value = '';
+    errorBanner.value = 'الرسالة ما اتنسختش — انسخها يدويًا من الشاشة.';
+  }
 }
 
 onMounted(async () => {
@@ -2129,6 +2153,7 @@ onMounted(async () => {
       <p v-if="!receiptTicket.customerPhone" class="sub muted">مفيش رقم عميل، فواتساب مش متاح. الطباعة موجودة لو عندك مكنة.</p>
       <template #foot>
         <button type="button" class="btn primary" :disabled="!receiptTicket.customerPhone" data-repair-receipt-wa @click="sendTicketWhatsApp(receiptTicket, receiptKind)">إيصال واتساب</button>
+        <button type="button" class="btn" data-repair-receipt-copy @click="copyTicketWhatsApp(receiptTicket, receiptKind)">انسخ الرسالة</button>
         <button type="button" class="btn" data-repair-receipt-print @click="printReceipt">طباعة</button>
         <button type="button" class="btn ghost" @click="receiptTicket = null">إغلاق</button>
       </template>
