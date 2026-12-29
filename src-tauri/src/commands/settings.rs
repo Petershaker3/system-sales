@@ -116,6 +116,7 @@ pub struct AppearanceDto {
     pub bill_fee: String,
     pub backup_on_shift: String,
     pub backup_every_2h: String,
+    pub backup_interval_hours: String,
     pub backup_usb_auto: String,
     pub backup_verify: String,
     /// Comma-separated rail order (`ui.nav_order`); empty means the built-in one.
@@ -162,6 +163,7 @@ impl From<Appearance> for AppearanceDto {
             bill_fee: a.bill_fee,
             backup_on_shift: a.backup_on_shift,
             backup_every_2h: a.backup_every_2h,
+            backup_interval_hours: a.backup_interval_hours,
             backup_usb_auto: a.backup_usb_auto,
             backup_verify: a.backup_verify,
             nav_order: a.nav_order,

@@ -228,8 +228,8 @@ async function onResetSettings(): Promise<void> {
 
         <!-- 7. النسخ الاحتياطي -->
         <div v-show="showSection('backup')" class="s-sec" data-settings-panel="backup">
-          <BackupPolicyCard />
           <section class="card legacy-panel"><BackupPanel /></section>
+          <BackupPolicyCard />
         </div>
 
         <!-- 8. الأجهزة والطابعة -->

@@ -61,6 +61,15 @@ pub enum BackupError {
     UsbNotConnected,
     /// The requested saved backup entry or file was not found.
     BackupNotFound,
+    /// The chosen output file already exists; backups never overwrite.
+    OutputExists,
+    /// Saved automatic backups exist but their device key is missing/corrupt.
+    /// Regenerating would strand every old backup, so this fails closed.
+    AutoKeyMissing,
+    /// The database inside the package fails SQLite integrity / shape checks.
+    DatabaseInvalid,
+    /// The database schema is newer than this build understands.
+    SchemaTooNew,
 }
 
 impl BackupError {
@@ -90,6 +99,10 @@ impl BackupError {
             BackupError::RecoveryIncomplete => "BACKUP_RECOVERY_INCOMPLETE",
             BackupError::UsbNotConnected => "BACKUP_USB_NOT_CONNECTED",
             BackupError::BackupNotFound => "BACKUP_NOT_FOUND",
+            BackupError::OutputExists => "BACKUP_OUTPUT_EXISTS",
+            BackupError::AutoKeyMissing => "BACKUP_AUTO_KEY_MISSING",
+            BackupError::DatabaseInvalid => "BACKUP_DATABASE_INVALID",
+            BackupError::SchemaTooNew => "BACKUP_SCHEMA_TOO_NEW",
         }
     }
 }
@@ -119,6 +132,10 @@ impl fmt::Display for BackupError {
             BackupError::RecoveryIncomplete => "an interrupted restore could not be completed",
             BackupError::UsbNotConnected => "the MSHOP-BACKUP USB drive is not connected",
             BackupError::BackupNotFound => "the requested backup was not found",
+            BackupError::OutputExists => "the chosen backup file already exists",
+            BackupError::AutoKeyMissing => "the automatic backup key is missing",
+            BackupError::DatabaseInvalid => "the backup database is invalid",
+            BackupError::SchemaTooNew => "the backup schema is newer than this build",
         })
     }
 }

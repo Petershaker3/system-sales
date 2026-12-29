@@ -43,6 +43,7 @@ export interface AppearanceDto {
   readonly billFee?: string;
   readonly backupOnShift?: string;
   readonly backupEvery2h?: string;
+  readonly backupIntervalHours?: string;
   readonly backupUsbAuto?: string;
   readonly backupVerify?: string;
   /** Comma-separated rail order (`ui.nav_order`); empty means the built-in one. */
@@ -86,6 +87,7 @@ export type AppearanceKey =
   | 'ui.bill_fee'
   | 'ui.backup_on_shift'
   | 'ui.backup_every_2h'
+  | 'ui.backup_interval_hours'
   | 'ui.backup_usb_auto'
   | 'ui.backup_verify'
   | 'ui.nav_order'

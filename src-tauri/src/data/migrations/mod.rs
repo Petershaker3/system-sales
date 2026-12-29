@@ -5,6 +5,11 @@
 //!
 //! No synchronisation table belongs here. ADR-008 places all sync outside V1.
 
+/// Newest migration this build applies. A backup whose database records a
+/// higher version came from a newer build and must not be restored here;
+/// an older one is fine — pending migrations run on the next start.
+pub const CURRENT_SCHEMA_VERSION: i64 = 65;
+
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
 

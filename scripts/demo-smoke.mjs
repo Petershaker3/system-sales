@@ -2040,6 +2040,14 @@ check(
   'owner PIN approval completes the saved backup restore and closes the prompt',
   (await count('.modal .approver')) === 0
 );
+// A saved restore closes the pool like a manual one: the restart screen
+// is forced, not a toast. Dismiss it the «هقفله بنفسي» way to continue.
+await page.waitForSelector('[data-restart-body]', { timeout: 3000 });
+check(
+  'saved restore forces the restart screen',
+  (await text('[data-restart-body]')).includes('تم استرجاع النسخة الاحتياطية')
+);
+await page.click('[data-restart-later]');
 
 // --- Plan item 1.13: Eight Settings screens & Devices/Printer tab (ADR-028) --
 const settingsTabLabels = await page.$$eval(

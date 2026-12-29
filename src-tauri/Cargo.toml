@@ -20,6 +20,9 @@ tauri-build = { version = "=2.7.0", features = [] }
 # leading `=` is deliberate, not decoration: a floating "2" is what let the
 # reference spike drift without notice.
 tauri = { version = "=2.12.0", features = [] }
+# Native file/folder pickers for backup save/restore (owner chooses the
+# place in the OS explorer). Pinned exactly like every dependency.
+tauri-plugin-dialog = "=2.8.4"
 
 # Persistence lives under src-tauri/src/data/repositories/ and is the ONLY
 # place SQLx may appear. src-tauri/src/domain/ must not depend on it.

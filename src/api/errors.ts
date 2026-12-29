@@ -211,6 +211,10 @@ export const ErrorCode = {
   BACKUP_RECOVERY_INCOMPLETE: 'BACKUP_RECOVERY_INCOMPLETE',
   BACKUP_USB_NOT_CONNECTED: 'BACKUP_USB_NOT_CONNECTED',
   BACKUP_NOT_FOUND: 'BACKUP_NOT_FOUND',
+  BACKUP_OUTPUT_EXISTS: 'BACKUP_OUTPUT_EXISTS',
+  BACKUP_AUTO_KEY_MISSING: 'BACKUP_AUTO_KEY_MISSING',
+  BACKUP_DATABASE_INVALID: 'BACKUP_DATABASE_INVALID',
+  BACKUP_SCHEMA_TOO_NEW: 'BACKUP_SCHEMA_TOO_NEW',
 
   // ملف العملاء (P4، spec:178-179)
   CUSTOMER_NAME_INVALID: 'CUSTOMER_NAME_INVALID',
@@ -622,6 +626,14 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'وصّل فلاشة USB باسم MSHOP-BACKUP الأول وجرب تاني.',
   [ErrorCode.BACKUP_NOT_FOUND]:
     'النسخة الاحتياطية المطلوبة غير موجودة على الجهاز.',
+  [ErrorCode.BACKUP_OUTPUT_EXISTS]:
+    'فيه ملف بنفس الاسم في المكان ده. اختار اسم تاني — النسخة ما بتكتبش فوق ملف موجود.',
+  [ErrorCode.BACKUP_AUTO_KEY_MISSING]:
+    'مفتاح النسخ التلقائية مش موجود أو تالف، فالنسخ القديمة ما ينفعش تتفتح. ما اتعملش مفتاح جديد عشان ما تضيعش النسخ القديمة — راجع المسؤول الفني، وللنقل لجهاز تاني استخدم نسخة يدوية بكلمة مرور.',
+  [ErrorCode.BACKUP_DATABASE_INVALID]:
+    'قاعدة البيانات جوّه النسخة دي تالفة أو مش قاعدة بيانات المحل. ما اتغيرش حاجة في بياناتك.',
+  [ErrorCode.BACKUP_SCHEMA_TOO_NEW]:
+    'النسخة دي من إصدار أحدث من البرنامج اللي على الجهاز. حدّث البرنامج الأول وبعدين استرجعها. ما اتغيرش حاجة في بياناتك.',
 
   // ملف العملاء (P4)
   [ErrorCode.CUSTOMER_NAME_INVALID]:

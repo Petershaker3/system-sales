@@ -57,6 +57,8 @@ pub enum AppearanceKey {
     BillFee,
     BackupOnShift,
     BackupEvery2h,
+    /// Periodic interval hours (`ui.backup_interval_hours`): off/1/2/4/8/24.
+    BackupIntervalHours,
     BackupUsbAuto,
     BackupVerify,
     /// The order of the rail's sections (`ui.nav_order`). A device preference
@@ -73,7 +75,7 @@ pub enum AppearanceKey {
 }
 
 impl AppearanceKey {
-    pub const ALL: [AppearanceKey; 37] = [
+    pub const ALL: [AppearanceKey; 38] = [
         AppearanceKey::Look,
         AppearanceKey::Theme,
         AppearanceKey::Accent,
@@ -106,6 +108,7 @@ impl AppearanceKey {
         AppearanceKey::BillFee,
         AppearanceKey::BackupOnShift,
         AppearanceKey::BackupEvery2h,
+        AppearanceKey::BackupIntervalHours,
         AppearanceKey::BackupUsbAuto,
         AppearanceKey::BackupVerify,
         AppearanceKey::NavOrder,
@@ -149,6 +152,7 @@ impl AppearanceKey {
             AppearanceKey::BillFee => "ui.bill_fee",
             AppearanceKey::BackupOnShift => "ui.backup_on_shift",
             AppearanceKey::BackupEvery2h => "ui.backup_every_2h",
+            AppearanceKey::BackupIntervalHours => "ui.backup_interval_hours",
             AppearanceKey::BackupUsbAuto => "ui.backup_usb_auto",
             AppearanceKey::BackupVerify => "ui.backup_verify",
             AppearanceKey::NavOrder => "ui.nav_order",
@@ -201,6 +205,7 @@ impl AppearanceKey {
                 | AppearanceKey::BillFee
                 | AppearanceKey::BackupOnShift
                 | AppearanceKey::BackupEvery2h
+                | AppearanceKey::BackupIntervalHours
                 | AppearanceKey::BackupUsbAuto
                 | AppearanceKey::BackupVerify
                 | AppearanceKey::NavOrder
@@ -405,6 +410,7 @@ pub const DEFAULT_BILL_FEE: &str = "5";
 /// Default automatic backup policy settings (`ADR-027`, `PLAN.md` §17, §19).
 pub const DEFAULT_BACKUP_ON_SHIFT: &str = "on";
 pub const DEFAULT_BACKUP_EVERY_2H: &str = "on";
+pub const DEFAULT_BACKUP_INTERVAL_HOURS: &str = "2";
 pub const DEFAULT_BACKUP_USB_AUTO: &str = "on";
 pub const DEFAULT_BACKUP_VERIFY: &str = "on";
 
@@ -588,6 +594,7 @@ pub struct Appearance {
     pub bill_fee: String,
     pub backup_on_shift: String,
     pub backup_every_2h: String,
+    pub backup_interval_hours: String,
     pub backup_usb_auto: String,
     pub backup_verify: String,
     pub nav_order: String,
@@ -641,6 +648,7 @@ impl Default for Appearance {
             bill_fee: DEFAULT_BILL_FEE.to_owned(),
             backup_on_shift: DEFAULT_BACKUP_ON_SHIFT.to_owned(),
             backup_every_2h: DEFAULT_BACKUP_EVERY_2H.to_owned(),
+            backup_interval_hours: DEFAULT_BACKUP_INTERVAL_HOURS.to_owned(),
             backup_usb_auto: DEFAULT_BACKUP_USB_AUTO.to_owned(),
             backup_verify: DEFAULT_BACKUP_VERIFY.to_owned(),
             // Empty means «the built-in order»: a shop that never touched the
@@ -849,6 +857,9 @@ impl Appearance {
             | AppearanceKey::BackupEvery2h
             | AppearanceKey::BackupUsbAuto
             | AppearanceKey::BackupVerify => matches!(value, "on" | "off"),
+            AppearanceKey::BackupIntervalHours => {
+                matches!(value, "off" | "1" | "2" | "4" | "8" | "24")
+            }
             AppearanceKey::PayMethods
             | AppearanceKey::DiscountLimitPct
             | AppearanceKey::ShopName
@@ -893,6 +904,7 @@ impl Appearance {
             AppearanceKey::ServiceFeeMode => self.service_fee_mode = value,
             AppearanceKey::BackupOnShift => self.backup_on_shift = value,
             AppearanceKey::BackupEvery2h => self.backup_every_2h = value,
+            AppearanceKey::BackupIntervalHours => self.backup_interval_hours = value,
             AppearanceKey::BackupUsbAuto => self.backup_usb_auto = value,
             AppearanceKey::BackupVerify => self.backup_verify = value,
             AppearanceKey::PayMethods

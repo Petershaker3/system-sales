@@ -181,3 +181,104 @@ pub fn resolve_readable(data_dir: &Path, raw: &str) -> Result<PathBuf, BackupErr
     }
     resolve_inside(data_dir, raw)
 }
+
+/// Resolve where a MANUAL backup may be written: the owner picks the place
+/// (native save dialog), so an absolute path is legitimate — but it must be
+/// a fresh `.msb1`/`.msb` file in an existing folder, never an existing
+/// file, never the live database or its sidecars, never inside `images/`,
+/// and never the automatic-backup key/index.
+pub fn resolve_manual_output(data_dir: &Path, raw: &str) -> Result<PathBuf, BackupError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(BackupError::UnsafePath);
+    }
+    let candidate = Path::new(trimmed);
+    let resolved = if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        resolve_inside(data_dir, trimmed)?
+    };
+    let name = resolved
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or(BackupError::UnsafePath)?
+        .to_ascii_lowercase();
+    if !(name.ends_with(".msb1") || name.ends_with(".msb")) {
+        return Err(BackupError::UnsafePath);
+    }
+    let parent = resolved.parent().ok_or(BackupError::UnsafePath)?;
+    if !parent.is_dir() {
+        return Err(BackupError::UnsafePath);
+    }
+    if resolved.exists() {
+        return Err(BackupError::OutputExists);
+    }
+    let live = [
+        data_dir.join("shop.db"),
+        data_dir.join("shop.db-wal"),
+        data_dir.join("shop.db-shm"),
+        data_dir.join("backups").join(".auto-key"),
+        data_dir.join("backups").join("index.json"),
+        data_dir.join("backup-location.txt"),
+    ];
+    if live.iter().any(|p| p == &resolved)
+        || resolved.starts_with(data_dir.join("images"))
+        || name == ".auto-key"
+        || name == "index.json"
+    {
+        return Err(BackupError::UnsafePath);
+    }
+    Ok(resolved)
+}
+
+/// What the restore confirmation shows about a chosen file.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BackupFileInfo {
+    pub path: String,
+    pub file_name: String,
+    pub total_len: u64,
+    /// Present only after the password verified the package.
+    pub created_at_unix_ms: Option<i64>,
+    pub database_len: Option<u64>,
+    pub image_count: Option<usize>,
+    pub verified: bool,
+}
+
+/// Inspect a chosen backup file. Without a password: name/size only.
+/// With one: full envelope + database integrity + schema verification,
+/// touching nothing live — the confirmation summary the owner approves.
+pub async fn inspect_backup_authorized(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    data_dir: &Path,
+    raw_path: &str,
+    password: Option<&str>,
+) -> Result<BackupFileInfo, BackupServiceError> {
+    authorize(pool, tokens).await?;
+    let resolved = resolve_readable(data_dir, raw_path)?;
+    let meta = std::fs::metadata(&resolved).map_err(|_| BackupError::BackupNotFound)?;
+    if !meta.is_file() {
+        return Err(BackupError::BackupNotFound.into());
+    }
+    let mut info = BackupFileInfo {
+        path: resolved.to_string_lossy().into_owned(),
+        file_name: resolved
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        total_len: meta.len(),
+        created_at_unix_ms: None,
+        database_len: None,
+        image_count: None,
+        verified: false,
+    };
+    if let Some(password) = password.filter(|p| !p.is_empty()) {
+        let manifest = super::verify_backup(&resolved, password)?;
+        info.created_at_unix_ms = Some(manifest.created_at_unix_ms);
+        info.database_len = Some(manifest.database.len);
+        info.image_count = Some(manifest.images.len());
+        info.verified = true;
+    }
+    Ok(info)
+}

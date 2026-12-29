@@ -245,6 +245,7 @@ export interface Appearance {
   billFee: string;
   backupOnShift: BackupToggleChoice;
   backupEvery2h: BackupToggleChoice;
+  backupIntervalHours: string;
   backupUsbAuto: BackupToggleChoice;
   backupVerify: BackupToggleChoice;
   /**
@@ -295,6 +296,7 @@ export const DEFAULT_APPEARANCE: Readonly<Appearance> = {
   billFee: DEFAULT_BILL_FEE,
   backupOnShift: DEFAULT_BACKUP_ON_SHIFT,
   backupEvery2h: DEFAULT_BACKUP_EVERY_2H,
+  backupIntervalHours: '2',
   backupUsbAuto: DEFAULT_BACKUP_USB_AUTO,
   backupVerify: DEFAULT_BACKUP_VERIFY,
   navOrder: '',
@@ -432,6 +434,11 @@ export function normalizeAppearance(raw: unknown): Appearance {
       r['backupEvery2h'],
       ['on', 'off'] as const,
       DEFAULT_BACKUP_EVERY_2H
+    ),
+    backupIntervalHours: oneOf(
+      r['backupIntervalHours'],
+      ['off', '1', '2', '4', '8', '24'] as const,
+      '2'
     ),
     backupUsbAuto: oneOf(
       r['backupUsbAuto'],
@@ -571,6 +578,7 @@ const KEYS: Record<keyof Appearance, AppearanceKey> = {
   billFee: 'ui.bill_fee',
   backupOnShift: 'ui.backup_on_shift',
   backupEvery2h: 'ui.backup_every_2h',
+  backupIntervalHours: 'ui.backup_interval_hours',
   backupUsbAuto: 'ui.backup_usb_auto',
   backupVerify: 'ui.backup_verify',
   navOrder: 'ui.nav_order',
