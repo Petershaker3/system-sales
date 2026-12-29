@@ -55,18 +55,20 @@ async function toggle(): Promise<void> {
       data-whatsapp-log-toggle
       @click="toggle"
     >
-      <span>سجل فتح محادثات واتساب (فتح بس، مش إثبات إرسال)</span>
+      <span>سجل طلبات فتح محادثات واتساب (مش إثبات إرسال)</span>
       <Icon :name="open ? 'chevron-up' : 'chevron-down'" />
     </button>
     <div v-if="open" data-whatsapp-log-list>
       <p class="hint" style="margin: 8px 0">
-        آخر المحادثات اللي البرنامج فتحها والرسالة جاهزة فيها. الإرسال نفسه بيحصل
-        بإيد اللي قاعد على الجهاز جوه واتساب، فالسجل ده مش دليل إن رسالة وصلت.
+        آخر المحادثات اللي النظام أكّد استلام طلب فتحها والرسالة جاهزة فيها.
+        ده مش دليل إن المحادثة ظهرت ولا إن رسالة اتبعتت أو وصلت — الإرسال
+        بيحصل بإيد اللي قاعد على الجهاز جوه واتساب. الرقم بيتحفظ عشان نعرف
+        طلب الفتح كان لمين، والسجل بيتمسح تلقائيًا بعد 12 شهر.
       </p>
       <p v-if="loading" class="muted">بيتحمّل…</p>
       <p v-else-if="error" class="err-msg" role="alert">{{ error }}</p>
       <p v-else-if="entries.length === 0" class="muted">
-        لسه مفيش محادثات اتفتحت من البرنامج.
+        لسه مفيش طلبات فتح محادثات من البرنامج.
       </p>
       <div v-else class="stack" style="gap: 6px">
         <div
@@ -82,7 +84,7 @@ async function toggle(): Promise<void> {
               · {{ dg(entry.reference) }}</span
             >
             <span v-if="entry.actorName" class="muted">
-              · فتحها {{ entry.actorName }}</span
+              · طلبها {{ entry.actorName }}</span
             >
           </span>
           <span class="muted">

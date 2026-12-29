@@ -146,10 +146,10 @@ async function submitOpenShift(): Promise<void> {
   }
 }
 
-function sendWhatsAppReport(): void {
+async function sendWhatsAppReport(): Promise<void> {
   const open = props.shiftState.openShift;
   if (!open || countedCashMinor.value === null) { toast('عدّ النقدية واكتب المعدود أولاً', 'err'); return; }
-  const sent = sendShiftReportViaWhatsApp(
+  const sent = await sendShiftReportViaWhatsApp(
     open,
     appearance.shopName,
     appearance.ownerWhatsapp,

@@ -317,7 +317,7 @@ async function dispatchWhatsAppReceipt(
   // Open the chat **before** the first `await`. The receipt image is rendered
   // and copied below, but a window opened after those awaits is no longer
   // "the click", and the browser blocks it (`src/ui/external.ts`).
-  const outcome = openWhatsAppChat({
+  const outcome = await openWhatsAppChat({
     phone: normalized,
     message,
     kind: 'receipt',

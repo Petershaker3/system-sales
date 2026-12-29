@@ -6204,10 +6204,19 @@ const handlers: Record<string, (args: Args) => unknown> = {
       reference: str(args, 'reference').trim() || null,
     };
     whatsappOpenLog.unshift(entry);
+    // 12-month retention, same as the real service.
+    const cutoff = now() - 365 * 24 * 60 * 60 * 1000;
+    for (let i = whatsappOpenLog.length - 1; i >= 0; i--) {
+      if ((whatsappOpenLog[i]?.occurredAt ?? 0) < cutoff) whatsappOpenLog.splice(i, 1);
+    }
     return { ...entry };
   },
   list_whatsapp_open_log: (args) => {
     requireManager(false);
+    const cutoff = now() - 365 * 24 * 60 * 60 * 1000;
+    for (let i = whatsappOpenLog.length - 1; i >= 0; i--) {
+      if ((whatsappOpenLog[i]?.occurredAt ?? 0) < cutoff) whatsappOpenLog.splice(i, 1);
+    }
     const limit = Math.min(200, Math.max(1, numArg(args, 'limit') || 30));
     return whatsappOpenLog.slice(0, limit).map((e) => ({ ...e }));
   },

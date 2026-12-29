@@ -134,15 +134,15 @@ export function formatShiftWhatsAppReport(
  * dummy owner number opens nothing and says «حط رقم واتساب المالك الحقيقي
  * في الإعدادات» instead of the old `https://wa.me/?text=…` to nobody.
  */
-export function sendShiftReportViaWhatsApp(
+export async function sendShiftReportViaWhatsApp(
   summary: ShiftSummary,
   shopName: string,
   ownerPhone: string,
   countedCashMinor: number,
   closeNote: string | null = null
-): { url: string; text: string; note: string; ok: boolean; phone: string } {
+): Promise<{ url: string; text: string; note: string; ok: boolean; phone: string }> {
   const text = formatShiftWhatsAppReport(summary, shopName, countedCashMinor, closeNote);
-  const outcome = openWhatsAppChat({
+  const outcome = await openWhatsAppChat({
     phone: ownerPhone,
     message: text,
     kind: 'shift',

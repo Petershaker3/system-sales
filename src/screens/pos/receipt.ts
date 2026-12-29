@@ -415,13 +415,12 @@ export async function copyReceiptCanvasToClipboard(
         canvas.toBlob((b) => resolve(b), 'image/png')
       );
       if (blob) {
-        await Promise.race([
-          navigator.clipboard.write([
-            new ClipboardItem({ 'image/png': blob }),
-          ]),
-          new Promise((_, reject) =>
-            setTimeout(() => reject(new Error('clipboard timeout')), 400)
-          ),
+        // Await the write itself — no timeout race. A timed-out write is not
+        // cancelled: it can land later and silently overwrite whatever the
+        // person copied since (the next customer's receipt). Status stays
+        // «pending» until the clipboard actually answers.
+        await navigator.clipboard.write([
+          new ClipboardItem({ 'image/png': blob }),
         ]);
         return { copied: true, dataUrl };
       }

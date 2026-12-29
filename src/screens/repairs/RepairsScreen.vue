@@ -1344,11 +1344,11 @@ async function confirmUndo(): Promise<void> {
   }
 }
 
-function sendTicketWhatsApp(
+async function sendTicketWhatsApp(
   ticket: RepairTicket,
   kind: 'intake' | 'ready' | 'delivered'
-): void {
-  const outcome = openWhatsAppChat({
+): Promise<void> {
+  const outcome = await openWhatsAppChat({
     phone: ticket.customerPhone,
     message: buildRepairWhatsAppMessage(ticket, shopName.value, kind),
     kind:
@@ -1364,8 +1364,8 @@ function sendTicketWhatsApp(
     errorBanner.value = '';
     okBanner.value =
       kind === 'ready'
-        ? `اتفتحت محادثة واتساب للعميل ${ticket.customerName} إن الجهاز جاهز للاستلام — راجع الرسالة ودوس إرسال بنفسك`
-        : `اتفتحت محادثة واتساب لتذكرة ${ticket.ticketNo} — راجع الرسالة ودوس إرسال بنفسك`;
+        ? `واتساب للعميل ${ticket.customerName} إن الجهاز جاهز للاستلام: ${outcome.note}`
+        : `واتساب لتذكرة ${ticket.ticketNo}: ${outcome.note}`;
   } else {
     okBanner.value = '';
     errorBanner.value = outcome.note;

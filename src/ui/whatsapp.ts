@@ -2,12 +2,14 @@
 //
 // One place decides what «worked» means: the number is a real Egyptian mobile
 // (never the dummy placeholder), the link fits (cut with a notice when it
-// does not), and the chat actually opened. Only then may a screen toast
-// success — and only then is the opening written to the log
-// (`api/whatsapp.ts`), labelled as an opening, never as a send.
+// does not), and the hand-off is confirmed — a browser window opened, or the
+// operating system accepted the native request. «Requested» is never
+// announced as «opened»: the native result is awaited first, and only a
+// confirmed hand-off is written to the log (`api/whatsapp.ts`), labelled as
+// exactly that — never as a send, and never as proof a chat is on screen.
 //
-// The open itself is synchronous (`ui/external.ts`): callers must reach this
-// before their first `await`, or the browser's popup blocker eats the click.
+// Callers must invoke this before their first `await`: the browser door is
+// clicked synchronously inside the call, or the popup blocker eats the click.
 
 import {
   recordWhatsAppOpen,
@@ -19,13 +21,16 @@ import {
   isDummyPhone,
   normalizeEgyptianPhone,
 } from './phone.ts';
-import { toast } from './toast.ts';
 
 export type { WhatsAppOpenKind };
 
 export interface WhatsAppOpenOutcome {
-  /** The conversation opened (native hand-off accepted, or a window opened). */
+  /** The hand-off was confirmed (window opened / OS accepted the request). */
   readonly ok: boolean;
+  /** A valid chat link was handed to the browser/OS door. */
+  readonly requested: boolean;
+  /** The door confirmed acceptance; only then is the opening logged. */
+  readonly confirmed: boolean;
   readonly opened: ChatOpenResult;
   /** Normalized recipient, `''` when the number was refused. */
   readonly phone: string;
@@ -48,16 +53,28 @@ export interface WhatsAppOpenRequest {
   readonly afterOpen?: string;
 }
 
+/** Test seams; production uses the real door, log, and clipboard. */
+export interface WhatsAppOpenDeps {
+  readonly open?: (url: string) => Promise<ChatOpenResult>;
+  readonly record?: (
+    phone: string,
+    kind: WhatsAppOpenKind,
+    reference: string | null
+  ) => Promise<unknown>;
+  readonly copy?: (message: string) => Promise<boolean>;
+}
+
 /**
- * Open the chat now. Success is claimed only for `native`/`window`; an invalid
- * number, the dummy placeholder, a blocked window, or a refused link all come
- * back `ok: false` with a clear Arabic reason and nothing logged.
- *
- * On the desktop/Android shell the OS hand-off is asynchronous: if it later
- * fails (Android has no browser door), the person is told plainly and the
- * message is copied for manual pasting instead of a silent dead button.
+ * Open the chat now and report only what is proven. The native hand-off is
+ * awaited, so a refusal (Android companion with no browser door) comes back
+ * `ok: false` with the message copied for manual pasting — never a success
+ * toast followed by a quiet failure. A confirmed hand-off is logged; a
+ * requested-but-unconfirmed one is not.
  */
-export function openWhatsAppChat(request: WhatsAppOpenRequest): WhatsAppOpenOutcome {
+export async function openWhatsAppChat(
+  request: WhatsAppOpenRequest,
+  deps: WhatsAppOpenDeps = {}
+): Promise<WhatsAppOpenOutcome> {
   const link = buildWhatsAppLink(request.phone, request.message);
   if (!link) {
     const note = request.owner
@@ -67,6 +84,8 @@ export function openWhatsAppChat(request: WhatsAppOpenRequest): WhatsAppOpenOutc
         : 'رقم الواتساب مش صحيح — لازم 11 رقم يبدأ بـ 010 أو 011 أو 012 أو 015، ما اتفتحش حاجة';
     return {
       ok: false,
+      requested: false,
+      confirmed: false,
       opened: 'refused',
       phone: '',
       url: '',
@@ -76,74 +95,63 @@ export function openWhatsAppChat(request: WhatsAppOpenRequest): WhatsAppOpenOutc
     };
   }
 
-  const log = (): void => {
-    void recordWhatsAppOpen(link.phone, request.kind, request.reference ?? null).catch(
-      () => {
-        // The chat is open; a log row that failed must not turn that into a
-        // claimed failure. The log is a record, not the act itself.
-      }
-    );
-  };
-
-  const opened = openChatUrl(link.url, {
-    onNativeSuccess: log,
-    onNativeFailure: () => {
-      void copyMessageFallback(link.message);
-    },
-  });
-
-  if (opened === 'window') log();
-
+  const opened = await (deps.open ?? openChatUrl)(link.url);
   const cut = link.truncated ? ' الرسالة اتقصت عشان طول الرابط.' : '';
-  if (opened === 'native' || opened === 'window') {
-    return {
-      ok: true,
-      opened,
-      phone: link.phone,
-      url: link.url,
-      message: link.message,
-      truncated: link.truncated,
-      note:
-        `اتفتحت محادثة واتساب على ${link.phone} والرسالة جاهزة — راجعها ودوس إرسال بنفسك.` +
-        (request.afterOpen ? ` ${request.afterOpen}` : '') +
-        cut,
-    };
-  }
-  return {
-    ok: false,
+  const base = {
+    requested: true,
     opened,
     phone: link.phone,
     url: link.url,
     message: link.message,
     truncated: link.truncated,
+  };
+
+  if (opened === 'native' || opened === 'window') {
+    // Confirmed hand-off: only now may the log record it.
+    void (deps.record ?? recordWhatsAppOpen)(
+      link.phone,
+      request.kind,
+      request.reference ?? null
+    ).catch(() => {
+      // The hand-off is confirmed; a log row that failed must not turn that
+      // into a claimed failure. The log is a record, not the act itself.
+    });
+    return {
+      ...base,
+      ok: true,
+      confirmed: true,
+      note:
+        (opened === 'native'
+          ? `النظام استلم طلب فتح محادثة واتساب على ${link.phone} والرسالة جاهزة — لو ظهرت المحادثة راجعها ودوس إرسال بنفسك.`
+          : `اتفتحت محادثة واتساب على ${link.phone} والرسالة جاهزة — راجعها ودوس إرسال بنفسك.`) +
+        (request.afterOpen ? ` ${request.afterOpen}` : '') +
+        cut,
+    };
+  }
+
+  if (opened === 'failed') {
+    const copied = await (deps.copy ?? copyWhatsAppMessage)(link.message);
+    return {
+      ...base,
+      ok: false,
+      confirmed: false,
+      note:
+        (copied
+          ? 'ما اتفتحش واتساب على الجهاز ده — الرسالة اتنسخت، افتح واتساب والصقها بنفسك.'
+          : 'ما اتفتحش واتساب على الجهاز ده، والرسالة ما اتنسختش — انسخها يدويًا من الشاشة.') +
+        cut,
+    };
+  }
+
+  return {
+    ...base,
+    ok: false,
+    confirmed: false,
     note:
       (opened === 'blocked'
         ? 'المتصفح منع فتح واتساب — ما اتبعتش حاجة. دوس «فتح محادثة واتساب» أو انسخ الرسالة والصقها بنفسك.'
         : 'الرابط مش رابط واتساب، فما اتفتحش حاجة.') + cut,
   };
-}
-
-/**
- * The native door refused after the click (Android companion): say so, and
- * put the message on the clipboard so it can be pasted into WhatsApp by hand.
- */
-async function copyMessageFallback(message: string): Promise<void> {
-  let copied = false;
-  try {
-    if (typeof navigator !== 'undefined' && navigator.clipboard?.writeText) {
-      await navigator.clipboard.writeText(message);
-      copied = true;
-    }
-  } catch {
-    copied = false;
-  }
-  toast(
-    copied
-      ? 'ما اتفتحش واتساب على الجهاز ده — الرسالة اتنسخت، افتح واتساب والصقها بنفسك'
-      : 'ما اتفتحش واتساب على الجهاز ده، والرسالة ما اتنسختش — انسخها يدويًا من الشاشة',
-    'err',
-    6000
-  );
 }
 
 /** Copy a message by hand (the visible fallback button beside a chat link). */

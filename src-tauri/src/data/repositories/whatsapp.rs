@@ -1,8 +1,9 @@
 //! WhatsApp open-conversation log persistence (`0066`).
 //!
-//! The only place SQL for the log may appear. Rows are append-only by use:
-//! nothing updates or deletes them, because «did we open a chat for this
-//! customer?» is answered from history, not from a mutable flag.
+//! The only place SQL for the log may appear. Rows are append-only by use —
+//! nothing updates them — except the 12-month retention cleanup
+//! (`delete_older_than`): customer numbers are kept only while «did we open
+//! a chat for this customer?» is an operational question.
 
 use sqlx::{Row, SqliteConnection};
 
@@ -66,4 +67,17 @@ pub async fn list_recent(
             reference: row.get("reference"),
         })
         .collect())
+}
+
+/// Retention cleanup: drop openings older than `cutoff_ms`. Only this log
+/// table is touched; returns how many rows went.
+pub async fn delete_older_than(
+    conn: &mut SqliteConnection,
+    cutoff_ms: i64,
+) -> Result<u64, sqlx::Error> {
+    let result = sqlx::query("DELETE FROM whatsapp_open_log WHERE occurred_at < ?1")
+        .bind(cutoff_ms)
+        .execute(&mut *conn)
+        .await?;
+    Ok(result.rows_affected())
 }

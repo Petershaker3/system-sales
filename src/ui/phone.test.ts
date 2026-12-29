@@ -62,3 +62,18 @@ test('a long message is cut to fit the link and says so', () => {
   assert.equal(short.truncated, false);
   assert.ok(short.url.startsWith('https://wa.me/201012345678?text='));
 });
+
+test('a long emoji message is cut on code points, never inside a surrogate pair', () => {
+  const link = buildWhatsAppLink('01012345678', '😀'.repeat(2000));
+  assert.ok(link);
+  assert.equal(link.truncated, true);
+  assert.ok(link.url.length <= MAX_CHAT_URL_LENGTH, `${link.url.length}`);
+  const decoded = decodeURIComponent(link.url.split('?text=')[1] ?? '');
+  assert.ok(decoded.includes(TRUNCATION_NOTICE));
+  // No lone surrogate half survives the cut.
+  assert.doesNotMatch(
+    decoded,
+    /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
+  );
+  assert.ok([...decoded].every((ch) => ch === '😀' || TRUNCATION_NOTICE.includes(ch) || ch === '\n'));
+});

@@ -482,9 +482,9 @@ async function submitWalletOp(): Promise<void> {
   }
 }
 
-function sendServiceWhatsApp(): void {
+async function sendServiceWhatsApp(): Promise<void> {
   if (!receiptPanel.value) return;
-  const outcome = openWhatsAppChat({
+  const outcome = await openWhatsAppChat({
     phone: receiptPanel.value.number,
     message: receiptPanel.value.text,
     kind: 'service',

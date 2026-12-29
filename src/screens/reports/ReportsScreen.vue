@@ -30,7 +30,7 @@ import {
   num,
   pcsWord,
 } from '../../ui/format';
-import { openWhatsAppChat } from '../../ui/whatsapp';
+import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
 import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, recordedDayNet, repairNetProfitBlockers, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportSource, reportWindowHasReversals, salesEventProfit, sourceErrorParts, walletFeesInWindow, type ReportAvailabilityInput, type ReportAvailabilityIssue, type ReportWindow, type SourceState } from './report-availability';
 import { salesEventBreakdown } from './sales-event-breakdown';
@@ -795,41 +795,39 @@ const dailyWhatsAppSummaryText = computed(() => {
   });
 });
 
-function sendDailySummaryWhatsApp(): void {
+async function sendDailySummaryWhatsApp(): Promise<void> {
   if (!canSendDailySummary.value) return;
   showWaSummaryPreview.value = true;
   const msg = dailyWhatsAppSummaryText.value;
-  // Open first, synchronously: copying to the clipboard first spent the
-  // click, and the popup blocker ate the window. The copy still happens,
-  // after the chat is open, as the manual-paste fallback.
-  const outcome = openWhatsAppChat({
+  // Open first: the browser door is clicked synchronously inside the call,
+  // so the popup blocker still sees the click. The copy is awaited and its
+  // real result is what the toast claims — never «اتنسخ» on hope.
+  const outcomePromise = openWhatsAppChat({
     phone: appearance.ownerWhatsapp,
     message: msg,
     kind: 'owner_summary',
     reference: fmtLong(dayDate.value),
     owner: true,
   });
-  if (
-    typeof navigator !== 'undefined' &&
-    navigator.clipboard &&
-    navigator.webdriver !== true
-  ) {
-    void navigator.clipboard.writeText(msg).catch(() => undefined);
-  }
+  const copied = await copyWhatsAppMessage(msg);
+  const outcome = await outcomePromise;
+  const copyNote = copied
+    ? 'والنص الكامل اتنسخ للصق اليدوي.'
+    : 'والنص ما اتنسخش — انسخه يدويًا من المعاينة.';
   toast(
     outcome.ok
-      ? `اتفتح واتساب المالك بمسودة ملخص اليوم؛ راجعها قبل الإرسال.${outcome.truncated ? ' الرسالة اتقصت عشان طول الرابط، والنص الكامل في المعاينة.' : ''}`
-      : `${outcome.note} المعاينة جاهزة والنص متنسخ للصق اليدوي.`,
+      ? `ملخص اليوم للمالك: ${outcome.note}${outcome.truncated ? ' النص الكامل في المعاينة.' : ''} ${copyNote}`
+      : `${outcome.note} المعاينة جاهزة ${copyNote}`,
     outcome.ok ? 'ok' : 'err',
-    outcome.ok ? 2800 : 5000
+    outcome.ok ? 3500 : 6000
   );
 }
 
-function sendOverdueRepairWhatsApp(customerName: string, customerPhone: string, deviceName: string, ticketNo: string, isReady: boolean): void {
+async function sendOverdueRepairWhatsApp(customerName: string, customerPhone: string, deviceName: string, ticketNo: string, isReady: boolean): Promise<void> {
   const msg = isReady
     ? `أهلاً ${customerName}، نذكرك إن جهازك (${deviceName} — تذكرة ${ticketNo}) جاهز للاستلام في ${appearance.shopName || 'المحل'}.`
     : `أهلاً ${customerName}، بخصوص جهازك (${deviceName} — تذكرة ${ticketNo}) في ${appearance.shopName || 'المحل'}، جاري استكمال الصيانة وهنبلغك فور انتهاء العمل.`;
-  const outcome = openWhatsAppChat({
+  const outcome = await openWhatsAppChat({
     phone: customerPhone,
     message: msg,
     kind: 'overdue',
@@ -839,7 +837,7 @@ function sendOverdueRepairWhatsApp(customerName: string, customerPhone: string, 
   // or a blocked window must never read as «العميل اتبلغ».
   toast(
     outcome.ok
-      ? `اتفتح واتساب بمسودة للعميل ${customerName}؛ راجعها قبل الإرسال.`
+      ? `واتساب للعميل ${customerName}: ${outcome.note}`
       : outcome.note,
     outcome.ok ? 'ok' : 'err',
     outcome.ok ? 2800 : 5000

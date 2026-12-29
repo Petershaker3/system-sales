@@ -508,7 +508,7 @@ async function resendReceiptWhatsApp(sale: SaleHistoryEntry): Promise<void> {
     totalMinor: sale.totalMinor,
     warrantyDate: warrantyLabelForReceipt(receiptData),
   });
-  const outcome = openWhatsAppChat({
+  const outcome = await openWhatsAppChat({
     phone: targetPhone,
     message,
     kind: 'receipt',

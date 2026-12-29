@@ -81,18 +81,21 @@ export function buildWhatsAppLink(
   // Longest prefix that still leaves room for the notice. Arabic encodes to
   // ~6 chars per letter, so measure the encoded form, not the raw text.
   const notice = `\n${TRUNCATION_NOTICE}`;
+  // Cut by code point, never by UTF-16 code unit: `slice` can split an
+  // emoji's surrogate pair, and `encodeURIComponent` throws on the lone half.
+  const points = [...message];
   let lo = 0;
-  let hi = message.length;
+  let hi = points.length;
   while (lo < hi) {
     const mid = Math.ceil((lo + hi) / 2);
-    const candidate = `${message.slice(0, mid).trimEnd()}${notice}`;
+    const candidate = `${points.slice(0, mid).join('').trimEnd()}${notice}`;
     if (base.length + encodeURIComponent(candidate).length <= MAX_CHAT_URL_LENGTH) {
       lo = mid;
     } else {
       hi = mid - 1;
     }
   }
-  const cut = `${message.slice(0, lo).trimEnd()}${notice}`;
+  const cut = `${points.slice(0, lo).join('').trimEnd()}${notice}`;
   return {
     phone,
     message: cut,

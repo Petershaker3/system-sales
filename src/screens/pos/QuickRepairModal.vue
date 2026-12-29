@@ -132,9 +132,9 @@ async function submit(): Promise<void> {
   } catch(e){ error.value=describeError(e); } finally { busy.value=false; }
 }
 function printReceipt(): void { window.print(); }
-function sendReceipt(): void {
+async function sendReceipt(): Promise<void> {
   if (!receiptTicket.value) return;
-  const outcome = openWhatsAppChat({
+  const outcome = await openWhatsAppChat({
     phone: receiptTicket.value.customerPhone,
     message: buildRepairWhatsAppMessage(receiptTicket.value, appearance.shopName || 'المحل', receiptKind.value),
     kind: receiptKind.value === 'delivered' ? 'repair_delivered' : 'repair_intake',

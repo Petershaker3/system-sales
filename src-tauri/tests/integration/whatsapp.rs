@@ -54,3 +54,56 @@ async fn an_opening_is_recorded_and_listed_newest_first() {
         .expect("list log again");
     assert_eq!(listed.len(), 2, "refusals recorded nothing");
 }
+
+#[tokio::test]
+async fn openings_older_than_twelve_months_are_cleaned_up() {
+    let (pool, tokens) = fresh().await;
+    let created = bootstrap::create_first_manager(&pool, "Peter", PASSWORD)
+        .await
+        .expect("first manager");
+    auth::login(&pool, tokens.as_ref(), created.user_id, PASSWORD)
+        .await
+        .expect("login");
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_millis() as i64;
+    // One row past the 12-month retention, one just inside it.
+    for (id, age_ms, reference) in [
+        ("old-row", whatsapp::RETENTION_MS + 86_400_000, "OLD"),
+        ("kept-row", whatsapp::RETENTION_MS - 86_400_000, "KEPT"),
+    ] {
+        sqlx::query(
+            "INSERT INTO whatsapp_open_log
+             (id, occurred_at, actor_id, actor_name, phone, kind, reference)
+             VALUES (?1, ?2, NULL, NULL, '01012345678', 'receipt', ?3)",
+        )
+        .bind(id)
+        .bind(now_ms - age_ms)
+        .bind(reference)
+        .execute(&pool)
+        .await
+        .expect("seed log row");
+    }
+
+    // Recording a new opening enforces retention in the same transaction.
+    whatsapp::record_open(&pool, tokens.as_ref(), "01112345678", "service", None)
+        .await
+        .expect("record opening");
+
+    let listed = whatsapp::list_recent(&pool, tokens.as_ref(), 30)
+        .await
+        .expect("list log");
+    let references: Vec<Option<&str>> =
+        listed.iter().map(|e| e.reference.as_deref()).collect();
+    assert!(
+        !references.contains(&Some("OLD")),
+        "older than 12 months is deleted: {references:?}"
+    );
+    assert!(
+        references.contains(&Some("KEPT")),
+        "inside 12 months is kept: {references:?}"
+    );
+    assert_eq!(listed.len(), 2, "kept row + the new opening");
+}

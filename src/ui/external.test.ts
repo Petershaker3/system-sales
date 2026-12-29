@@ -39,14 +39,34 @@ test('the desktop shell is the packaged app, never the browser demo', () => {
   assert.equal(isDesktopShell({ hasInternals: false, demo: false }), false);
 });
 
-test('a browser with no document is reported as blocked, not as "sent"', () => {
+test('a browser with no document is reported as blocked, not as "sent"', async () => {
   // `document` is absent here, which is the one case the function cannot click in.
-  assert.equal(openChatUrl('https://wa.me/201012345678', { desktop: false }), 'blocked');
+  assert.equal(await openChatUrl('https://wa.me/201012345678', { desktop: false }), 'blocked');
   // A URL this app did not build is not opened at all.
-  assert.equal(openChatUrl('https://evil.com/', { desktop: false }), 'refused');
+  assert.equal(await openChatUrl('https://evil.com/', { desktop: false }), 'refused');
 });
 
-test('the browser path clicks a real link rather than calling window.open', () => {
+test('the native result is awaited: acceptance is native, refusal is failed', async () => {
+  assert.equal(
+    await openChatUrl('https://wa.me/201012345678', {
+      desktop: true,
+      openNative: async () => undefined,
+    }),
+    'native'
+  );
+  assert.equal(
+    await openChatUrl('https://wa.me/201012345678', {
+      desktop: true,
+      openNative: async () => {
+        throw new Error('EXTERNAL_OPEN_FAILED');
+      },
+    }),
+    'failed',
+    'a refused hand-off is never reported as native success'
+  );
+});
+
+test('the browser path clicks a real link rather than calling window.open', async () => {
   const previousDocument = (globalThis as { document?: unknown }).document;
   const clicked: string[] = [];
   try {
@@ -66,7 +86,7 @@ test('the browser path clicks a real link rather than calling window.open', () =
       }),
       body: { appendChild: () => undefined },
     };
-    assert.equal(openChatUrl('https://wa.me/201012345678', { desktop: false }), 'window');
+    assert.equal(await openChatUrl('https://wa.me/201012345678', { desktop: false }), 'window');
     assert.deepEqual(clicked, ['https://wa.me/201012345678', 'clicked', 'removed']);
   } finally {
     (globalThis as { document?: unknown }).document = previousDocument;
@@ -75,7 +95,8 @@ test('the browser path clicks a real link rather than calling window.open', () =
 
 test('the note after a send tells the truth, and says what to do next', () => {
   assert.match(chatOpenNote('window'), /الصق صورة الإيصال/);
-  assert.match(chatOpenNote('native'), /الصق صورة الإيصال/);
+  assert.match(chatOpenNote('native'), /النظام استلم طلب فتح/);
+  assert.match(chatOpenNote('failed'), /رفض فتح واتساب/);
   assert.match(chatOpenNote('blocked'), /منع/);
   assert.match(chatOpenNote('blocked'), /فتح محادثة واتساب/);
   assert.match(chatOpenNote('refused'), /مش رابط واتساب/);
