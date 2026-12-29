@@ -144,8 +144,23 @@ export async function updateUnitDetails(
 export interface StockCountItemInput {
   readonly productId: string;
   readonly countedQuantity: number;
+  /**
+   * The balance when counting STARTED. When present, approval refuses the
+   * whole count if the live balance moved since (a sale or receipt during
+   * counting) instead of booking that movement as a false difference.
+   * Absent keeps the old absolute behaviour (single-item corrections).
+   */
+  readonly expectedQuantity?: number | null;
   readonly missingUnitIds?: readonly string[];
   readonly unitCostMinor?: number | null;
+}
+
+/** The count session every movement of one approval is linked to. */
+export interface StockCountSession {
+  /** e.g. `SC-20261229-AB12`; stored as the movements' `document_id`. */
+  readonly sessionId: string;
+  /** Reason + note as written on each movement. */
+  readonly note?: string | null;
 }
 
 /** Summary of what a Stock Count reconciliation changed (`ADR-034`). */
@@ -154,6 +169,8 @@ export interface StockCountReconcileOutcome {
   readonly retiredUnits: number;
   readonly netQuantityDelta: number;
   readonly netCostDeltaMinor: number;
+  /** The session the movements were linked to, when one was given. */
+  readonly sessionId?: string | null;
 }
 
 /**
@@ -162,13 +179,17 @@ export interface StockCountReconcileOutcome {
  */
 export async function reconcileStockCount(
   reason: string,
-  items: readonly StockCountItemInput[]
+  items: readonly StockCountItemInput[],
+  session?: StockCountSession | null
 ): Promise<StockCountReconcileOutcome> {
   return invoke<StockCountReconcileOutcome>('reconcile_stock_count', {
     reason,
+    sessionId: session?.sessionId ?? null,
+    note: session?.note ?? null,
     items: items.map((item) => ({
       productId: item.productId,
       countedQuantity: item.countedQuantity,
+      expectedQuantity: item.expectedQuantity ?? null,
       missingUnitIds: item.missingUnitIds ? [...item.missingUnitIds] : [],
       unitCostMinor: item.unitCostMinor ?? null,
     })),

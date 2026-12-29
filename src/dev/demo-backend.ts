@@ -4815,8 +4815,31 @@ const handlers: Record<string, (args: Args) => unknown> = {
   reconcile_stock_count: (args) => {
     requireManager();
     if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    approvedOnce = false;
     const rawItems = Array.isArray(args?.['items']) ? (args['items'] as Record<string, unknown>[]) : [];
+    const sessionId = typeof args?.['sessionId'] === 'string' ? args['sessionId'] : null;
+    // Sale/receipt during counting (mirrors Rust): every frozen expectation
+    // is checked BEFORE the approval is spent or anything is mutated, so a
+    // changed balance refuses the whole count and names what to recount —
+    // never a false shortage booked from a stale absolute figure.
+    const changedNames: string[] = [];
+    for (const raw of rawItems) {
+      const expected = raw['expectedQuantity'];
+      if (typeof expected !== 'number') continue;
+      const x = findProduct(typeof raw['productId'] === 'string' ? raw['productId'] : '');
+      const missingIds = Array.isArray(raw['missingUnitIds'])
+        ? (raw['missingUnitIds'] as string[])
+        : [];
+      const everyMissingStillInStock = missingIds.every((id) =>
+        productUnits.some((u) => u.id === id && u.productId === x.id && u.status === 'in_stock')
+      );
+      if ((expected !== x.onHand || !everyMissingStillInStock) && !changedNames.includes(x.name)) {
+        changedNames.push(x.name);
+      }
+    }
+    if (changedNames.length > 0) {
+      throw { code: 'STOCK_COUNT_CHANGED_DURING_COUNT', detail: changedNames.join('، ') };
+    }
+    approvedOnce = false;
     let adjustedProducts = 0;
     let retiredUnits = 0;
     let netQuantityDelta = 0;
@@ -4901,6 +4924,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       retiredUnits,
       netQuantityDelta,
       netCostDeltaMinor,
+      sessionId,
     };
   },
   remove_stock: (args) => {

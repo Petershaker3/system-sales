@@ -1,19 +1,23 @@
 <script setup lang="ts">
-// Phase 2 — Item 2.4: الجرد بالمسح وكشف الـ IMEI الناقص (`ADR-034`, `docs/PLAN.md` §11 & §19).
-// Allows scanning 15-digit IMEIs and product barcodes, immediately highlights missing
-// IMEI units on the shelf, and reconciles stock differences with Owner PIN approval.
+// الجرد (`ADR-034`): one door, scope chosen BEFORE counting starts, a draft
+// that survives closing, and approval that refuses when the balance moved
+// during counting instead of booking a sale as a false shortage.
+//
+// Flow: اختار النطاق (الكل/تصنيف/شركة/أصناف محددة بالبحث/IMEI/بالعدد/
+// النواقص أولًا) ← عدّ أو امسح ← راجع الفروق بالعدد والقيمة ← سبب ←
+// PIN المالك ← اعتماد. Settlement only ever touches the scoped rows.
 
-import { computed, nextTick, onMounted, ref } from 'vue';
-import { listCategories, type CategoryEntry } from '../../api/categories';
+import { computed, nextTick, onMounted, ref, watch } from 'vue';
 import { describeError } from '../../api/errors';
 import {
+  getPosition,
   listAllProductUnits,
   reconcileStockCount,
-  type ProductUnit,
 } from '../../api/inventory';
-import { posCatalog, type PosProduct } from '../../api/pos';
+import { posCatalog, type PosBrand, type PosCategory } from '../../api/pos';
+import { shortagesOverview } from '../../api/shortages';
 import { withOwnerApproval } from '../../shell/approval';
-import { money, moneyUnitWord, num, parseMoney } from '../../ui/format';
+import { fmtDate, fmtTime, money, moneyUnitWord, num, parseMoney } from '../../ui/format';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
@@ -23,14 +27,25 @@ import {
   buildReconcilePayload,
   computeStockCountSummary,
   createStockCountRows,
+  makeStockCountSessionId,
   markAllRowsMatched,
+  parseStockCountDraft,
   resolveScanInput,
+  rowsInScope,
+  scopeLabel,
+  scopeSize,
+  searchScopeCandidates,
+  serializeStockCountDraft,
   setRowCountedQty,
+  sortShortagesFirst,
+  STOCK_COUNT_DRAFT_KEY,
   STOCK_COUNT_REASONS,
   toggleUnitScanned,
+  type StockCountDraft,
   type StockCountFilterTab,
   type StockCountRowState,
   type StockCountScope,
+  type StockCountScopeKind,
 } from './stock-count';
 
 const emit = defineEmits<{
@@ -38,14 +53,26 @@ const emit = defineEmits<{
   reconciled: [];
 }>();
 
+const phase = ref<'setup' | 'counting'>('setup');
 const loading = ref(true);
 const busy = ref(false);
 const error = ref('');
+/** Source data failed to load: counting must not start on an empty fake shelf. */
+const loadError = ref('');
 
+/** Every product, for choosing the scope. Never settled directly. */
+const allRows = ref<StockCountRowState[]>([]);
+const categories = ref<readonly PosCategory[]>([]);
+const brands = ref<readonly PosBrand[]>([]);
+/** The scoped rows being counted — the only rows approval may touch. */
 const rows = ref<StockCountRowState[]>([]);
-const scope = ref<StockCountScope>('all');
+const scope = ref<StockCountScope>({ kind: 'all' });
+const sessionId = ref('');
+const startedAt = ref(0);
+
 const activeTab = ref<StockCountFilterTab>('all');
 const searchQuery = ref('');
+const shortagesFirst = ref(false);
 
 const scanInput = ref('');
 const scanEl = ref<HTMLInputElement | null>(null);
@@ -57,25 +84,260 @@ const scanFeedback = ref<{
 const selectedReason = ref<string>('');
 const extraNote = ref('');
 const surplusCostInputs = ref<Record<string, string>>({});
+/** Weighted-average unit cost per differing product, loaded on demand. */
+const unitCosts = ref<Record<string, number | null>>({});
+const unitCostsTried = new Set<string>();
+
+const draft = ref<StockCountDraft | null>(null);
+const confirmDiscardDraft = ref(false);
+const confirmMarkAll = ref(false);
+/** Products the backend named as changed during counting, awaiting recount. */
+const changedDuringCount = ref<string[]>([]);
+
+// ---- scope choice (setup) -------------------------------------------------
+
+const scopeKind = ref<StockCountScopeKind>('all');
+const chosenCategoryId = ref<string | null>(null);
+const chosenBrandId = ref<string | null>(null);
+const selectedSearch = ref('');
+const selectedIds = ref<string[]>([]);
+
+const SCOPE_KINDS: readonly { kind: StockCountScopeKind; label: string }[] = [
+  { kind: 'all', label: 'الكل' },
+  { kind: 'category', label: 'تصنيف' },
+  { kind: 'brand', label: 'شركة' },
+  { kind: 'selected', label: 'أصناف محددة' },
+  { kind: 'imei', label: 'أجهزة IMEI' },
+  { kind: 'items', label: 'بالعدد' },
+  { kind: 'shortages', label: 'النواقص أولًا' },
+];
+
+/** A category plus its sub-categories: picking «موبايلات» counts all of it. */
+function categoryTreeIds(categoryId: string): Set<string> {
+  const ids = new Set<string>([categoryId]);
+  for (const c of categories.value) {
+    if (c.parentId === categoryId) ids.add(c.id);
+  }
+  return ids;
+}
+
+const categoryChoices = computed(() =>
+  categories.value
+    .map((c) => {
+      const tree = categoryTreeIds(c.id);
+      const items = allRows.value.filter(
+        (r) => r.categoryId !== null && tree.has(r.categoryId)
+      ).length;
+      const parent = categories.value.find((p) => p.id === c.parentId);
+      return {
+        id: c.id,
+        label: parent ? `${parent.name} ← ${c.name}` : c.name,
+        items,
+        sortOrder: c.sortOrder,
+      };
+    })
+    .filter((c) => c.items > 0)
+    .sort((a, b) => a.sortOrder - b.sortOrder)
+);
+
+const brandChoices = computed(() =>
+  brands.value
+    .map((b) => ({
+      id: b.id,
+      label: b.name,
+      items: allRows.value.filter((r) => r.brandId === b.id).length,
+      sortOrder: b.sortOrder,
+    }))
+    .filter((b) => b.items > 0)
+    .sort((a, b) => a.sortOrder - b.sortOrder)
+);
+
+const selectedCandidates = computed(() =>
+  searchScopeCandidates(allRows.value, selectedSearch.value)
+);
+const selectedRows = computed(() =>
+  allRows.value.filter((r) => selectedIds.value.includes(r.productId))
+);
+
+function toggleSelected(productId: string): void {
+  selectedIds.value = selectedIds.value.includes(productId)
+    ? selectedIds.value.filter((id) => id !== productId)
+    : [...selectedIds.value, productId];
+}
+
+/** The search results themselves become the scope — that is the point. */
+function takeSearchResultsAsScope(): void {
+  const found = selectedCandidates.value.map((r) => r.productId);
+  selectedIds.value = [...new Set([...selectedIds.value, ...found])];
+}
+
+const chosenScope = computed<StockCountScope>(() => {
+  switch (scopeKind.value) {
+    case 'category': {
+      const choice = categoryChoices.value.find((c) => c.id === chosenCategoryId.value);
+      const tree =
+        chosenCategoryId.value === null
+          ? new Set<string>()
+          : categoryTreeIds(chosenCategoryId.value);
+      return {
+        kind: 'category',
+        categoryId: chosenCategoryId.value,
+        categoryLabel: choice?.label ?? '',
+        productIds: allRows.value
+          .filter((r) => r.categoryId !== null && tree.has(r.categoryId))
+          .map((r) => r.productId),
+      };
+    }
+    case 'brand': {
+      const choice = brandChoices.value.find((b) => b.id === chosenBrandId.value);
+      return {
+        kind: 'brand',
+        brandId: chosenBrandId.value,
+        brandLabel: choice?.label ?? '',
+      };
+    }
+    case 'selected':
+      return {
+        kind: 'selected',
+        productIds: [...selectedIds.value],
+        query: selectedSearch.value.trim(),
+      };
+    default:
+      return { kind: scopeKind.value };
+  }
+});
+
+const chosenSize = computed(() => scopeSize(allRows.value, chosenScope.value));
+
+/** Card subtitle: a real size where the kind alone decides it, else a prompt. */
+function scopeCardHint(kind: StockCountScopeKind): string {
+  if (kind === 'category') return `${num(categoryChoices.value.length)} تصنيف — اختار واحد`;
+  if (kind === 'brand') return `${num(brandChoices.value.length)} شركة — اختار واحدة`;
+  if (kind === 'selected') return 'ابحث وعلّم على الأصناف';
+  const size = scopeSize(allRows.value, { kind });
+  return `${num(size.items)} صنف · ${num(size.pieces)} قطعة`;
+}
+const canStart = computed(
+  () => !loading.value && loadError.value === '' && draft.value === null && chosenSize.value.items > 0
+);
+
+function startCount(): void {
+  if (!canStart.value) return;
+  scope.value = chosenScope.value;
+  rows.value = rowsInScope(allRows.value, scope.value);
+  sessionId.value = makeStockCountSessionId(Date.now(), Math.random());
+  startedAt.value = Date.now();
+  selectedReason.value = '';
+  extraNote.value = '';
+  surplusCostInputs.value = {};
+  unitCosts.value = {};
+  unitCostsTried.clear();
+  changedDuringCount.value = [];
+  confirmMarkAll.value = false;
+  phase.value = 'counting';
+  saveDraft();
+  void nextTick(() => scanEl.value?.focus());
+}
+
+// ---- draft ----------------------------------------------------------------
+
+function readStoredDraft(): void {
+  try {
+    draft.value = parseStockCountDraft(window.localStorage.getItem(STOCK_COUNT_DRAFT_KEY));
+  } catch {
+    draft.value = null;
+  }
+}
+
+function saveDraft(): void {
+  if (phase.value !== 'counting' || sessionId.value === '') return;
+  const value: StockCountDraft = {
+    version: 1,
+    sessionId: sessionId.value,
+    startedAt: startedAt.value,
+    scope: scope.value,
+    rows: rows.value,
+    reason: selectedReason.value,
+    note: extraNote.value,
+    surplusCostInputs: surplusCostInputs.value,
+  };
+  try {
+    window.localStorage.setItem(STOCK_COUNT_DRAFT_KEY, serializeStockCountDraft(value));
+    draft.value = value;
+  } catch {
+    // A full/blocked storage must not break counting; the count still works,
+    // it just will not survive closing. Say so once via the header hint.
+  }
+}
+
+function clearDraft(): void {
+  try {
+    window.localStorage.removeItem(STOCK_COUNT_DRAFT_KEY);
+  } catch {
+    // Nothing to clear if storage is unavailable.
+  }
+  draft.value = null;
+  confirmDiscardDraft.value = false;
+}
+
+function resumeDraft(): void {
+  const stored = draft.value;
+  if (stored === null) return;
+  scope.value = stored.scope;
+  rows.value = stored.rows.map((row) => ({
+    ...row,
+    brandId: row.brandId ?? null,
+    brandLabel: row.brandLabel ?? '',
+    isShortage: row.isShortage ?? false,
+    units: row.units.map((u) => ({ ...u })),
+  }));
+  sessionId.value = stored.sessionId;
+  startedAt.value = stored.startedAt;
+  selectedReason.value = stored.reason;
+  extraNote.value = stored.note;
+  surplusCostInputs.value = { ...stored.surplusCostInputs };
+  unitCosts.value = {};
+  unitCostsTried.clear();
+  changedDuringCount.value = [];
+  confirmMarkAll.value = false;
+  phase.value = 'counting';
+  void nextTick(() => scanEl.value?.focus());
+}
+
+watch([rows, selectedReason, extraNote, surplusCostInputs], saveDraft, { deep: true });
+
+// ---- loading ---------------------------------------------------------------
 
 async function loadData(): Promise<void> {
   loading.value = true;
-  error.value = '';
+  loadError.value = '';
   try {
-    const [catSnap, categories, units] = await Promise.all([
-      posCatalog().catch(() => null),
-      listCategories().catch((): CategoryEntry[] => []),
-      listAllProductUnits().catch((): ProductUnit[] => []),
+    // All three sources or none: a failed load must stop the count, never
+    // present an empty shelf that approval would book as a total shortage.
+    const [catalog, units, shortages] = await Promise.all([
+      posCatalog(),
+      listAllProductUnits(),
+      shortagesOverview(),
     ]);
-    const catNames = new Map<string, string>(categories.map((c) => [c.id, c.name]));
-    const posProducts: readonly PosProduct[] = catSnap?.products ?? [];
-
-    rows.value = createStockCountRows(
-      posProducts.map((p) => ({
+    categories.value = catalog.categories;
+    brands.value = catalog.brands;
+    const catNames = new Map<string, string>(catalog.categories.map((c) => [c.id, c.name]));
+    const brandNames = new Map<string, string>(catalog.brands.map((b) => [b.id, b.name]));
+    const shortageIds = new Set<string>([
+      ...shortages.suggestions.map((s) => s.productId),
+      ...shortages.items
+        .filter((i) => i.resolvedAt === null && i.productId !== null)
+        .map((i) => i.productId as string),
+    ]);
+    allRows.value = createStockCountRows(
+      catalog.products.map((p) => ({
         id: p.id,
         name: p.name,
         categoryId: p.categoryId,
         categoryLabel: (p.categoryId && catNames.get(p.categoryId)) || 'عام',
+        brandId: p.brandId,
+        brandLabel: (p.brandId && brandNames.get(p.brandId)) || '',
+        isShortage: shortageIds.has(p.id),
         barcode: p.barcode,
         isSerialized:
           p.disposition === 'serialized' ||
@@ -87,55 +349,90 @@ async function loadData(): Promise<void> {
       units
     );
   } catch (e) {
-    error.value = describeError(e);
+    // Keep any previously loaded shelf (a failed refresh mid-count must not
+    // blank it); on first load allRows is already empty and setup is blocked.
+    loadError.value = describeError(e);
   } finally {
     loading.value = false;
-    await nextTick();
-    scanEl.value?.focus();
   }
 }
 
-onMounted(loadData);
-
-const scopedRows = computed<readonly StockCountRowState[]>(() => {
-  return rows.value.filter((r) => {
-    if (scope.value === 'imei') return r.isSerialized || r.units.length > 0;
-    if (scope.value === 'items') return !r.isSerialized && r.units.length === 0;
-    return true;
-  });
+onMounted(() => {
+  readStoredDraft();
+  void loadData();
 });
 
-const summary = computed(() => computeStockCountSummary(scopedRows.value));
+// ---- counting --------------------------------------------------------------
+
+const surplusCostsMinor = computed<Record<string, number | null>>(() =>
+  Object.fromEntries(
+    rows.value.map((row) => [
+      row.productId,
+      parseMoney(surplusCostInputs.value[row.productId] ?? ''),
+    ])
+  )
+);
+
+const summary = computed(() =>
+  computeStockCountSummary(rows.value, unitCosts.value, surplusCostsMinor.value)
+);
 
 const filteredRows = computed<readonly StockCountRowState[]>(() => {
   const q = searchQuery.value.trim().toLowerCase();
-  return scopedRows.value.filter((row) => {
+  const visible = rows.value.filter((row) => {
     const missingInRow = row.units.some((u) => !u.scanned);
     const hasDiff = row.countedQty !== row.expectedQty || missingInRow;
     if (activeTab.value === 'discrepancies' && !hasDiff) return false;
     if (activeTab.value === 'matched' && hasDiff) return false;
     if (activeTab.value === 'missing_imeis' && !missingInRow) return false;
-
     if (!q) return true;
     if (row.name.toLowerCase().includes(q)) return true;
     if (row.barcode && row.barcode.toLowerCase().includes(q)) return true;
     if (row.categoryLabel.toLowerCase().includes(q)) return true;
+    if (row.brandLabel.toLowerCase().includes(q)) return true;
     return row.units.some(
       (u) => u.imei.includes(q) || (u.imei2 !== null && u.imei2.includes(q))
     );
   });
+  return shortagesFirst.value ? sortShortagesFirst(visible) : visible;
 });
 
 const reconcileItems = computed(() =>
-  buildReconcilePayload(
-    scopedRows.value,
-    Object.fromEntries(
-      scopedRows.value.map((row) => [
-        row.productId,
-        parseMoney(surplusCostInputs.value[row.productId] ?? ''),
-      ])
-    )
-  )
+  buildReconcilePayload(rows.value, surplusCostsMinor.value)
+);
+
+/**
+ * Value the differences before the PIN: load the weighted-average unit cost
+ * only for products that actually differ. A failure leaves the value
+ * «unknown» in the summary — never a fake zero.
+ */
+watch(
+  () =>
+    rows.value
+      .filter(
+        (row) =>
+          row.countedQty !== row.expectedQty || row.units.some((u) => !u.scanned)
+      )
+      .map((row) => row.productId)
+      .join(','),
+  (key) => {
+    for (const productId of key.split(',').filter(Boolean)) {
+      if (unitCostsTried.has(productId)) continue;
+      unitCostsTried.add(productId);
+      void getPosition(productId)
+        .then((position) => {
+          const avg =
+            position.quantity > 0 && position.totalCostMinor !== null
+              ? Math.ceil(position.totalCostMinor / position.quantity)
+              : null;
+          unitCosts.value = { ...unitCosts.value, [productId]: avg };
+        })
+        .catch(() => {
+          unitCosts.value = { ...unitCosts.value, [productId]: null };
+        });
+    }
+  },
+  { immediate: true }
 );
 
 function handleSurplusCostInput(productId: string, event: Event): void {
@@ -153,6 +450,8 @@ function onScan(reading: ScanReading): void {
 function handleScanSubmit(): void {
   const raw = scanInput.value.trim();
   if (!raw) return;
+  // Scans resolve against the SCOPED rows only; a known product outside the
+  // scope is named as such instead of silently widening the count.
   const res = resolveScanInput(rows.value, raw);
   if (res.kind === 'matched_imei') {
     rows.value = [...res.nextRows];
@@ -167,11 +466,6 @@ function handleScanSubmit(): void {
       text: `الجهاز ده اتمسح قبل كده في الجرد الحالي: ${res.row.name} (${res.unit.imei})`,
     };
     scanInput.value = '';
-  } else if (res.kind === 'unknown_imei') {
-    scanFeedback.value = {
-      kind: 'err',
-      text: `الـ IMEI (${res.query}) مش موجود في رصيد المخزن الحالي!`,
-    };
   } else if (res.kind === 'matched_barcode') {
     rows.value = [...res.nextRows];
     scanFeedback.value = {
@@ -180,10 +474,24 @@ function handleScanSubmit(): void {
     };
     scanInput.value = '';
   } else {
-    scanFeedback.value = {
-      kind: 'err',
-      text: `ملقيناش صنف أو IMEI بالكود ده (${res.query}).`,
-    };
+    const outside = resolveScanInput(allRows.value, raw);
+    if (outside.kind === 'matched_imei' || outside.kind === 'duplicate_imei' || outside.kind === 'matched_barcode') {
+      scanFeedback.value = {
+        kind: 'warn',
+        text: `«${outside.row.name}» موجود في المخزن بس برّه نطاق الجرد الحالي (${scopeLabel(scope.value)}) — ما اتحسبش.`,
+      };
+      scanInput.value = '';
+    } else if (res.kind === 'unknown_imei') {
+      scanFeedback.value = {
+        kind: 'err',
+        text: `الـ IMEI (${res.query}) مش موجود في رصيد المخزن الحالي!`,
+      };
+    } else {
+      scanFeedback.value = {
+        kind: 'err',
+        text: `ملقيناش صنف أو IMEI بالكود ده (${res.query}).`,
+      };
+    }
   }
   scanEl.value?.focus();
 }
@@ -196,22 +504,75 @@ function handleQtyChange(productId: string, qty: number): void {
   rows.value = setRowCountedQty(rows.value, productId, qty);
 }
 
+/** Explicit, with the numbers: how many unscanned/uncounted are assumed matching. */
 function handleMatchAll(): void {
   rows.value = markAllRowsMatched(rows.value);
+  confirmMarkAll.value = false;
   scanFeedback.value = {
     kind: 'ok',
-    text: 'اتعلّم على كل الأصناف وأجهزة الـ IMEI إنها مطابقة لرصيد السيستم.',
+    text: 'اتعلّم على باقي نطاق الجرد إنه مطابق لرصيد السيستم.',
   };
+}
+
+/**
+ * After a changed-during-count refusal: reload the shelf, keep every
+ * unchanged row's counting, and reset ONLY the changed products to a fresh
+ * expectation so they are recounted. The draft is kept throughout.
+ */
+async function refreshChangedRows(): Promise<void> {
+  busy.value = true;
+  error.value = '';
+  try {
+    await loadData();
+    if (loadError.value !== '') {
+      error.value = `معرفناش نحدّث الرصيد: ${loadError.value} — المسودة محفوظة زي ما هي.`;
+      return;
+    }
+    const fresh = new Map(allRows.value.map((r) => [r.productId, r]));
+    const resetNames: string[] = [];
+    const next: StockCountRowState[] = [];
+    for (const row of rows.value) {
+      const current = fresh.get(row.productId);
+      if (current === undefined) {
+        resetNames.push(row.name);
+        continue;
+      }
+      const missingGone = row.units.some(
+        (u) => !u.scanned && !current.units.some((cu) => cu.id === u.id)
+      );
+      if (current.expectedQty !== row.expectedQty || missingGone) {
+        resetNames.push(row.name);
+        next.push(current);
+      } else {
+        next.push(row);
+      }
+    }
+    rows.value = next;
+    changedDuringCount.value = [];
+    unitCosts.value = {};
+    unitCostsTried.clear();
+    scanFeedback.value = {
+      kind: 'warn',
+      text:
+        resetNames.length > 0
+          ? `اتحدّث المتوقع، ودي الأصناف اللي محتاجة عدّ من جديد: ${resetNames.join('، ')}. باقي عدّك زي ما هو.`
+          : 'اتحدّث المتوقع وباقي عدّك زي ما هو.',
+    };
+    saveDraft();
+  } finally {
+    busy.value = false;
+  }
 }
 
 async function submitReconciliation(): Promise<void> {
   error.value = '';
+  if (loadError.value !== '' && phase.value === 'setup') return;
   const payload = reconcileItems.value;
   if (payload.length === 0) {
     error.value = 'مفيش أي فروق أو IMEI ناقص عشان تتسجّل تسوية جرد.';
     return;
   }
-  const missingSurplusCost = scopedRows.value.find(
+  const missingSurplusCost = rows.value.find(
     (row) =>
       row.expectedQty === 0 &&
       row.countedQty > 0 &&
@@ -226,78 +587,286 @@ async function submitReconciliation(): Promise<void> {
     error.value = 'اختار سبب التعديل عشان يتسجل مع حركة المخزون.';
     return;
   }
-  const cleanExtra = extraNote.value.trim();
-  const fullReason = cleanExtra ? `${baseReason}: ${cleanExtra}` : baseReason;
 
   busy.value = true;
   try {
     const outcome = await withOwnerApproval(
-      () => reconcileStockCount(fullReason, payload),
-      `اعتماد تسوية الجرد (${fullReason})`
+      () =>
+        reconcileStockCount(baseReason, payload, {
+          sessionId: sessionId.value,
+          note: extraNote.value.trim() || null,
+        }),
+      `اعتماد تسوية الجرد ${sessionId.value} (${baseReason})`
     );
     if (outcome.status === 'cancelled') return;
     const res = outcome.value;
     toast(
-      `اتسجّلت تسوية الجرد: ${num(res.adjustedProducts)} صنف${
+      `اتسجّلت تسوية الجرد ${res.sessionId ?? sessionId.value}: ${num(res.adjustedProducts)} صنف${
         res.retiredUnits > 0 ? ` · استبعاد ${num(res.retiredUnits)} جهاز IMEI ناقص` : ''
       }`,
       'ok'
     );
+    clearDraft();
     emit('reconciled');
     emit('close');
   } catch (e) {
-    error.value = describeError(e);
+    const code =
+      typeof e === 'object' && e !== null && 'code' in e
+        ? String((e as { code?: unknown }).code ?? '')
+        : '';
+    if (code === 'STOCK_COUNT_CHANGED_DURING_COUNT') {
+      const detail =
+        typeof e === 'object' && e !== null && 'detail' in e
+          ? String((e as { detail?: unknown }).detail ?? '')
+          : '';
+      changedDuringCount.value = detail ? detail.split('، ') : [];
+      error.value =
+        `الرصيد اتغيّر أثناء الجرد (بيع أو استلام وانت بتعدّ)${detail ? ` في: ${detail}` : ''}. ` +
+        'الاعتماد اترفض ومفيش حاجة اتسجّلت، ومسودتك محفوظة. حدّث المتوقع وعدّ الأصناف دي من جديد.';
+    } else {
+      error.value = describeError(e);
+    }
   } finally {
     busy.value = false;
   }
 }
+
+const draftStartedLabel = computed(() =>
+  draft.value === null
+    ? ''
+    : `${fmtDate(new Date(draft.value.startedAt))} ${fmtTime(new Date(draft.value.startedAt))}`
+);
+const startedLabel = computed(() =>
+  startedAt.value === 0
+    ? ''
+    : `${fmtDate(new Date(startedAt.value))} ${fmtTime(new Date(startedAt.value))}`
+);
 </script>
 
 <template>
   <Modal
     size="wide"
     title="الجرد بالمسح وكشف الـ IMEI الناقص"
-    sub="امسح باركود الأصناف أو أرقام الـ IMEI على الرف — السيستم بيكشف أي IMEI ناقص أو فرق عدد فوراً"
+    sub="اختار نطاق الجرد الأول، وبعدين عدّ أو امسح — الفروق بتتراجع بالعدد والقيمة قبل الاعتماد برقم المالك"
     @close="emit('close')"
   >
-    <div class="intake sc-modal" data-stock-count-modal>
+    <!-- مسودة محفوظة: كمّلها أو امسحها صراحة، مفيش بداية جديدة فوقها -->
+    <div v-if="phase === 'setup' && draft !== null" class="sc-draft-banner" data-sc-draft-banner>
+      <div>
+        <b>فيه جرد ما كمّلش</b>
+        <span class="muted">
+          {{ scopeLabel(draft.scope) }} · جلسة <span class="mono" dir="ltr">{{ draft.sessionId }}</span>
+          · بدأ {{ draftStartedLabel }} · {{ num(draft.rows.length) }} صنف
+        </span>
+      </div>
+      <span class="sp"></span>
+      <template v-if="!confirmDiscardDraft">
+        <button type="button" class="btn primary sm" data-sc-draft-resume @click="resumeDraft">
+          كمّل الجرد
+        </button>
+        <button
+          type="button"
+          class="btn ghost sm"
+          data-sc-draft-discard
+          @click="confirmDiscardDraft = true"
+        >
+          امسح المسودة
+        </button>
+      </template>
+      <template v-else>
+        <span class="sc-confirm-text">متأكد؟ العدّ المحفوظ هيضيع.</span>
+        <button type="button" class="btn sm sc-danger" data-sc-draft-discard-confirm @click="clearDraft">
+          أيوه، امسحها
+        </button>
+        <button type="button" class="btn ghost sm" @click="confirmDiscardDraft = false">
+          لا، خليها
+        </button>
+      </template>
+    </div>
+
+    <div v-if="loading" class="sc-empty" data-sc-loading>بنقرا المخزن…</div>
+
+    <!-- فشل تحميل المصدر يوقف الجرد: مفيش رف فاضي وهمي يتحسب عجز كلي -->
+    <div v-else-if="loadError !== '' && phase === 'setup'" class="sc-load-error" data-sc-load-error>
+      <b>معرفناش نقرا بيانات المخزن، فالجرد ما بدأش.</b>
+      <p class="muted">{{ loadError }}</p>
+      <p class="muted">مفيش حاجة اتسجّلت. صلّح السبب وجرّب تاني.</p>
+      <button type="button" class="btn primary sm" data-sc-load-retry @click="loadData">
+        جرّب تاني
+      </button>
+    </div>
+
+    <!-- اختيار النطاق قبل ما العدّ يبدأ -->
+    <div v-else-if="phase === 'setup'" class="sc-setup" data-sc-setup>
+      <p class="sc-setup-lead"><b>هتجرد إيه؟</b> <span class="muted">النطاق اللي تختاره هنا هو اللي هيتعدّ ويتسوى بس — اللي برّاه مش هيتلمس.</span></p>
+      <div class="sc-scope-grid" role="radiogroup" aria-label="نطاق الجرد">
+        <button
+          v-for="option in SCOPE_KINDS"
+          :key="option.kind"
+          type="button"
+          class="sc-scope-card"
+          :class="{ on: scopeKind === option.kind }"
+          :data-sc-scope-kind="option.kind"
+          @click="scopeKind = option.kind"
+        >
+          <b>{{ option.label }}</b>
+          <span class="muted">{{ scopeCardHint(option.kind) }}</span>
+        </button>
+      </div>
+
+      <div v-if="scopeKind === 'category'" class="sc-scope-pick" data-sc-category-pick>
+        <span class="fl">اختار التصنيف</span>
+        <div class="sc-chip-row">
+          <button
+            v-for="choice in categoryChoices"
+            :key="choice.id"
+            type="button"
+            class="chip"
+            :class="{ on: chosenCategoryId === choice.id }"
+            :data-sc-category="choice.id"
+            @click="chosenCategoryId = choice.id"
+          >
+            {{ choice.label }} ({{ num(choice.items) }})
+          </button>
+          <span v-if="categoryChoices.length === 0" class="muted">مفيش تصنيفات فيها أصناف.</span>
+        </div>
+      </div>
+
+      <div v-if="scopeKind === 'brand'" class="sc-scope-pick" data-sc-brand-pick>
+        <span class="fl">اختار الشركة</span>
+        <div class="sc-chip-row">
+          <button
+            v-for="choice in brandChoices"
+            :key="choice.id"
+            type="button"
+            class="chip"
+            :class="{ on: chosenBrandId === choice.id }"
+            :data-sc-brand="choice.id"
+            @click="chosenBrandId = choice.id"
+          >
+            {{ choice.label }} ({{ num(choice.items) }})
+          </button>
+          <span v-if="brandChoices.length === 0" class="muted">مفيش شركات ليها أصناف.</span>
+        </div>
+      </div>
+
+      <div v-if="scopeKind === 'selected'" class="sc-scope-pick" data-sc-selected-pick>
+        <span class="fl">ابحث وعلّم على الأصناف — البحث هنا بيحدد نطاق الجرد فعلًا</span>
+        <div class="sc-scan-row">
+          <input
+            v-model="selectedSearch"
+            type="text"
+            class="input"
+            placeholder="ابحث بالاسم أو الباركود أو الشركة أو الـ IMEI..."
+            data-sc-selected-search
+          />
+          <button
+            type="button"
+            class="btn sm"
+            :disabled="selectedCandidates.length === 0"
+            data-sc-selected-take-search
+            @click="takeSearchResultsAsScope"
+          >
+            خد نتائج البحث كلها ({{ num(selectedCandidates.length) }})
+          </button>
+        </div>
+        <div v-if="selectedSearch.trim() !== ''" class="sc-candidates" data-sc-selected-candidates>
+          <div v-if="selectedCandidates.length === 0" class="sc-empty">مفيش أصناف مطابقة للبحث.</div>
+          <label
+            v-for="row in selectedCandidates.slice(0, 50)"
+            :key="row.productId"
+            class="sc-candidate"
+            :data-sc-candidate="row.productId"
+          >
+            <input
+              type="checkbox"
+              :checked="selectedIds.includes(row.productId)"
+              @change="toggleSelected(row.productId)"
+            />
+            <bdi dir="rtl">{{ row.name }}</bdi>
+            <span class="muted">({{ row.categoryLabel }}) · في السيستم {{ num(row.expectedQty) }}</span>
+          </label>
+        </div>
+        <div v-if="selectedRows.length > 0" class="sc-chip-row" data-sc-selected-chosen>
+          <button
+            v-for="row in selectedRows"
+            :key="row.productId"
+            type="button"
+            class="chip on"
+            :data-sc-selected-remove="row.productId"
+            title="شيل من النطاق"
+            @click="toggleSelected(row.productId)"
+          >
+            <bdi dir="rtl">{{ row.name }}</bdi> ✕
+          </button>
+        </div>
+      </div>
+
+      <p class="sc-scope-size" data-sc-scope-size>
+        النطاق: <b>{{ scopeLabel(chosenScope) }}</b> —
+        <b>{{ num(chosenSize.items) }} صنف</b> ·
+        <b>{{ num(chosenSize.pieces) }} قطعة</b>
+        <template v-if="chosenSize.imeiUnits > 0">
+          · منهم {{ num(chosenSize.imeiUnits) }} جهاز بـ IMEI
+        </template>
+      </p>
+      <p v-if="draft !== null" class="muted">فيه مسودة جرد محفوظة فوق — كمّلها أو امسحها قبل ما تبدأ جرد جديد.</p>
+      <p v-else-if="chosenSize.items === 0" class="muted">اختار نطاق فيه أصناف عشان تبدأ.</p>
+    </div>
+
+    <div v-else class="intake sc-modal" data-stock-count-modal>
       <!-- Right Column: Scan Input + Filter Tabs + Stock & Missing IMEI List -->
       <div class="sc-col">
-        <!-- Scope & Match All bar -->
+        <!-- Scope / session bar: fixed at start, never widened by search -->
         <div class="sc-top-bar">
-          <div class="seg">
-            <button
-              type="button"
-              :class="{ on: scope === 'all' }"
-              data-sc-scope="all"
-              @click="scope = 'all'"
-            >
-              كل المخزن ({{ num(rows.length) }})
-            </button>
-            <button
-              type="button"
-              :class="{ on: scope === 'imei' }"
-              data-sc-scope="imei"
-              @click="scope = 'imei'"
-            >
-              أجهزة الـ IMEI ({{ num(rows.filter((r) => r.isSerialized || r.units.length > 0).length) }})
-            </button>
-            <button
-              type="button"
-              :class="{ on: scope === 'items' }"
-              data-sc-scope="items"
-              @click="scope = 'items'"
-            >
-              الأصناف بالعدد
-            </button>
+          <div class="sc-session" data-sc-session>
+            <b>{{ scopeLabel(scope) }}</b>
+            <span class="muted">
+              · جلسة <span class="mono" dir="ltr">{{ sessionId }}</span>
+              · بدأ {{ startedLabel }} · المسودة بتتحفظ تلقائيًا
+            </span>
           </div>
+          <label class="sc-toggle">
+            <input v-model="shortagesFirst" type="checkbox" data-sc-shortages-first />
+            النواقص أولًا
+          </label>
           <button
             type="button"
             class="btn sm ghost"
             data-sc-mark-all-matched
-            @click="handleMatchAll"
+            @click="confirmMarkAll = true"
           >
             <Icon name="check" /> اعتبر الباقي مطابق
+          </button>
+        </div>
+
+        <div v-if="confirmMarkAll" class="sc-confirm" data-sc-mark-all-confirm>
+          <span>
+            هيتعلّم <b>{{ num(summary.missingUnits.length) }} جهاز IMEI ما اتمسحش</b>
+            و<b>{{ num(summary.untouchedRows) }} صنف ما اتعدّش</b>
+            إنهم موجودين ومطابقين للسيستم، ومش هيتسجّل عليهم أي فرق. متأكد؟
+          </span>
+          <span class="sp"></span>
+          <button type="button" class="btn primary sm" data-sc-mark-all-yes @click="handleMatchAll">
+            أيوه، اعتبرهم مطابقين
+          </button>
+          <button type="button" class="btn ghost sm" @click="confirmMarkAll = false">إلغاء</button>
+        </div>
+
+        <div v-if="changedDuringCount.length > 0" class="sc-confirm sc-changed" data-sc-changed>
+          <span>
+            الرصيد اتغيّر أثناء الجرد في: <b>{{ changedDuringCount.join('، ') }}</b>.
+            حدّث المتوقع وعدّ الأصناف دي من جديد — باقي عدّك محفوظ.
+          </span>
+          <span class="sp"></span>
+          <button
+            type="button"
+            class="btn primary sm"
+            :disabled="busy"
+            data-sc-refresh-changed
+            @click="refreshChangedRows"
+          >
+            حدّث المتوقع وعدّ من جديد
           </button>
         </div>
 
@@ -339,7 +908,7 @@ async function submitReconciliation(): Promise<void> {
           </div>
         </div>
 
-        <!-- Filter Tabs & Search -->
+        <!-- Filter Tabs & Search (view filter only — never the scope) -->
         <div class="sc-filter-row">
           <div class="seg">
             <button
@@ -348,7 +917,7 @@ async function submitReconciliation(): Promise<void> {
               data-sc-tab="all"
               @click="activeTab = 'all'"
             >
-              الكل ({{ num(scopedRows.length) }})
+              الكل ({{ num(rows.length) }})
             </button>
             <button
               type="button"
@@ -379,7 +948,8 @@ async function submitReconciliation(): Promise<void> {
             v-model="searchQuery"
             type="text"
             class="input sm sc-search"
-            placeholder="فلتر بالاسم أو الباركود..."
+            placeholder="فلتر عرض بالاسم أو الباركود..."
+            title="ده فلتر عرض بس، مش بيغيّر نطاق الجرد"
             data-sc-search
           />
         </div>
@@ -391,7 +961,7 @@ async function submitReconciliation(): Promise<void> {
           data-sc-missing-list
         >
           <div v-if="summary.missingUnits.length === 0" class="sc-empty ok">
-            كل أجهزة الـ IMEI المتسجّلة في المخزن اتمسحت وموجودة على الرف ✓
+            كل أجهزة الـ IMEI في نطاق الجرد اتمسحت وموجودة على الرف ✓
           </div>
           <div
             v-for="u in summary.missingUnits"
@@ -444,6 +1014,7 @@ async function submitReconciliation(): Promise<void> {
                 <div class="sc-row-title">
                   <b><bdi dir="rtl">{{ row.name }}</bdi></b>
                   <span class="muted">({{ row.categoryLabel }})</span>
+                  <span v-if="row.isShortage" class="tag warn">من النواقص</span>
                   <span
                     v-if="row.countedQty === row.expectedQty && !row.units.some((u) => !u.scanned)"
                     class="tag ok"
@@ -466,7 +1037,7 @@ async function submitReconciliation(): Promise<void> {
                   </span>
                 </div>
                 <div class="sc-row-sub">
-                  <span>في السيستم: <b>{{ num(row.expectedQty) }}</b></span>
+                  <span>في السيستم أول الجرد: <b>{{ num(row.expectedQty) }}</b></span>
                   <span v-if="row.barcode" class="mono muted" dir="ltr">· {{ row.barcode }}</span>
                 </div>
               </div>
@@ -551,7 +1122,7 @@ async function submitReconciliation(): Promise<void> {
         </div>
       </div>
 
-      <!-- Left Column: Live KPIs + Missing IMEIs Summary + Reconciliation Reason -->
+      <!-- Left Column: difference summary before the PIN + reason -->
       <div class="sc-col">
         <div class="sc-kpi-grid">
           <div class="sc-kpi-card" data-sc-kpi-scanned-units>
@@ -572,7 +1143,12 @@ async function submitReconciliation(): Promise<void> {
             data-sc-kpi-shortage
           >
             <span class="muted">إجمالي العجز</span>
-            <b>{{ num(summary.shortageQtyTotal) }} قطعة</b>
+            <b>
+              {{ num(summary.shortageQtyTotal) }} قطعة
+              <span v-if="summary.shortageQtyTotal > 0" class="sc-kpi-value" data-sc-shortage-value>
+                · {{ money(summary.shortageValueMinor) }}{{ summary.valueIncomplete ? ' +؟' : '' }}
+              </span>
+            </b>
           </div>
           <div
             class="sc-kpi-card"
@@ -580,8 +1156,46 @@ async function submitReconciliation(): Promise<void> {
             data-sc-kpi-surplus
           >
             <span class="muted">إجمالي الزيادة</span>
-            <b>{{ num(summary.surplusQtyTotal) }} قطعة</b>
+            <b>
+              {{ num(summary.surplusQtyTotal) }} قطعة
+              <span v-if="summary.surplusQtyTotal > 0" class="sc-kpi-value" data-sc-surplus-value>
+                · {{ money(summary.surplusValueMinor) }}{{ summary.valueIncomplete ? ' +؟' : '' }}
+              </span>
+            </b>
           </div>
+        </div>
+
+        <!-- Difference summary before the owner PIN -->
+        <div class="sc-summary-box" data-sc-difference-summary>
+          <div class="sc-summary-head">
+            <b>ملخص الفروق قبل الاعتماد</b>
+            <span v-if="summary.valueIncomplete" class="tag warn">فيه قيمة لسه مش معروفة</span>
+          </div>
+          <p v-if="summary.shortageQtyTotal === 0 && summary.surplusQtyTotal === 0" class="muted">
+            مفيش فروق لحد دلوقتي — اللي اتعدّ مطابق للسيستم.
+          </p>
+          <ul v-if="summary.shortageItems.length > 0" class="sc-diff-ul" data-sc-shortage-items>
+            <li v-for="line in summary.shortageItems" :key="`short-${line.productId}`">
+              <span class="tag err">عجز {{ num(line.qty) }}</span>
+              <bdi dir="rtl">{{ line.name }}</bdi>
+              <span class="muted">
+                · {{ line.valueMinor === null ? 'القيمة مش معروفة' : money(line.valueMinor) }}
+              </span>
+            </li>
+          </ul>
+          <ul v-if="summary.surplusItems.length > 0" class="sc-diff-ul" data-sc-surplus-items>
+            <li v-for="line in summary.surplusItems" :key="`surplus-${line.productId}`">
+              <span class="tag warn">زيادة +{{ num(line.qty) }}</span>
+              <bdi dir="rtl">{{ line.name }}</bdi>
+              <span class="muted">
+                · {{ line.valueMinor === null ? 'القيمة مش معروفة' : money(line.valueMinor) }}
+              </span>
+            </li>
+          </ul>
+          <small class="muted">
+            العجز بيتحسب بتكلفة الجهاز الفعلية لأجهزة الـ IMEI وبالمتوسط المرجح لباقي الأصناف،
+            والزيادة بالمتوسط المرجح (أو التكلفة اللي كتبتها لو الصنف كان صفر).
+          </small>
         </div>
 
         <!-- Missing IMEI Alert Box -->
@@ -595,7 +1209,7 @@ async function submitReconciliation(): Promise<void> {
               {{
                 summary.missingUnits.length > 0
                   ? `تنبيه: فيه ${num(summary.missingUnits.length)} جهاز بالـ IMEI متسجّل في السيستم وماتمسحش`
-                  : 'ممتاز: كل أجهزة الـ IMEI المتسجّلة في المخزن موجودة ومطابقة'
+                  : 'ممتاز: كل أجهزة الـ IMEI في نطاق الجرد موجودة ومطابقة'
               }}
             </b>
             <span v-if="summary.missingUnitsCostMinor > 0" class="tag err">
@@ -607,6 +1221,10 @@ async function submitReconciliation(): Promise<void> {
               <bdi dir="rtl">{{ u.productName }}</bdi> —
               <span class="mono" dir="ltr">IMEI {{ u.imei }}</span>
               <span v-if="u.conditionGrade"> (فئة {{ u.conditionGrade }})</span>
+              <span v-if="u.unitCostMinor > 0" class="muted">· {{ money(u.unitCostMinor) }}</span>
+            </li>
+            <li v-if="summary.missingUnits.length > 6" class="muted">
+              و{{ num(summary.missingUnits.length - 6) }} جهاز تاني في تبويب «IMEI ناقص».
             </li>
           </ul>
           <small class="muted">
@@ -618,8 +1236,9 @@ async function submitReconciliation(): Promise<void> {
         <div class="sc-reason-box">
           <label class="fl">سبب تسوية الجرد (إلزامي مع موافقة PIN المالك)</label>
           <p class="hint" data-sc-ledger-help>
-            كل فرق يتسجل كحركة زيادة أو نقص بالمخزون، ويُحفظ السبب والملاحظة مع الحركة واسم المعتمد ووقتها.
-            مثال: «عجز جرد» ينقص الكمية، و«بضاعة لقيناها» يزيدها بالتكلفة المسجلة.
+            كل فرق يتسجل كحركة زيادة أو نقص مربوطة بجلسة الجرد
+            <span class="mono" dir="ltr">{{ sessionId }}</span>،
+            وبيتحفظ عليها السبب والملاحظة واسم المعتمد ووقتها.
           </p>
           <div class="sc-reason-chips">
             <button
@@ -654,22 +1273,45 @@ async function submitReconciliation(): Promise<void> {
     </div>
 
     <template #foot>
-      <span class="muted">
-        الأصناف اللي فيها فرق: <b>{{ num(reconcileItems.length) }}</b> صنف
-      </span>
-      <span class="sp"></span>
-      <button type="button" class="btn ghost" @click="emit('close')">
-        إغلاق <kbd>Esc</kbd>
-      </button>
-      <button
-        type="button"
-        class="btn primary"
-        data-sc-submit
-        :disabled="busy || reconcileItems.length === 0 || selectedReason === ''"
-        @click="submitReconciliation"
-      >
-        <Icon name="check" /> اعتمد تسوية الجرد ({{ num(reconcileItems.length) }})
-      </button>
+      <template v-if="phase === 'setup'">
+        <span class="muted">
+          <template v-if="!loading && loadError === ''">
+            النطاق: <b>{{ num(chosenSize.items) }} صنف</b> · <b>{{ num(chosenSize.pieces) }} قطعة</b>
+          </template>
+        </span>
+        <span class="sp"></span>
+        <button type="button" class="btn ghost" @click="emit('close')">
+          إغلاق <kbd>Esc</kbd>
+        </button>
+        <button
+          type="button"
+          class="btn primary"
+          data-sc-start
+          :disabled="!canStart"
+          @click="startCount"
+        >
+          <Icon name="scan-line" /> ابدأ الجرد
+        </button>
+      </template>
+      <template v-else>
+        <span class="muted">
+          الأصناف اللي فيها فرق: <b>{{ num(reconcileItems.length) }}</b> صنف
+          · إغلاق النافذة بيحفظ المسودة
+        </span>
+        <span class="sp"></span>
+        <button type="button" class="btn ghost" @click="emit('close')">
+          إغلاق <kbd>Esc</kbd>
+        </button>
+        <button
+          type="button"
+          class="btn primary"
+          data-sc-submit
+          :disabled="busy || reconcileItems.length === 0 || selectedReason === ''"
+          @click="submitReconciliation"
+        >
+          <Icon name="check" /> اعتمد تسوية الجرد ({{ num(reconcileItems.length) }})
+        </button>
+      </template>
     </template>
   </Modal>
 </template>
@@ -915,5 +1557,131 @@ async function submitReconciliation(): Promise<void> {
 }
 .sp {
   flex: 1;
+}
+
+.sc-draft-banner,
+.sc-confirm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  margin-bottom: 10px;
+  border: 1px solid var(--brand);
+  border-radius: var(--r);
+  background: var(--surface-2);
+  font-size: 13px;
+}
+.sc-confirm.sc-changed {
+  border-color: var(--err, #dc2626);
+}
+.sc-danger {
+  border-color: var(--err, #dc2626);
+  color: var(--err, #dc2626);
+}
+.sc-load-error {
+  padding: 18px 14px;
+  border: 1px solid var(--err, #dc2626);
+  border-radius: var(--r);
+  background: var(--surface-2);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  align-items: flex-start;
+}
+.sc-setup {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.sc-setup-lead {
+  margin: 0;
+  font-size: 14px;
+}
+.sc-scope-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
+  gap: 8px;
+}
+.sc-scope-card {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface-2);
+  cursor: pointer;
+  font-size: 13px;
+  text-align: start;
+}
+.sc-scope-card.on {
+  border-color: var(--brand);
+  background: var(--surface);
+  box-shadow: inset 0 0 0 1px var(--brand);
+}
+.sc-scope-pick {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sc-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.sc-candidates {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 220px;
+  overflow-y: auto;
+  padding: 6px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface-2);
+}
+.sc-candidate {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 8px;
+  border-radius: 6px;
+  background: var(--surface);
+  font-size: 13px;
+  cursor: pointer;
+}
+.sc-scope-size {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--r);
+  background: var(--surface-2);
+  font-size: 13.5px;
+}
+.sc-session {
+  font-size: 13px;
+}
+.sc-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  cursor: pointer;
+}
+.sc-kpi-value {
+  font-size: 12.5px;
+}
+.sc-diff-ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  font-size: 12.5px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 150px;
+  overflow-y: auto;
 }
 </style>

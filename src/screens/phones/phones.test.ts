@@ -9,13 +9,26 @@ import test from 'node:test';
 import {
   buildPhoneModels,
   buildShelfCards,
+  canSeePhoneCost,
   cardsTotals,
+  collapseAllCards,
   companyCounts,
   daysInStock,
+  expandAllCards,
+  imeiMatches,
+  isCardExpanded,
+  isImeiQuery,
   isPhoneProduct,
   isUsedUnit,
+  latestMerchantByProduct,
   matchesPhone,
   modelKind,
+  phoneCardKey,
+  searchShelfCard,
+  shelfAgeDays,
+  sortShelfCards,
+  toggleCardExpansion,
+  warrantyText,
   type PhoneHandset,
   type PhoneProductLike,
   type PhoneUnitLike,
@@ -108,6 +121,10 @@ test('models carry their own count and money, and the totals agree with them', (
     costMinor: m.costMinor,
     saleMinor: m.saleMinor,
     avgCostMinor: m.avgCostMinor,
+    registered: m.available - m.unregistered,
+    oldestAt: m.oldestAt,
+    newestAt: m.newestAt,
+    categoryId: m.categoryId,
   })));
   assert.equal(shelf.units, 4);
   assert.equal(shelf.costMinor, 3_540_000);
@@ -298,4 +315,170 @@ test('the company strip counts one shelf only, and shares add up to a hundred', 
 
   const used = companyCounts(buildShelfCards(models, handsets, 'used'));
   assert.deepEqual(used.map((c) => [c.name, c.units, c.sharePct]), [['Apple', 1, 100]]);
+});
+
+// --- collapsed details, IMEI search, sorting, oldest age ----------------------
+
+const DAY = 86_400_000;
+const NOW = 1_700_000_000_000;
+
+function shelfOf(
+  specs: readonly {
+    id: string;
+    name: string;
+    price?: number | null;
+    onHand?: number;
+    units: readonly { id: string; ageDays: number; imei?: string; imei2?: string; color?: string }[];
+  }[],
+) {
+  const models = buildPhoneModels(
+    specs.map((spec) => ({
+      ...product(spec.id, spec.name, spec.price === undefined ? 1_000_000 : spec.price),
+      ...(spec.onHand === undefined ? {} : { onHand: spec.onHand }),
+    })),
+    specs.flatMap((spec) =>
+      spec.units.map((u) =>
+        unit(u.id, spec.id, 800_000, {
+          createdAt: NOW - u.ageDays * DAY,
+          ...(u.imei ? { imei: u.imei } : {}),
+          ...(u.imei2 ? { imei2: u.imei2 } : {}),
+          ...(u.color ? { color: u.color } : {}),
+        }),
+      ),
+    ),
+  );
+  const handsets = specs.flatMap((spec) =>
+    spec.units.map((u) =>
+      handset({
+        id: u.id,
+        productId: spec.id,
+        name: spec.name,
+        createdAt: NOW - u.ageDays * DAY,
+        ...(u.imei ? { imei: u.imei } : {}),
+        ...(u.imei2 ? { imei2: u.imei2 } : {}),
+        color: u.color ?? '',
+      }),
+    ),
+  );
+  return buildShelfCards(models, handsets, 'new');
+}
+
+test('shelf age is the oldest device, not the one received yesterday', () => {
+  const [card] = shelfOf([
+    { id: 'p1', name: 'Galaxy A16', units: [{ id: '1', ageDays: 90 }, { id: '2', ageDays: 1 }] },
+  ]);
+  assert.deepEqual(shelfAgeDays(card!, NOW), { oldestDays: 90, newestDays: 1 });
+  assert.equal(card!.registered, 2);
+  // No registered device: no age to claim.
+  const [gap] = shelfOf([{ id: 'p2', name: 'Nokia 105', onHand: 3, units: [] }]);
+  assert.equal(shelfAgeDays(gap!, NOW), null);
+  assert.equal(gap!.count, 3);
+  assert.equal(gap!.registered, 0);
+});
+
+test('IMEI search is exact or last digits, on either IMEI', () => {
+  assert.equal(imeiMatches('356789012345678', '356789012345678'), true, 'exact');
+  assert.equal(imeiMatches('5678', '356789012345678'), true, 'last four');
+  assert.equal(imeiMatches('345678', '356789012345678'), true, 'a longer tail');
+  assert.equal(imeiMatches('5678', '111111111111111', '356789012345678'), true, 'the second IMEI counts');
+  assert.equal(imeiMatches('7890', '356789012345678'), false, 'digits from the middle name no device');
+  assert.equal(imeiMatches('678', '356789012345678'), false, 'three digits is not a search yet');
+  assert.equal(isImeiQuery('5678'), true);
+  assert.equal(isImeiQuery('galaxy'), false);
+  assert.equal(matchesPhone('5678', { name: 'Galaxy', imei: '356789012345678' }), true);
+  assert.equal(matchesPhone('7890', { name: 'Galaxy 7890', imei: '356789012345678' }), false,
+    'a digit search is an IMEI search, not a name search');
+});
+
+test('an IMEI search opens the matching model and explains 1 من 10', () => {
+  const cards = shelfOf([
+    {
+      id: 'p1',
+      name: 'Galaxy A16',
+      onHand: 10,
+      units: [
+        { id: '1', ageDays: 5, imei: '356789012345678' },
+        { id: '2', ageDays: 5, imei: '356789012349999' },
+      ],
+    },
+    { id: 'p2', name: 'iPhone 13', units: [{ id: '3', ageDays: 2, imei: '350000000001111' }] },
+  ]);
+  const hit = searchShelfCard(cards.find((c) => c.productId === 'p1')!, '5678');
+  assert.equal(hit?.matched, 1);
+  assert.equal(hit?.total, 10, 'the count is the quantity, not the registered rows');
+  assert.equal(hit?.autoExpand, true);
+  assert.equal(hit?.narrowed, true);
+  assert.deepEqual(hit?.handsets.map((h) => h.id), ['1']);
+  assert.equal(searchShelfCard(cards.find((c) => c.productId === 'p2')!, '5678'), null);
+
+  // A model-name search keeps the whole model, details still collapsed.
+  const byName = searchShelfCard(cards.find((c) => c.productId === 'p1')!, 'galaxy');
+  assert.equal(byName?.autoExpand, false);
+  assert.equal(byName?.narrowed, false);
+  assert.equal(byName?.handsets.length, 2);
+
+  // No search: everything, nothing auto-opened.
+  const all = searchShelfCard(cards[0]!, '');
+  assert.equal(all?.autoExpand, false);
+  assert.equal(all?.matched, all?.total);
+});
+
+test('details are collapsed by default and toggle per model', () => {
+  const key = phoneCardKey('new', 'p1');
+  let state: { opened: ReadonlySet<string>; searchClosed: ReadonlySet<string> } =
+    { opened: new Set(), searchClosed: new Set() };
+  assert.equal(isCardExpanded(key, state, false), false, 'collapsed by default');
+  assert.equal(isCardExpanded(key, state, true), true, 'a search opens it');
+  state = toggleCardExpansion(key, state, false);
+  assert.equal(isCardExpanded(key, state, false), true);
+  state = toggleCardExpansion(key, state, false);
+  assert.equal(isCardExpanded(key, state, false), false);
+  // Closing a search-opened model by hand works, and does not forget the rest.
+  state = toggleCardExpansion(key, state, true);
+  assert.equal(isCardExpanded(key, state, true), false);
+  state = expandAllCards([key, phoneCardKey('new', 'p2')], state);
+  assert.equal(isCardExpanded(key, state, true), true);
+  assert.equal(isCardExpanded(phoneCardKey('new', 'p2'), state, false), true);
+  state = collapseAllCards([key], state);
+  assert.equal(isCardExpanded(key, state, false), false);
+  assert.equal(isCardExpanded(phoneCardKey('new', 'p2'), state, false), true, 'the other shelf/model is untouched');
+});
+
+test('sorting: by count by default, then name, newest, oldest, value', () => {
+  const cards = shelfOf([
+    { id: 'a', name: 'Galaxy A16', price: 1_000_000, onHand: 5, units: [{ id: '1', ageDays: 90 }] },
+    { id: 'b', name: 'iPhone 13', price: 3_000_000, units: [{ id: '2', ageDays: 1 }, { id: '3', ageDays: 40 }] },
+    { id: 'c', name: 'Nokia 105', price: null, units: [{ id: '4', ageDays: 10 }] },
+  ]);
+  const ids = (sort: Parameters<typeof sortShelfCards>[1]) => sortShelfCards(cards, sort).map((c) => c.productId);
+  assert.deepEqual(ids('default'), ['a', 'b', 'c'], 'الافتراضي بالعدد');
+  assert.deepEqual(ids('newest'), ['b', 'c', 'a'], 'أحدث استلام first');
+  assert.deepEqual(ids('oldest'), ['a', 'b', 'c'], 'the model with the 90-day device first');
+  assert.deepEqual(ids('value'), ['b', 'a', 'c'], 'sale value; no price goes last, not zero');
+  assert.equal(ids('name').length, 3);
+  const before = cards.map((c) => c.productId);
+  sortShelfCards(cards, 'name');
+  assert.deepEqual(cards.map((c) => c.productId), before, 'sorting does not mutate its input');
+});
+
+test('cost is the owner’s only; merchant and warranty say nothing when absent', () => {
+  assert.equal(canSeePhoneCost('manager'), true);
+  assert.equal(canSeePhoneCost('sales'), false);
+  assert.equal(canSeePhoneCost(null), false);
+  assert.equal(canSeePhoneCost(undefined), false);
+
+  const merchants = latestMerchantByProduct([
+    { productId: 'p1', supplierName: 'تاجر جديد' },
+    { productId: 'p1', supplierName: 'تاجر قديم' },
+    { productId: 'p2', supplierName: null },
+    { productId: 'p3', supplierName: '  ' },
+  ]);
+  assert.equal(merchants.get('p1'), 'تاجر جديد', 'newest receipt first');
+  assert.equal(merchants.has('p2'), false);
+  assert.equal(merchants.has('p3'), false);
+
+  assert.equal(warrantyText('12'), 'ضمان 12 شهر');
+  assert.equal(warrantyText('1'), 'ضمان شهر');
+  assert.equal(warrantyText(''), null);
+  assert.equal(warrantyText(undefined), null);
 });

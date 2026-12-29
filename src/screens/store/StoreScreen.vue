@@ -38,6 +38,7 @@ import {
   type Supplier,
 } from '../../api/inventory';
 import ReceivingWizard from './ReceivingWizard.vue';
+import StockCountModal from './StockCountModal.vue';
 import {
   isDeviceProduct,
   storeFigures,
@@ -64,6 +65,8 @@ const newUsed = ref(false);
 const newUsedMode = ref<'catalog' | 'opening'>('catalog');
 const newItem = ref(false);
 const showImeiCheck = ref(false);
+/** «الجرد»: the one stock-count door, opening the same modal as «الهواتف». */
+const stockCountOpen = ref(false);
 const showLabels = ref(false);
 const labelsInitialProductId = ref<string | null>(null);
 const labelsInitialUnitId = ref<string | null>(null);
@@ -463,6 +466,15 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
         </button>
         <button type="button" class="btn ghost sm" data-open-imei-check @click="showImeiCheck = true">
           <Icon name="search" :size="14" /> فحص IMEI
+        </button>
+        <button
+          type="button"
+          class="btn soft sm"
+          data-open-stock-count
+          title="جرد المخزن: اختار النطاق، عدّ أو امسح، واعتمد الفروق برقم المالك"
+          @click="stockCountOpen = true"
+        >
+          <Icon name="clipboard-list" :size="14" /> الجرد
         </button>
       </div>
     </div>
@@ -1045,6 +1057,11 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
     />
     <NewItemModal v-if="newItem" @close="newItem = false" @created="registered" />
     <ImeiCheckModal v-if="showImeiCheck" @close="showImeiCheck = false" />
+    <StockCountModal
+      v-if="stockCountOpen"
+      @close="stockCountOpen = false"
+      @reconciled="reload += 1"
+    />
     <LabelsModal
       v-if="showLabels"
       :initial-product-id="labelsInitialProductId"

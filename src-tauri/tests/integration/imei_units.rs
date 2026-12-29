@@ -1867,3 +1867,117 @@ async fn stock_count_ignores_unknown_foreign_and_sold_missing_unit_ids_with_owne
         .expect("read previously sold unit");
     assert_eq!(sold_status, "sold");
 }
+
+#[tokio::test]
+async fn stock_count_session_refuses_a_sale_during_counting_and_links_movements_to_the_session() {
+    let shop = shop().await;
+    let product_id = create_accessory_product(&shop, "جراب جرد", 50_000).await;
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &product_id,
+        5,
+        10_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive five");
+
+    // Counting started at 5 and found 4; then one piece sold mid-count, so
+    // the live balance is also 4. The old absolute approval would have
+    // silently absorbed the missing piece into the sale.
+    inventory::remove(&shop.pool, shop.tokens.as_ref(), &product_id, 1)
+        .await
+        .expect("sale during counting");
+
+    owner_approves(&shop).await;
+    let stale = vec![inventory::StockCountSessionItem {
+        expected_quantity: Some(5),
+        item: inventory::StockCountItemInput {
+            product_id: product_id.clone(),
+            counted_quantity: 4,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        },
+    }];
+    let refused = inventory::reconcile_stock_count_session(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "جرد دوري للمخزن",
+        Some("SC-20261229-AB12"),
+        Some("رف الجرابات"),
+        &stale,
+    )
+    .await;
+    let refused = refused.expect_err("changed balance must refuse the whole count");
+    assert_eq!(refused.code(), "STOCK_COUNT_CHANGED_DURING_COUNT");
+    assert_eq!(refused.detail().as_deref(), Some("جراب جرد"));
+
+    // Nothing was written and the owner approval was not spent.
+    let (quantity, adjustments): (i64, i64) = sqlx::query_as(
+        "SELECT
+            (SELECT quantity FROM stock_levels WHERE product_id = ?1),
+            (SELECT COUNT(*) FROM stock_movements
+              WHERE product_id = ?1 AND kind = 'adjustment'
+                AND document_id = 'SC-20261229-AB12')",
+    )
+    .bind(&product_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("position after refusal");
+    assert_eq!((quantity, adjustments), (4, 0));
+
+    // Recount against the new expectation (4), still finding one missing:
+    // the same approval now approves, and the movement carries the session.
+    let recounted = vec![inventory::StockCountSessionItem {
+        expected_quantity: Some(4),
+        item: inventory::StockCountItemInput {
+            product_id: product_id.clone(),
+            counted_quantity: 3,
+            missing_unit_ids: vec![],
+            unit_cost_minor: None,
+        },
+    }];
+    let outcome = inventory::reconcile_stock_count_session(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        "جرد دوري للمخزن",
+        Some("SC-20261229-AB12"),
+        Some("رف الجرابات"),
+        &recounted,
+    )
+    .await
+    .expect("recounted approval with the unspent owner approval");
+    assert_eq!(outcome.adjusted_products, 1);
+    assert_eq!(outcome.session_id.as_deref(), Some("SC-20261229-AB12"));
+
+    let (document_id, note, quantity_delta): (Option<String>, Option<String>, i64) =
+        sqlx::query_as(
+            "SELECT document_id, note, quantity_delta FROM stock_movements
+             WHERE product_id = ?1 AND kind = 'adjustment'
+               AND document_id = 'SC-20261229-AB12'",
+        )
+        .bind(&product_id)
+        .fetch_one(&shop.pool)
+        .await
+        .expect("session-linked adjustment movement");
+    assert_eq!(document_id.as_deref(), Some("SC-20261229-AB12"));
+    assert_eq!(
+        note.as_deref(),
+        Some("جرد SC-20261229-AB12: جرد دوري للمخزن — رف الجرابات")
+    );
+    assert_eq!(quantity_delta, -1);
+
+    let audit_session: Option<String> = sqlx::query_scalar(
+        "SELECT json_extract(detail, '$.stock_count_session') FROM audit_events
+         WHERE event_type = 'stock_removed'
+           AND json_extract(detail, '$.product') = ?1
+         ORDER BY occurred_at DESC, rowid DESC LIMIT 1",
+    )
+    .bind(&product_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("audit session");
+    assert_eq!(audit_session.as_deref(), Some("SC-20261229-AB12"));
+}

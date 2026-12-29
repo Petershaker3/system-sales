@@ -160,8 +160,8 @@ async fn all_migrations_apply_in_order_on_a_fresh_database() {
 
     assert_eq!(
         versions,
-        (1..=63).collect::<Vec<i64>>(),
-        "every migration must be recorded in order, with 0063 (repair cancellation refund provenance) last"
+        (1..=64).collect::<Vec<i64>>(),
+        "every migration must be recorded in order, with 0064 (stock count session movements) last"
     );
 }
 

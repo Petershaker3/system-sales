@@ -3821,10 +3821,18 @@ check(
   (await count('[data-phone-shelf]')) === 2 && (await count('[data-shelf-jump]')) === 2
 );
 check(
-  'no tabs left: one shelf answers «كام جهاز» and «بكام» together, with the handsets under their model',
+  'no tabs left: model rows visible, IMEI lines collapsed by default under «باقي التفاصيل»',
   (await count('[data-phone-tab]')) === 0 &&
     (await count('[data-phone-shelf="new"] [data-phone-model]')) >= 2 &&
-    (await count('[data-phone-shelf="new"] [data-phone-unit]')) >= 2
+    (await count('[data-phone-shelf="new"] [data-phone-unit]')) === 0
+);
+await page.click('[data-phone-money-toggle]');
+await page.click('[data-expand-all="new"]');
+await page.click('[data-expand-all="used"]');
+await sleep(250);
+check(
+  '«افتح الكل» reveals the handset IMEI lines under their models',
+  (await count('[data-phone-shelf="new"] [data-phone-unit]')) >= 2
 );
 
 const newShelf = () => text('[data-phone-shelf="new"]');

@@ -128,6 +128,7 @@ export const ErrorCode = {
   RECEIPT_NOTE_INVALID: 'RECEIPT_NOTE_INVALID',
   STOCK_ADJUSTMENT_REASON_INVALID: 'STOCK_ADJUSTMENT_REASON_INVALID',
   STOCK_COUNT_UNIT_COST_REQUIRED: 'STOCK_COUNT_UNIT_COST_REQUIRED',
+  STOCK_COUNT_CHANGED_DURING_COUNT: 'STOCK_COUNT_CHANGED_DURING_COUNT',
   RECEIPT_NO_UNTRACKED_PIECES: 'RECEIPT_NO_UNTRACKED_PIECES',
   PRODUCT_DEVICE_TYPE_INVALID: 'PRODUCT_DEVICE_TYPE_INVALID',
   UNIT_COLOR_TOO_LONG: 'UNIT_COLOR_TOO_LONG',
@@ -480,6 +481,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'سبب تعديل المخزون مطلوب وبحد أقصى 300 حرف.',
   [ErrorCode.STOCK_COUNT_UNIT_COST_REQUIRED]:
     'اكتب تكلفة موجبة للوحدات الزيادة لأن الصنف ما عندوش رصيد أو تكلفة مسجلة.',
+  [ErrorCode.STOCK_COUNT_CHANGED_DURING_COUNT]:
+    'الرصيد اتغيّر أثناء الجرد (بيع أو استلام حصل وانت بتعدّ)، فالاعتماد اترفض ومفيش حاجة اتسجّلت. عدّ الأصناف اللي اتغيّرت من جديد وبعدين اعتمد.',
   [ErrorCode.RECEIPT_NO_UNTRACKED_PIECES]:
     'كل القطع اللي في المخزن مسجّل ليها IMEI بالفعل — مفيش جهاز من غير رقم تسجله.',
   [ErrorCode.PRODUCT_DEVICE_TYPE_INVALID]:
