@@ -2552,13 +2552,9 @@ pub async fn reconcile_stock_count_session(
                 .iter()
                 .all(|id| in_stock.iter().any(|unit| &unit.id == id))
         };
-        let current_movement_count: i64 = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1",
-        )
-        .bind(&item.product_id)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
+        let current_movement_count = repo::count_movements(&mut tx, &item.product_id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
         if changed_during_count(
             entry.expected_quantity,
             current_quantity,

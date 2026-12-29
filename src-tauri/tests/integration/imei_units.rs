@@ -2002,8 +2002,8 @@ async fn stock_count_conflict_refuses_instead_of_clamping_and_aba_movements_refu
             IMEI_1.to_string(),
             IMEI_2.to_string(),
             IMEI_3.to_string(),
-            "351000000000018".to_string(),
-            "353000000000019".to_string(),
+            "351000000000013".to_string(),
+            "353000000000011".to_string(),
         ],
     )
     .await

@@ -602,7 +602,7 @@ async fn populated_review_upgrade_preserves_evidence_and_original_payment() {
 
 static EMBEDDED_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./src/data/migrations");
 
-const ALL_MIGRATIONS: [(i64, &str, &str); 63] = [
+const ALL_MIGRATIONS: [(i64, &str, &str); 64] = [
     (1, "identity", mobile_shop_system_lib::data::migrations::IDENTITY),
     (2, "catalog", mobile_shop_system_lib::data::migrations::CATALOG),
     (3, "identity lifecycle", mobile_shop_system_lib::data::migrations::IDENTITY_LIFECYCLE),
@@ -666,6 +666,7 @@ const ALL_MIGRATIONS: [(i64, &str, &str); 63] = [
     (61, "supplier payments receiving requests", mobile_shop_system_lib::data::migrations::SUPPLIER_PAYMENTS_RECEIVING_REQUESTS),
     (62, "repairs redesign", mobile_shop_system_lib::data::migrations::REPAIRS_REDESIGN),
     (63, "repair cancellation refund provenance", mobile_shop_system_lib::data::migrations::REPAIR_CANCELLATION_REFUND_PROVENANCE),
+    (64, "stock count session movements", mobile_shop_system_lib::data::migrations::STOCK_COUNT_SESSION_MOVEMENTS),
 ];
 
 async fn at_real_migration_version(dir: &std::path::Path, max_version: i64) -> SqlitePool {
