@@ -428,6 +428,20 @@ pub struct ServicesWindowTotals {
     pub wallet_drawer_net_minor: i64,
 }
 
+/// One most-used commission value over a period: every non-voided operation
+/// that charged exactly `fee_minor`, grouped. `effective_pct` is the group's
+/// total fee as a percentage of its total amount (0 when the amounts sum to
+/// zero, e.g. software-only fees), so a flat 5 EGP on small transfers and on
+/// large ones does not read as the same commission.
+#[derive(Debug, Clone, PartialEq)]
+pub struct WalletFeeStat {
+    pub fee_minor: i64,
+    pub count: u64,
+    pub total_fee_minor: i64,
+    pub total_amount_minor: i64,
+    pub effective_pct: f64,
+}
+
 /// Compute auto wallet commission (`max(fee_min_minor, round(amount_minor * fee_pct / 100))`).
 pub fn compute_auto_wallet_fee_minor(amount_minor: i64, fee_pct: u8, fee_min_minor: i64) -> i64 {
     if amount_minor <= 0 {
