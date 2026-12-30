@@ -15,19 +15,21 @@
 .btn.ghost { border-color: transparent; background: transparent; }
 .btn.ghost:hover { background: var(--surface-3); }
 .btn.danger { color: var(--danger); }
-.btn.danger-solid { background: var(--danger); border-color: var(--danger); color: #fff; }
+.btn.danger-solid { background: var(--danger); border-color: var(--danger); color: var(--on-danger); }
 .btn.sm { height: 34px; padding: 0 12px; font-size: .85rem; border-radius: var(--r-s); }
 .btn.lg { height: 52px; font-size: 1.05rem; }
 .btn.block { width: 100%; }
-.btn:disabled { opacity: .45; cursor: not-allowed; filter: none; }
+.btn:disabled { background: var(--disabled-bg); border-color: var(--disabled-border); color: var(--disabled-text); cursor: not-allowed; filter: none; }
+.btn:disabled:hover { background: var(--disabled-bg); }
 .btn.primary kbd { background: color-mix(in srgb, var(--on-accent) 14%, transparent); border-color: color-mix(in srgb, var(--on-accent) 45%, transparent); color: inherit; }
-.btn.danger-solid kbd { background: rgba(255, 255, 255, .18); border-color: rgba(255, 255, 255, .45); color: inherit; }
+.btn.danger-solid kbd { background: color-mix(in srgb, var(--on-danger) 18%, transparent); border-color: color-mix(in srgb, var(--on-danger) 45%, transparent); color: inherit; }
 .icon-btn {
   width: 40px; height: 40px; display: inline-grid; place-items: center; border-radius: var(--r-s); border: 1px solid var(--border);
   background: var(--surface); color: var(--text-2); flex: none; padding: 0;
 }
 .icon-btn:hover { background: var(--surface-3); color: var(--text); }
-.icon-btn:disabled { opacity: .35; cursor: not-allowed; }
+.icon-btn:disabled { background: var(--disabled-bg); border-color: var(--disabled-border); color: var(--disabled-text); cursor: not-allowed; }
+.icon-btn:disabled:hover { background: var(--disabled-bg); color: var(--disabled-text); }
 .icon-btn.sm { width: 32px; height: 32px; border-radius: var(--r-s); }
 .icon-btn.xs { width: 26px; height: 26px; border-radius: var(--r-s); }
 .icon-btn.xs svg.i { width: 14px; height: 14px; }
@@ -117,7 +119,8 @@ input[dir="ltr"] { text-align: left; }
 }
 .switch input:checked + span { background: var(--accent-fill); }
 .switch input:checked + span::after { inset-inline-start: 21px; }
-.switch input:disabled + span { opacity: .5; cursor: not-allowed; }
+.switch input:disabled + span { background: var(--disabled-border); cursor: not-allowed; }
+.switch input:focus-visible + span { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 /*
  * A switch with its caption beside it: `<label class="switch-field">` wraps the box
  * (`<span class="switch">` with the input and its track) and a `.cap` for the words.

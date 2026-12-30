@@ -604,6 +604,8 @@ function demoLuhn(imei: string): boolean {
   return sum % 10 === 0;
 }
 let approvedOnce = false;
+let approvedOperation: { kind: string; target: string | null; amountMinor: number | null } | null = null;
+let approvedUntil = 0;
 
 /**
  * Whether a sensitive command may run without a fresh owner PIN.
@@ -616,7 +618,7 @@ const ownerApprovalHolds = () => {
   // No account yet: the first sensitive operation asks for the claim, it
   // does not approve itself.
   if (!claimed) fail('OWNER_ACCOUNT_SETUP_REQUIRED');
-  return approvedOnce;
+  return approvedOnce && approvedOperation !== null && now() <= approvedUntil;
 };
 interface DemoProductImage {
   productId: string;
@@ -2746,6 +2748,15 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (approver.disabled) fail('ACCOUNT_DISABLED');
     if (approver.pin === null) fail('PIN_NOT_SET');
     if (approver.pin !== str(args, 'pin')) fail('INVALID_CREDENTIALS');
+    const op = (args?.['operation'] ?? {}) as Record<string, unknown>;
+    const kind = typeof op['kind'] === 'string' ? op['kind'] : '';
+    if (!kind) fail('OWNER_APPROVAL_REQUIRED');
+    approvedOperation = {
+      kind,
+      target: typeof op['target'] === 'string' ? op['target'] : null,
+      amountMinor: typeof op['amountMinor'] === 'number' ? op['amountMinor'] : null,
+    };
+    approvedUntil = now() + 2 * 60_000;
     approvedOnce = true;
   },
   // The recovery code (ADR-017 §4): the same rules as Rust, minus the lockout.

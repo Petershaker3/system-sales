@@ -962,7 +962,7 @@ function receiveMore(productId: string): void {
   border-inline-start-color: var(--ok);
 }
 .pick-used {
-  border-inline-start-color: var(--warn, #a86b00);
+  border-inline-start-color: var(--warn);
 }
 .strip-money {
   display: inline-flex;
@@ -1027,8 +1027,8 @@ function receiveMore(productId: string): void {
   border-inline-start-color: var(--ok);
 }
 .shelf-used {
-  border-inline-start-color: var(--warn, #a86b00);
-  background: color-mix(in srgb, var(--warn, #a86b00) 4%, var(--surface));
+  border-inline-start-color: var(--warn);
+  background: color-mix(in srgb, var(--warn) 4%, var(--surface));
 }
 .shelf-h {
   display: flex;
@@ -1064,7 +1064,7 @@ function receiveMore(productId: string): void {
   font-weight: 400;
 }
 .unit-row td {
-  background: color-mix(in srgb, var(--surface-2, #f5f6f8) 60%, transparent);
+  background: color-mix(in srgb, var(--surface-2) 60%, transparent);
   font-size: 0.86rem;
   color: var(--text-2, var(--text));
   padding-top: 6px;
@@ -1100,7 +1100,7 @@ function receiveMore(productId: string): void {
   padding: 6px 10px;
   border: 1px solid var(--border);
   border-radius: 999px;
-  background: var(--surface-2, #f5f6f8);
+  background: var(--surface-2);
   font-size: 0.85rem;
 }
 .c-name {
@@ -1159,8 +1159,8 @@ function receiveMore(productId: string): void {
   color: var(--ok);
 }
 .pill.warn {
-  background: color-mix(in srgb, var(--warn, #a86b00) 16%, transparent);
-  color: var(--warn, #a86b00);
+  background: color-mix(in srgb, var(--warn) 16%, transparent);
+  color: var(--warn);
 }
 
 /* الشركة والنوع: صفّان من الأزرار فوق الرفين، ومجموعة لكل شركة في الجدول */

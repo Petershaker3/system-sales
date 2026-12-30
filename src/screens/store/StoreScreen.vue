@@ -1111,7 +1111,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
 }
 .store-strip .warn,
 .store-strip .warn b {
-  color: var(--danger, #c0392b);
+  color: var(--danger);
 }
 .store-strip .dot {
   color: var(--muted);
@@ -1193,7 +1193,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
 }
 
 .count-fig.active {
-  border-color: var(--accent, #2563eb);
-  box-shadow: inset 0 0 0 1px var(--accent, #2563eb);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
 }
 </style>

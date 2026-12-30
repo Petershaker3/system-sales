@@ -197,7 +197,7 @@ function done(entry: Reminder): void {
   border-radius: var(--r-sm);
 }
 .reminder-row.due {
-  border-color: var(--danger, #c0392b);
+  border-color: var(--danger);
 }
 .reminder-body {
   flex: 1 1 auto;

@@ -1462,11 +1462,11 @@ const startedLabel = computed(() =>
 }
 .sc-fb-warn {
   background: var(--warn-soft, rgba(217, 119, 6, 0.12));
-  color: var(--warn, #d97706);
+  color: var(--warn);
 }
 .sc-fb-err {
   background: var(--err-soft, rgba(220, 38, 38, 0.12));
-  color: var(--err, #dc2626);
+  color: var(--err);
 }
 .sc-filter-row {
   display: flex;
@@ -1513,7 +1513,7 @@ const startedLabel = computed(() =>
   flex-direction: row;
   align-items: center;
   justify-content: space-between;
-  border-color: var(--err, #dc2626);
+  border-color: var(--err);
 }
 .sc-row-card.has-diff {
   border-color: var(--brand);
@@ -1586,9 +1586,9 @@ const startedLabel = computed(() =>
   color: var(--ok);
 }
 .sc-unit-chip.missing {
-  border-color: var(--err, #dc2626);
+  border-color: var(--err);
   background: var(--err-soft, rgba(220, 38, 38, 0.1));
-  color: var(--err, #dc2626);
+  color: var(--err);
 }
 .chip-status {
   font-weight: 700;
@@ -1611,7 +1611,7 @@ const startedLabel = computed(() =>
   font-size: 15px;
 }
 .sc-kpi-card.err {
-  border-color: var(--err, #dc2626);
+  border-color: var(--err);
 }
 .sc-kpi-card.ok {
   border-color: var(--ok);
@@ -1626,7 +1626,7 @@ const startedLabel = computed(() =>
   gap: 6px;
 }
 .sc-summary-box.has-missing {
-  border-color: var(--err, #dc2626);
+  border-color: var(--err);
 }
 .sc-summary-box.all-ok {
   border-color: var(--ok);
@@ -1684,15 +1684,15 @@ const startedLabel = computed(() =>
   font-size: 13px;
 }
 .sc-confirm.sc-changed {
-  border-color: var(--err, #dc2626);
+  border-color: var(--err);
 }
 .sc-danger {
-  border-color: var(--err, #dc2626);
-  color: var(--err, #dc2626);
+  border-color: var(--err);
+  color: var(--err);
 }
 .sc-load-error {
   padding: 18px 14px;
-  border: 1px solid var(--err, #dc2626);
+  border: 1px solid var(--err);
   border-radius: var(--r);
   background: var(--surface-2);
   display: flex;

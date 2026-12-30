@@ -1468,7 +1468,7 @@ void loadPickers;
 .door-seg .door-action:hover { background: var(--accent-weak); color: var(--accent-text); }
 .grid2 { display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 8px 12px; }
 .facts-preview { display: flex; align-items: center; gap: 8px; margin: 10px 0; padding: 8px 10px; border: 1px solid var(--border); border-radius: var(--r-m); background: var(--surface-2); font-size: .88rem; }
-.pending { color: var(--ok, #070); font-weight: 700; }
+.pending { color: var(--ok); font-weight: 700; }
 .expected { margin: 8px 0; font-size: .9rem; font-weight: 600; }
 .adjust-note { margin: 0 0 10px; }
 .history { margin-top: 14px; }
