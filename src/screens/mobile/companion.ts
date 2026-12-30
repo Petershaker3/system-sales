@@ -766,3 +766,29 @@ export function barcodeScannerLabel(supported: boolean): string {
     : 'كاميرا المتصفح على الجهاز ده ما بتقرأش الباركود — اكتب الرقم أو الصقه';
 }
 
+
+/** PC confirmation after atomic receiving (`ADR-063`). */
+export interface InvoiceConfirmation {
+  readonly purchaseInvoiceId: string;
+  readonly lines: readonly { name: string; quantity: number; stockAfter: number }[];
+}
+
+/**
+ * The only wording allowed after the PC confirms: «اتسجل في المخزن» with the
+ * purchase invoice and stock-after per line. Anything else — sent, queued,
+ * pending — must never claim the stock moved.
+ */
+export function invoiceConfirmationLabel(
+  status: string,
+  confirmation: InvoiceConfirmation | null,
+): string {
+  if (status !== 'accepted' || !confirmation || confirmation.lines.length === 0) {
+    return status === 'rejected'
+      ? 'الكمبيوتر رفض المسودة — ما اتسجلش حاجة في المخزن'
+      : 'لسه ما اتسجلش في المخزن — مستني تأكيد الكمبيوتر';
+  }
+  const lines = confirmation.lines
+    .map((l) => `${l.name}: +${l.quantity} (المخزن دلوقتي ${l.stockAfter})`)
+    .join(' · ');
+  return `اتسجل في المخزن — فاتورة شراء ${confirmation.purchaseInvoiceId} · ${lines}`;
+}

@@ -109,6 +109,9 @@ export interface CompanionIntakeDraft {
   readonly expensePaidFrom: string;
   /** Expense drafts only: the free line explaining what the money bought. */
   readonly expenseNote: string;
+  /** Invoice-OCR drafts: JSON reviewed lines + paid piastres (`ADR-063`). */
+  readonly invoiceLinesJson: string;
+  readonly invoicePaidMinor: number;
 }
 
 /** What a connection test actually measured (`ADR-042`). */

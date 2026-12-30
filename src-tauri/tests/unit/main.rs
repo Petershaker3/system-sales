@@ -3177,6 +3177,8 @@ fn a_capture_draft_is_checked_before_it_is_held() {
         pushed_at: None,
         push_error: None,
         note: None,
+        invoice_lines_json: String::new(),
+        invoice_paid_minor: 0,
     };
     assert_eq!(validate_intake_draft(&base()), Ok(()));
 
@@ -3254,6 +3256,8 @@ fn an_expense_draft_says_where_its_money_came_from() {
         pushed_at: None,
         push_error: None,
         note: None,
+        invoice_lines_json: String::new(),
+        invoice_paid_minor: 0,
     };
 
     assert_eq!(draft_kind(&base("expense")), Some(DraftKind::Expense));

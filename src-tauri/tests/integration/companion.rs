@@ -957,3 +957,64 @@ async fn hostile_timestamps_are_refused_without_overflow() {
     .await;
     assert_eq!(response.status, 401);
 }
+
+#[tokio::test]
+async fn a_reviewed_paper_invoice_lands_in_stock_once_with_confirmation() {
+    let (pool, tokens) = signed_in_manager().await;
+    let ip = "192.168.1.60";
+    let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
+    let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", ip).await;
+    let lines = serde_json::json!([
+        {"name": "جراب Samsung A55 شفاف", "quantity": 12, "unitCostMinor": 6000, "reviewed": true},
+        {"name": "شاحن Anker 25W سريع", "quantity": 8, "unitCostMinor": 24050, "reviewed": true},
+    ]);
+    let draft = serde_json::json!({
+        "id": "invoice-ocr-1",
+        "kind": "invoice_ocr",
+        "deviceName": "موبايل بيتر",
+        "productName": "شركة النور",
+        "invoiceLinesJson": lines.to_string(),
+        "invoicePaidMinor": 264400,
+        "photos": [],
+    });
+    // Unreviewed line never queues.
+    let bad_lines = serde_json::json!([
+        {"name": "جراب", "quantity": 1, "unitCostMinor": 100, "reviewed": false},
+    ]);
+    let bad = serde_json::json!({
+        "id": "invoice-ocr-bad", "kind": "invoice_ocr", "deviceName": "موبايل بيتر",
+        "invoiceLinesJson": bad_lines.to_string(), "invoicePaidMinor": 0, "photos": [],
+    });
+    assert_eq!(signed_intake(&pool, &device_id, &secret, bad.to_string(), ip, "ocr-nonce-0000-pad").await.status, 400);
+
+    let taken = signed_intake(&pool, &device_id, &secret, draft.to_string(), ip, "ocr-nonce-1111-pad").await;
+    assert_eq!(taken.status, 202, "{}", taken.body);
+    // Duplicate send: same draft, no second copy.
+    let resent = signed_intake(&pool, &device_id, &secret, draft.to_string(), ip, "ocr-nonce-2222-pad").await;
+    assert_eq!(resent.status, 202);
+    assert!(resent.body.contains("\"duplicate\":true"));
+
+    let data_dir = std::env::temp_dir().join(format!("mshop-ocr-{}", std::process::id()));
+    std::fs::create_dir_all(&data_dir).expect("temporary data directory");
+    let catalog = CatalogContext::new(pool.clone(), tokens.clone());
+    let (_s, applied) = companion::accept_intake(
+        &pool, tokens.as_ref(), &catalog, &data_dir, "invoice-ocr-1",
+    ).await.expect("invoice lands in stock");
+    assert!(applied.receipt_id.is_some(), "purchase invoice id confirms");
+    assert!(applied.note.as_deref().unwrap_or("").contains("اتسجل في المخزن"));
+
+    // Stock exact, and re-accept does not double it.
+    let stock: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.name, s.quantity FROM stock_levels s JOIN products p ON p.id = s.product_id ORDER BY p.name",
+    ).fetch_all(&pool).await.expect("stock reads");
+    assert_eq!(stock.len(), 2);
+    assert_eq!(stock.iter().map(|(_, q)| q).sum::<i64>(), 20);
+    companion::accept_intake(&pool, tokens.as_ref(), &catalog, &data_dir, "invoice-ocr-1")
+        .await.expect("second accept idempotent");
+    let after: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(quantity),0) FROM stock_levels")
+        .fetch_one(&pool).await.expect("stock sum");
+    assert_eq!(after, 20, "retry never doubles stock");
+    let invoices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM purchase_invoices")
+        .fetch_one(&pool).await.expect("invoice count");
+    assert_eq!(invoices, 1);
+}

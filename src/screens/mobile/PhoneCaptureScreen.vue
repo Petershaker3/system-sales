@@ -528,6 +528,8 @@ async function saveCapture(): Promise<void> {
     expenseAmountMinor: 0,
     expensePaidFrom: '',
     expenseNote: '',
+    invoiceLinesJson: '',
+    invoicePaidMinor: 0,
   };
   saving.value = true;
   try {
@@ -587,6 +589,8 @@ async function saveExpense(): Promise<void> {
     expenseAmountMinor: expenseMinor.value,
     expensePaidFrom: expensePaidFrom.value,
     expenseNote: expenseNote.value.trim(),
+    invoiceLinesJson: '',
+    invoicePaidMinor: 0,
   };
   expenseSaving.value = true;
   try {

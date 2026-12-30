@@ -49,7 +49,7 @@ pub struct PairedDevice {
     #[serde(default)]
     pub approver_name: Option<String>,
     /// SHA-256 fingerprint (hex) of the handset's registered Keystore
-    /// approver public key (`0071`), for the owner to eyeball in settings.
+    /// approver public key (`0072`), for the owner to eyeball in settings.
     /// `None` until the phone registers one — and always `None` in a
     /// seller's DTO, masked like the designation itself.
     #[serde(default)]
@@ -96,7 +96,7 @@ pub struct PendingApprovalForPhone {
     pub operation_hash: String,
     /// This handset's own paired-device id, echoed back by the PC. The
     /// biometric challenge the Keystore key signs names it, so a signature
-    /// made for one handset can never be presented as another's (`0071`).
+    /// made for one handset can never be presented as another's (`0072`).
     #[serde(default)]
     pub device_id: String,
 }
@@ -486,6 +486,11 @@ pub struct CompanionIntakeDraft {
     /// or the reason a step was skipped. Shown verbatim so neither side pretends
     /// a partial apply was a complete one (`ADR-042`).
     pub note: Option<String>,
+    /// Invoice-OCR drafts only (`ADR-063`): JSON lines the owner reviewed on
+    /// the phone. The desktop re-validates every line before receiving.
+    pub invoice_lines_json: String,
+    /// Invoice-OCR drafts only: what was paid against the invoice, piastres.
+    pub invoice_paid_minor: i64,
 }
 
 /// Why the responder refuses a draft before it queues anything.
@@ -501,8 +506,9 @@ pub fn validate_intake_draft(draft: &CompanionIntakeDraft) -> Result<(), &'stati
     }
     match draft_kind(draft) {
         Some(DraftKind::Expense) => validate_expense_draft(draft),
+        Some(DraftKind::InvoiceOcr) => validate_invoice_ocr_draft(draft),
         Some(DraftKind::Product) => validate_product_draft(draft),
-        None => Err("a draft is either a product capture or an expense"),
+        None => Err("a draft is a product, an expense, or an invoice"),
     }
 }
 
@@ -512,6 +518,7 @@ pub fn validate_intake_draft(draft: &CompanionIntakeDraft) -> Result<(), &'stati
 pub enum DraftKind {
     Product,
     Expense,
+    InvoiceOcr,
 }
 
 /// Read the kind. An empty field is a product (drafts stored before expenses
@@ -521,6 +528,7 @@ pub fn draft_kind(draft: &CompanionIntakeDraft) -> Option<DraftKind> {
     match draft.kind.trim() {
         "" | "product" => Some(DraftKind::Product),
         "expense" => Some(DraftKind::Expense),
+        "invoice_ocr" => Some(DraftKind::InvoiceOcr),
         _ => None,
     }
 }
@@ -552,6 +560,58 @@ fn validate_expense_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static s
 }
 
 /// The product half of the same rules, unchanged from `ADR-042`.
+
+/// One reviewed OCR line as it travels from the phone (`ADR-063`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct InvoiceOcrLine {
+    pub name: String,
+    pub barcode: String,
+    pub quantity: i64,
+    pub unit_cost_minor: i64,
+    pub product_id: Option<String>,
+    pub reviewed: bool,
+}
+
+/// Parse + validate the reviewed lines. Every line must be marked reviewed:
+/// an unreviewed OCR line never reaches stock, however it arrived.
+pub fn parse_invoice_ocr_lines(draft: &CompanionIntakeDraft) -> Result<Vec<InvoiceOcrLine>, &'static str> {
+    let lines: Vec<InvoiceOcrLine> =
+        serde_json::from_str(&draft.invoice_lines_json).map_err(|_| "invoice lines unreadable")?;
+    if lines.is_empty() || lines.len() > 100 {
+        return Err("invoice must carry 1..100 lines");
+    }
+    let mut total: i64 = 0;
+    for line in &lines {
+        if line.name.trim().is_empty() || line.name.chars().count() > 120 {
+            return Err("invoice line name invalid");
+        }
+        if line.quantity < 1 || line.quantity > 100_000 || line.unit_cost_minor < 0 {
+            return Err("invoice line quantity/cost invalid");
+        }
+        if !line.reviewed {
+            return Err("invoice line not reviewed");
+        }
+        total = total
+            .checked_add(line.quantity.checked_mul(line.unit_cost_minor).ok_or("invoice total overflow")?)
+            .ok_or("invoice total overflow")?;
+    }
+    if draft.invoice_paid_minor < 0 || draft.invoice_paid_minor > total {
+        return Err("invoice paid amount invalid");
+    }
+    Ok(lines)
+}
+
+fn validate_invoice_ocr_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static str> {
+    if draft.device_name.trim().is_empty() {
+        return Err("draft carries no device name");
+    }
+    if draft.photos.len() > MAX_INTAKE_PHOTOS {
+        return Err("too many photos in one draft");
+    }
+    parse_invoice_ocr_lines(draft).map(|_| ())
+}
+
 fn validate_product_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static str> {
     if draft.device_name.trim().is_empty() {
         return Err("draft carries no device name");

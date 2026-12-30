@@ -1,0 +1,44 @@
+# ADR-063 — Purchase-invoice photo OCR
+
+## Decision
+A paper purchase invoice becomes a reviewed draft, never a posting. OCR lines
+(name, quantity, unit cost, confidence) are shown beside the photo in the
+receiving wizard; low-confidence lines are highlighted and cannot join the
+invoice until the owner marks them reviewed. Reviewed lines join the ordinary
+whole purchase invoice (merchant first, atomic, idempotent request id) and
+save through the same path as hand-typed lines, so accounting is identical.
+
+## Engine evaluation (Arabic + English, numbers and letters)
+- **ML Kit Text Recognition**: on-device and free, but its script models are
+  Latin, Chinese, Devanagari, Japanese and Korean — **no Arabic**. Rejected:
+  Peter's invoices mix Arabic item names, English model names, Arabic-Indic
+  and Latin digits in one invoice.
+- **Tesseract (ara+eng)**: open-source, offline, reads both scripts and both
+  digit sets. Chosen as the engine direction, bundled on-device (WASM in the
+  WebView / native on Android), lazy-loaded so POS startup is unaffected.
+- **Cloud OCR**: rejected — shop data leaves the device, needs internet.
+
+This branch ships the parser, review gate, catalog matching and wizard UI with
+image side-by-side and OCR-text entry; wiring the bundled Tesseract model into
+the Android companion capture (structured draft over the signed companion link)
+is the follow-up, so real-photo accuracy is unproven until then.
+
+## Rules
+- Arabic-Indic/Eastern digits and Arabic decimal marks normalized.
+- A line total disagreeing with qty×cost lowers confidence; never silently
+  trust either number.
+- Catalog match is exact barcode, then exact normalized name — never fuzzy.
+- Unmatched lines are new-item drafts. Seller cannot approve receiving cost:
+  the existing owner-approval gate on the receiving save is unchanged.
+- The photo stays beside the draft for review; the saved invoice note records
+  that its lines came from a reviewed paper invoice.
+
+## Sources and handwriting
+Camera photo, gallery images (multiple), and PDF files all feed the same
+draft review. PDFs use their text layer when present (multi-page, extracted
+locally, no dependency); scanned PDFs fall back to page photos/OCR text.
+Handwriting is best-effort only: Tesseract is trained for print, and ML Kit
+Digital Ink (which has an Arabic model) recognizes ink strokes, not photos of
+handwriting — neither reads photographed Arabic handwriting reliably. The UI
+says so plainly, handwriting lines are treated as low-confidence, and every
+one must be manually corrected/reviewed before it can join the invoice.

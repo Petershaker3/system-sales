@@ -26,7 +26,7 @@
 //! * Auth failures are rate-limited per source IP; `ping` names no shop;
 //!   CORS is never `*`; comparisons of proofs/signatures are constant-time.
 //!
-//! Biometric owner approval (`0070` + `0071`, `ADR-062`): a sensitive
+//! Biometric owner approval (`0070` + `0072`, `ADR-062`): a sensitive
 //! operation on the PC may open a 75-second approval request instead of
 //! asking for the PIN in front of whoever is at the counter. Only a
 //! handset the owner designated in settings — with a registered Android
@@ -79,7 +79,7 @@ use crate::data::repositories::inventory::unit as unit_repo;
 use crate::data::repositories::settings::app_settings as repo;
 use crate::domain::catalog::{Disposition, ProductId};
 use crate::domain::companion::{
-    draft_kind, format_pair_payload, format_remote_payload, is_online, validate_intake_draft,
+    draft_kind, format_pair_payload, parse_invoice_ocr_lines, format_remote_payload, is_online, validate_intake_draft,
     ApprovalRequestOpened, ApprovalRequestStatus, CompanionIntakeDraft, CompanionLinkError,
     CompanionProbe, CompanionScanItem, CompanionStatus, DraftKind, PairedDevice,
     PendingApprovalForPhone, COMPANION_BLOCKED_KEY, COMPANION_DEVICE_ID_KEY,
@@ -361,7 +361,7 @@ pub fn pairing_proof(code: &str, name: &str, model: &str, timestamp_ms: i64, non
 
 
 /// The Arabic line a designated phone shows for one operation kind
-/// (`0070`). `DEVICE_APPROVER_DESIGNATE` is deliberately absent (`0071`):
+/// (`0070`). `DEVICE_APPROVER_DESIGNATE` is deliberately absent (`0072`):
 /// no biometric request can ever be opened for designating an approver,
 /// so a phone can never designate itself — that step is PIN-only.
 /// Generated here from the closed vocabulary, never taken from
@@ -418,7 +418,7 @@ pub fn approval_operation_hash(nonce: &str, operation: &ApprovalOperation) -> St
 }
 
 /// The canonical challenge a designated phone's Keystore key signs for an
-/// approval (`0071`): version tag, request id, decision, operation hash
+/// approval (`0072`): version tag, request id, decision, operation hash
 /// and the deciding device's own id, newline-joined. The phone builds the
 /// same string (the poll answer carries its device id back to it); the PC
 /// rebuilds it from stored rows, never from the request body, so a
@@ -468,7 +468,7 @@ pub fn approver_key_fingerprint(public_key_b64: &str) -> Option<String> {
     Some(hex_encode(&Sha256::digest(&der)))
 }
 
-/// Verify an approval's ECDSA signature (`0071`): base64 DER signature,
+/// Verify an approval's ECDSA signature (`0072`): base64 DER signature,
 /// SHA256withECDSA, under the registered Keystore public key, over the
 /// canonical challenge. Every malformed input is simply `false`.
 fn verify_biometric_signature(
@@ -716,7 +716,7 @@ async fn authenticate_device(
 /// (pairing proof → per-device secret, or a signed hello from a paired
 /// phone), `intake` (signed; committed to SQLite before the 202),
 /// `approval/register-key` (signed; a paired phone registers its Keystore
-/// approver public key, `0071`), `approval/poll` + `approval/decide`
+/// approver public key, `0072`), `approval/poll` + `approval/decide`
 /// (signed; a designated approver phone answers a biometric approval
 /// request, `0070`), and `OPTIONS` for the app's own WebView origin. The
 /// shared pairing code
@@ -748,6 +748,9 @@ pub async fn handle_lan_request_at(
         ),
         ("POST", "/api/companion/hello") => lan_hello_route(pool, req, now_ms).await,
         ("POST", "/api/companion/intake") => lan_intake_route(pool, req, now_ms).await,
+        ("POST", "/api/companion/intake/status") => {
+            lan_intake_status_route(pool, req, now_ms).await
+        }
         ("POST", "/api/companion/approval/register-key") => {
             lan_approval_register_key_route(pool, req, now_ms).await
         }
@@ -904,7 +907,7 @@ async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> La
     )
 }
 
-/// A paired phone registers its Keystore approver public key (`0071`).
+/// A paired phone registers its Keystore approver public key (`0072`).
 /// Envelope-authenticated like every companion route — the key is bound to
 /// the authenticated device row, never to an id the body claims. The key
 /// must parse as EC P-256 SPKI or nothing is stored. Registering the same
@@ -1002,7 +1005,7 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
     };
     let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
     let _ = companion_repo::expire_stale_approval_requests(&mut tx, now_ms).await;
-    // Designated, holding a registered approver key (`0071`), *and* still
+    // Designated, holding a registered approver key (`0072`), *and* still
     // answering for an active manager with a PIN: a demotion or a removed
     // PIN stops the requests being shown, too.
     let approver_ready = match (&device.approver_user_id, device.approval_enabled) {
@@ -1038,7 +1041,7 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
                     "expiresAt": row.expires_at,
                     "operationHash": row.operation_hash,
                     // The phone's own id, echoed so it can build the
-                    // exact challenge its Keystore key signs (`0071`).
+                    // exact challenge its Keystore key signs (`0072`).
                     "deviceId": device.id,
                 }
             })
@@ -1048,7 +1051,7 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
     }
 }
 
-/// A designated phone answers an approval request (`0070` + `0071`).
+/// A designated phone answers an approval request (`0070` + `0072`).
 /// Every check fails closed and — except expiry — leaves the request
 /// pending, so a seller's phone, a tampered amount or a forged signature
 /// can neither approve nor kill the owner's request:
@@ -1064,7 +1067,7 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
 ///   Keystore key over the canonical challenge (request id + decision +
 ///   operation hash + device id). That signature exists only if Android
 ///   ran a fresh strong-biometric prompt for it — the device secret and
-///   the envelope cannot substitute, which is the whole point of `0071`.
+///   the envelope cannot substitute, which is the whole point of `0072`.
 ///   A **rejection** needs no biometric signature: refusing is the safe
 ///   direction, the envelope already proves the designated handset sent
 ///   it, and demanding a fingerprint to say no would only push owners
@@ -1080,7 +1083,7 @@ async fn lan_approval_decide_route(pool: &SqlitePool, req: &LanRequest, now_ms: 
         request_id: String,
         decision: String,
         operation_hash: String,
-        /// Base64 DER ECDSA signature from the Keystore key (`0071`).
+        /// Base64 DER ECDSA signature from the Keystore key (`0072`).
         /// Required for `approved`; ignored for `rejected`.
         biometric_signature: Option<String>,
     }
@@ -1199,7 +1202,7 @@ async fn lan_approval_decide_route(pool: &SqlitePool, req: &LanRequest, now_ms: 
         note_auth_failure(&req.peer_ip, now_ms);
         return refused(403, "operation does not match the request");
     }
-    // The biometric signature (`0071`): approvals only, verified against
+    // The biometric signature (`0072`): approvals only, verified against
     // the registered Keystore public key over the challenge rebuilt from
     // stored rows. Missing, malformed, HMAC-shaped, wrong-key or
     // wrong-challenge signatures all land here — refused, audited, and
@@ -1377,6 +1380,7 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
     draft.device_name = device.name.clone();
     let kind = match draft_kind(&draft) {
         Some(DraftKind::Expense) => "expense",
+        Some(DraftKind::InvoiceOcr) => "invoice_ocr",
         _ => "product",
     };
     let payload = match serde_json::to_string(&draft) {
@@ -1759,7 +1763,7 @@ async fn build_status(
             },
             // The registered key's fingerprint is the owner's to check
             // before designating; a seller learns neither it nor whether
-            // a key exists at all (`0071`).
+            // a key exists at all (`0072`).
             approver_key_fingerprint: if is_manager {
                 device
                     .approver_public_key
@@ -2153,7 +2157,7 @@ pub async fn rotate_pair_code(
 
 
 /// Mark (or unmark) a paired handset as a biometric approver (`0070` +
-/// `0071`). Manager account required — the open till and a seller cannot
+/// `0072`). Manager account required — the open till and a seller cannot
 /// designate anybody. **Enabling** additionally requires, all fail-closed:
 ///
 /// * the handset holds a credential (it scanned a pairing QR — a
@@ -2206,7 +2210,7 @@ pub async fn set_device_approver(
         .ok_or(DomainError::PermissionDenied)?;
     if device.approver_public_key.is_none() {
         // No registered Keystore key: there is nothing a biometric could
-        // sign with, so there is nothing to designate (`0071`). The phone
+        // sign with, so there is nothing to designate (`0072`). The phone
         // registers first («تفعيل مفتاح البصمة» on its capture screen).
         return Err(DomainError::PermissionDenied);
     }
@@ -2762,7 +2766,7 @@ pub fn lan_poll_approval(
 }
 
 /// Register this phone's Keystore approver public key with the computer
-/// (`0071`), inside the signed envelope. Returns the fingerprint the
+/// (`0072`), inside the signed envelope. Returns the fingerprint the
 /// computer stored, so the phone can show the owner the same identity
 /// settings will show. Registration grants nothing by itself: the owner
 /// still designates the handset on the PC, with the PIN.
@@ -2803,7 +2807,7 @@ pub fn lan_register_approver_key(
 
 /// Send this phone's decision. For an approval, `biometric_signature` is
 /// the ECDSA signature the native plugin produced **inside** the
-/// BiometricPrompt (`0071`) — this function only carries it; nothing here
+/// BiometricPrompt (`0072`) — this function only carries it; nothing here
 /// can sign a decision, and the device secret signs only the transport
 /// envelope. A rejection carries no signature (the safe direction).
 pub fn lan_decide_approval(
@@ -3315,6 +3319,9 @@ pub async fn accept_intake(
     if draft_kind(&draft) == Some(DraftKind::Expense) {
         return accept_expense_intake(pool, tokens, &draft, intake_id).await;
     }
+    if draft_kind(&draft) == Some(DraftKind::InvoiceOcr) {
+        return accept_invoice_ocr_intake(pool, tokens, &draft, intake_id).await;
+    }
     if !matches!(draft.disposition.as_str(), "quantity" | "serialized") {
         return Err(CompanionLinkError::IntakeNotReceivable);
     }
@@ -3469,6 +3476,117 @@ async fn accept_expense_intake(
         .map_err(|_| DomainError::StorageUnavailable)?;
     let status = build_status(&mut conn, &actor, true, now_ms)
         .await
+        .map_err(CompanionLinkError::from)?;
+    Ok((status, applied))
+}
+
+
+/// Phone asks: did my draft land in stock yet? Signed, own drafts only.
+/// «اتسجل في المخزن» may be shown only from this answer: accepted status
+/// plus the purchase invoice id and stock-after per line, read back from
+/// SQLite after the atomic receiving committed (`ADR-063`).
+async fn lan_intake_status_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Body { intake_id: String }
+    let Ok(body) = serde_json::from_str::<Body>(&req.body) else {
+        return lan_error(400, "bad json");
+    };
+    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+        return lan_error(503, "storage unavailable");
+    };
+    let device = match authenticate_device(&mut tx, req, now_ms).await {
+        Ok(d) => d,
+        Err(r) => return r,
+    };
+    let row = match companion_repo::get_intake(&mut tx, &body.intake_id).await {
+        Ok(Some(row)) if row.device_id.as_deref() == Some(device.id.as_str()) => row,
+        Ok(_) => return lan_error(404, "draft not found"),
+        Err(e) => return lan_storage_error(e),
+    };
+    let mut confirmation = serde_json::Value::Null;
+    if row.status == "accepted" {
+        if let Some(invoice_id) = &row.resolved_product_id {
+            let lines = companion_repo::invoice_confirmation_lines(&mut tx, invoice_id)
+                .await
+                .unwrap_or_default();
+            if !lines.is_empty() {
+                confirmation = serde_json::json!({
+                    "purchaseInvoiceId": invoice_id,
+                    "lines": lines.iter().map(|(name, qty, after)| serde_json::json!({
+                        "name": name, "quantity": qty, "stockAfter": after,
+                    })).collect::<Vec<_>>(),
+                });
+            }
+        }
+    }
+    let _ = tx.commit().await;
+    LanResponse::json(200, serde_json::json!({
+        "ok": true, "status": row.status, "confirmation": confirmation,
+    }).to_string())
+}
+
+/// Accept a reviewed paper-invoice draft: all lines receive atomically as one
+/// purchase invoice (request id = draft id, so a retry after a crash returns
+/// the same invoice and never doubles stock). Any failure leaves the draft
+/// pending and explicit — partial receiving is impossible (`ADR-063`).
+async fn accept_invoice_ocr_intake(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    draft: &CompanionIntakeDraft,
+    intake_id: &str,
+) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    require_companion_admin(&session)?;
+    let actor = session.user_id().as_str().to_string();
+    let now_ms = Timestamp::now().as_millis();
+    let lines = parse_invoice_ocr_lines(draft)
+        .map_err(|_| CompanionLinkError::IntakeNotReceivable)?;
+    let document_lines: Vec<inventory_stock::DocumentLine> = lines.iter().map(|line| {
+        inventory_stock::DocumentLine {
+            product_id: line.product_id.clone(),
+            new_item: line.product_id.is_none().then(|| inventory_stock::NewCountedProduct {
+                name: line.name.clone(),
+                category_id: None,
+                sale_price_minor: None,
+            }),
+            new_phone: None,
+            quantity: line.quantity,
+            unit_cost_minor: line.unit_cost_minor,
+            imeis: Vec::new(),
+        }
+    }).collect();
+    let supplier = if draft.product_name.trim().is_empty() {
+        None
+    } else {
+        Some(crate::domain::supplier::SupplierName::parse(&draft.product_name)
+            .map_err(|_| CompanionLinkError::IntakeNotReceivable)?)
+    };
+    let received = inventory_stock::receive_document(
+        pool, tokens, ReceiptKind::Supplier, supplier, None,
+        Some(draft.invoice_paid_minor),
+        &inventory_stock::ReceiptPaperwork {
+            request_id: Some(draft.id.clone()),
+            note: Some("فاتورة ورقية مصورة من الموبايل — اتراجعت قبل الحفظ".to_string()),
+            ..Default::default()
+        },
+        &document_lines,
+    ).await.map_err(|e| CompanionLinkError::Carried(e.code()))?;
+    let invoice_id = received.purchase_invoice_id.clone()
+        .ok_or(CompanionLinkError::IntakeNotReceivable)?;
+    let mut applied = draft.clone();
+    applied.receipt_id = Some(invoice_id.clone());
+    applied.note = Some(format!(
+        "اتسجل في المخزن — فاتورة شراء {} · {} سطر · {} قطعة",
+        invoice_id, lines.len(), received.total_quantity()));
+    applied.pushed_at = Some(now_ms);
+    let mut conn = pool.acquire().await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    companion_repo::decide_intake(&mut conn, intake_id, "accepted", &actor, now_ms,
+        Some(&invoice_id)).await.map_err(|_| DomainError::StorageUnavailable)?;
+    repo::set(&mut conn, COMPANION_LAST_LINK_KEY, &now_ms.to_string(), &actor, now_ms)
+        .await.map_err(|_| DomainError::StorageUnavailable)?;
+    let status = build_status(&mut conn, &actor, true, now_ms).await
         .map_err(CompanionLinkError::from)?;
     Ok((status, applied))
 }

@@ -25,7 +25,7 @@ pub struct DeviceRow {
     /// That manager's display name, joined for the settings list.
     pub approver_name: Option<String>,
     /// Base64 SPKI DER of the handset's Keystore approver public key
-    /// (`0071`). `None` until the phone registers one; designation and
+    /// (`0072`). `None` until the phone registers one; designation and
     /// deciding both require it.
     pub approver_public_key: Option<String>,
     /// When that key was registered over the signed envelope.
@@ -344,7 +344,7 @@ pub async fn set_setting_system(
 }
 
 /// Mark (or unmark) a handset as a biometric approver for one manager
-/// (`0070`, key required since `0071`). Only a live device that holds a
+/// (`0070`, key required since `0072`). Only a live device that holds a
 /// credential **and** has registered its Keystore approver public key can
 /// be marked: both `IS NOT NULL` guards live in the statement, so neither
 /// a hand-typed label nor a keyless phone can become an approver by a
@@ -379,7 +379,7 @@ pub async fn set_device_approver(
 }
 
 /// Register (or re-register) a handset's Keystore approver public key
-/// (`0071`), from the signed LAN envelope. The same key again is
+/// (`0072`), from the signed LAN envelope. The same key again is
 /// idempotent and keeps any designation; a **different** key clears the
 /// designation in the same statement — the owner approved that handset
 /// with that key, and a new key (new enrollment, new phone internals) is
@@ -433,7 +433,7 @@ pub async fn manager_has_pin(
 
 /// Designated approver handsets that could answer right now: marked, not
 /// revoked, holding a credential **and a registered approver key**
-/// (`0071`), and answering for a manager who is still active and still
+/// (`0072`), and answering for a manager who is still active and still
 /// holds a PIN. A designation whose manager was demoted, disabled or left
 /// PIN-less simply stops being offered — fail closed.
 pub async fn list_approval_devices(
@@ -611,4 +611,22 @@ pub async fn expire_stale_approval_requests(
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected())
+}
+
+/// Confirmation lines for an accepted invoice draft (`ADR-063`): what landed,
+/// and the stock on hand after it, read back from the ledger.
+pub async fn invoice_confirmation_lines(
+    conn: &mut SqliteConnection,
+    purchase_invoice_id: &str,
+) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.name, m.quantity_delta, COALESCE(s.quantity, 0) \
+         FROM stock_movements m \
+         JOIN products p ON p.id = m.product_id \
+         LEFT JOIN stock_levels s ON s.product_id = m.product_id \
+         WHERE m.purchase_invoice_id = ?1 ORDER BY m.occurred_at, m.id",
+    )
+    .bind(purchase_invoice_id)
+    .fetch_all(&mut *conn)
+    .await
 }

@@ -334,3 +334,16 @@ describe('the link reports the wire (ADR-042)', () => {
     assert.match(barcodeScannerLabel(false), /^\D+$/, 'an excuse needs no numbers');
   });
 });
+
+it('invoice confirmation wording only after PC accepted with stock-after', async () => {
+  const { invoiceConfirmationLabel } = await import('./companion.ts');
+  assert.match(invoiceConfirmationLabel('pending', null), /لسه ما اتسجلش/);
+  assert.match(invoiceConfirmationLabel('accepted', null), /لسه ما اتسجلش/);
+  assert.match(invoiceConfirmationLabel('rejected', null), /ما اتسجلش حاجة/);
+  const label = invoiceConfirmationLabel('accepted', {
+    purchaseInvoiceId: 'inv-1',
+    lines: [{ name: 'جراب', quantity: 12, stockAfter: 20 }],
+  });
+  assert.match(label, /اتسجل في المخزن — فاتورة شراء inv-1/);
+  assert.match(label, /المخزن دلوقتي 20/);
+});
