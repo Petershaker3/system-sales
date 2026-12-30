@@ -84,6 +84,9 @@ pub enum SaleError {
     DiscountInvalid,
     /// A surcharge is negative, or larger than one invoice may carry (`0037`).
     SurchargeInvalid,
+    /// A typed cost on a quick part/service line is negative, over the bound,
+    /// or named on a line that is not `one_off` (its cost comes from stock).
+    LineCostInvalid,
     /// A return request carries no return lines (`ADR-026`).
     ReturnEmpty,
     /// A return request names a `sale_line_id` that does not belong to the sale (`ADR-026`).
@@ -131,6 +134,7 @@ impl SaleError {
             SaleError::CreditRequiresCustomer => "SALE_CREDIT_REQUIRES_CUSTOMER",
             SaleError::DiscountInvalid => "SALE_DISCOUNT_INVALID",
             SaleError::SurchargeInvalid => "SALE_SURCHARGE_INVALID",
+            SaleError::LineCostInvalid => "SALE_LINE_COST_INVALID",
             SaleError::ReturnEmpty => "SALE_RETURN_EMPTY",
             SaleError::ReturnLineNotFound => "SALE_RETURN_LINE_NOT_FOUND",
             SaleError::ReturnQuantityExceedsRemaining => "SALE_RETURN_QUANTITY_EXCEEDS_REMAINING",
@@ -212,6 +216,10 @@ impl fmt::Display for SaleError {
             SaleError::SurchargeInvalid => write!(
                 f,
                 "a surcharge must be non-negative and no more than one invoice carries"
+            ),
+            SaleError::LineCostInvalid => write!(
+                f,
+                "a typed line cost belongs only on a one-off line, non-negative and bounded"
             ),
             SaleError::DiscountInvalid => {
                 write!(f, "discount must be non-negative and not exceed the subtotal")

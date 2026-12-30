@@ -1,0 +1,42 @@
+// ملخص الأرباح العام اللي بيظهر أول شاشة التقارير (طلب المالك): مبيعات
+// الفترة، عدد الفواتير، الربح، وصافي الربح — قبل أي قسم تفصيلي طويل.
+//
+// القيم بتيجي من نفس الـ computed اللي الكروت التفصيلية تحت بتقرأها، فالملخص
+// مش مصدر أرقام تاني. القيمة اللي مصدرها مش جاهز بتفضل `null` وتتعرض
+// «غير متاح» — ممنوع تتحول لصفر، لأن الصفر رقم والمفقود مش رقم.
+
+export interface ReportsSummaryInput {
+  /** مبيعات الفترة بالقرش، أو null لو مصدرها مش جاهز. */
+  readonly salesMinor: number | null;
+  /** عدد فواتير الفترة، أو null لو مصدرها مش جاهز. */
+  readonly invoices: number | null;
+  /** ربح البضاعة بالقرش، أو null لو التكلفة غير مكتملة. */
+  readonly profitMinor: number | null;
+  /** صافي الربح بعد المصاريف بالقرش، أو null لو غير محسوم. */
+  readonly netProfitMinor: number | null;
+}
+
+export interface ReportsSummaryItem {
+  readonly key: 'sales' | 'invoices' | 'profit' | 'net-profit';
+  readonly label: string;
+  /** القيمة كما هي؛ null يعني غير متاحة ولا تُعرض صفرًا. */
+  readonly value: number | null;
+  readonly kind: 'money' | 'count';
+}
+
+export function reportsSummaryItems(
+  tab: 'today' | 'month',
+  input: ReportsSummaryInput,
+): ReportsSummaryItem[] {
+  return [
+    {
+      key: 'sales',
+      label: tab === 'today' ? 'مبيعات اليوم' : 'مبيعات الشهر',
+      value: input.salesMinor,
+      kind: 'money',
+    },
+    { key: 'invoices', label: 'عدد الفواتير', value: input.invoices, kind: 'count' },
+    { key: 'profit', label: 'الربح', value: input.profitMinor, kind: 'money' },
+    { key: 'net-profit', label: 'صافي الربح', value: input.netProfitMinor, kind: 'money' },
+  ];
+}

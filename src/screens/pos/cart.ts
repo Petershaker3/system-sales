@@ -17,6 +17,10 @@ export interface SellableProduct {
   readonly onHand: number;
   readonly serial?: boolean;
   readonly defaultWarrantyMonths?: number;
+  /** قطعة/خدمة سريعة بلا رصيد مخزون (`one_off`). */
+  readonly oneOff?: boolean;
+  /** تكلفتها المكتوبة بالقرش، لو المدير كتبها. */
+  readonly unitCostMinor?: number;
 }
 
 export interface CartLine {
@@ -41,6 +45,17 @@ export interface CartLine {
   /** Line-level discount in piastres (`ADR-021`). */
   discountMinor?: number;
   readonly serial?: boolean;
+  /**
+   * «قطعة / خدمة سريعة» (`one_off`): بتتباع من غير رصيد مخزون، فمفيش فحص
+   * مخزون عليها ولا IMEI، ومرتجعها ما بيرجعش للمخزن.
+   */
+  readonly oneOff?: boolean;
+  /**
+   * تكلفة القطعة/الخدمة اللي اتكتبت وقت البيع بالقرش (للمدير بس، والباك إند
+   * بيرفضها من البيّاع). غيابها أو صفرها يعني التكلفة صفر — الربح بيتحسب
+   * على كده صراحة، مش قيمة مخترعة.
+   */
+  unitCostMinor?: number;
   imei?: string | null;
   /** Warranty duration in months (`0..60`, `ADR-023`). */
   warrantyMonths?: number;
@@ -67,6 +82,7 @@ export function stockShortfalls(
 ): StockShortfall[] {
   const out: StockShortfall[] = [];
   for (const line of lines) {
+    if (line.oneOff === true) continue;
     const onHand = onHandOf(line.productId);
     if (onHand === null) continue;
     if (line.quantity > onHand) {
@@ -205,6 +221,37 @@ export function addProduct(
   // it does not replace the catalogue price of a model that has one.
   const price = priceOverride !== null && priceOverride > 0 ? priceOverride : product.priceMinor;
   if (price === null) return { ok: false, reason: 'no-price', available: 0 };
+  if (product.oneOff === true) {
+    // قطعة/خدمة سريعة: مفيش رصيد يتفحص، والسعر والتكلفة المكتوبين بيتثبتوا
+    // على السطر. نفس الخدمة بنفس السعر والتكلفة بتندمج في سطر واحد؛ سعر أو
+    // تكلفة مختلفة سطر لوحده عشان كل بيعة تفضل بحسابها.
+    const inv = current(state);
+    const at = inv.lines.findIndex(
+      (line) =>
+        line.productId === product.id &&
+        line.oneOff === true &&
+        line.unitPriceMinor === price &&
+        (line.unitCostMinor ?? 0) === (product.unitCostMinor ?? 0),
+    );
+    if (at >= 0) {
+      inv.lines[at]!.quantity += quantity;
+      state.selected = at;
+    } else {
+      inv.lines.push({
+        lineId: nextLineId(),
+        productId: product.id,
+        name: product.name,
+        unitPriceMinor: price,
+        priceIsManual: priceOverride !== null && priceOverride > 0,
+        quantity,
+        oneOff: true,
+        unitCostMinor: product.unitCostMinor ?? 0,
+        warrantyMonths: 0,
+      });
+      state.selected = inv.lines.length - 1;
+    }
+    return { ok: true };
+  }
   const free = available(state, product);
   if (free <= 0) return { ok: false, reason: 'out-of-stock', available: 0 };
   if (quantity > free) return { ok: false, reason: 'limit', available: free };
@@ -322,8 +369,10 @@ export function setQuantity(state: CartState, product: SellableProduct, quantity
     removeLine(state, state.selected);
     return { ok: true };
   }
-  const free = available(state, product) + line.quantity;
-  if (quantity > free) return { ok: false, reason: 'limit', available: free };
+  if (line.oneOff !== true) {
+    const free = available(state, product) + line.quantity;
+    if (quantity > free) return { ok: false, reason: 'limit', available: free };
+  }
   line.quantity = quantity;
   clampInvoiceDiscounts(inv);
   return { ok: true };
@@ -611,6 +660,9 @@ export function reprice(state: CartState, catalogue: readonly SellableProduct[])
   const dropped: string[] = [];
   for (const inv of state.invoices) {
     inv.lines = inv.lines.filter((line) => {
+      // سطر القطعة/الخدمة السريعة مش في كتالوج البيع أصلًا (مخفي من البحث)،
+      // وسعره وتكلفته متثبتين عليه — إعادة قراءة الكتالوج ما تمسحوش.
+      if (line.oneOff === true) return true;
       const product = byId.get(line.productId);
       if (product === undefined) {
         dropped.push(line.name);

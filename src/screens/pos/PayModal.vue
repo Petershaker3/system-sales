@@ -579,6 +579,7 @@ async function pay(): Promise<void> {
               // «use the model's price», so Rust is never told a price the
               // operator did not type.
               unitPriceMinor: line.priceIsManual === true ? line.unitPriceMinor : null,
+              unitCostMinor: line.oneOff === true ? (line.unitCostMinor ?? 0) : null,
               ...warrantyDatesForMonths(months, saleTimestamp),
             };
           }),

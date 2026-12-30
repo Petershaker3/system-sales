@@ -12,7 +12,6 @@
   display: grid; place-items: center; font-weight: 700; font-size: 1.25rem; overflow: hidden; flex: none;
 }
 .logo img { width: 100%; height: 100%; object-fit: cover; }
-.rail .logo { margin-bottom: 10px; }
 .nav-btn {
   position: relative; width: 72px; padding: 9px 4px 7px; border-radius: var(--r-m); border: 0; background: transparent;
   color: var(--muted); display: flex; flex-direction: column; align-items: center; gap: 3px; font-size: .8rem; font-weight: 600;
@@ -37,13 +36,21 @@
 .nav-btn.nav-icon svg.i { width: 24px; height: 24px; }
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .topbar {
-  height: 58px; flex: none; display: flex; align-items: center; gap: 10px; padding: 0 16px; position: relative; z-index: 30;
-  background: var(--surface); border-bottom: 1px solid var(--border);
+  height: 58px; flex: none; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; padding: 0 16px; position: relative; z-index: 30;
+  background: var(--surface); border-bottom: 1px solid var(--border); overflow: hidden;
 }
+/* الشريط كله سطر واحد دايمًا (طلب المالك): الأيقونات والعناصر جنب بعض،
+   والشخص اللي فاتح السيستم ما ينزلش سطر جديد. اللي يضيق يتقصّر (اسم المحل
+   والعنوان) بدل ما الشريط يلف. */
+.topbar > * { flex: none; }
+.topbar > .sp { flex: 1 1 auto; min-width: 0; }
+.topbar .btn { white-space: nowrap; }
 /* أدوار العناوين: كل درجة 1.25 من اللي تحتها — عنوان الشاشة 1.5 · النوافذ والأقسام 1.2 · الكروت 0.96 تقيل */
-.topbar h1 { font-size: 1.5rem; line-height: 1.2; margin: 0; font-weight: 700; white-space: nowrap; }
-.topbar .user-switch { order: -1; }
-.topbar .shop { color: var(--muted); font-size: .85rem; white-space: nowrap; }
+.topbar h1 { font-size: 1.5rem; line-height: 1.2; margin: 0; font-weight: 700; white-space: nowrap; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+/* اختيار الشخص آخر عنصر في الشريط: في RTL ده أقصى الشمال. */
+.topbar .logo { width: 40px; height: 40px; font-size: 1.05rem; }
+.topbar .shop { font-weight: 700; color: var(--text); font-size: .95rem; }
+.topbar .shop { color: var(--muted); font-size: .85rem; white-space: nowrap; min-width: 0; max-width: 16rem; overflow: hidden; text-overflow: ellipsis; }
 .status {
   display: inline-flex; align-items: center; gap: 6px; font-size: .8rem; color: var(--text-2);
   background: var(--surface-2); border: 1px solid var(--border); border-radius: var(--r-s); padding: 4px 10px; white-space: nowrap;
@@ -66,14 +73,14 @@
 .open-note .btn { margin-inline-start: auto; flex: none; }
 
 /* المستخدم فوق + قايمة التبديل */
-.user-switch { position: relative; flex: none; }
+.user-switch { position: relative; flex: none; margin-inline-start: auto; }
 .user-chip {
   display: inline-flex; align-items: center; gap: 8px; padding: 4px 10px 4px 6px; border-radius: var(--r-s);
   border: 1px solid var(--border); background: var(--surface); text-align: start;
 }
 .user-chip:hover, .user-switch.open .user-chip { border-color: var(--accent-text); background: var(--accent-weak); }
-.user-chip .who { line-height: 1.15; font-weight: 600; }
-.user-chip .who small { display: block; color: var(--muted); font-size: .8rem; font-weight: 500; }
+.user-chip .who { line-height: 1.15; font-weight: 600; white-space: nowrap; }
+.user-chip .who small { display: inline; margin-inline-start: 6px; color: var(--muted); font-size: .8rem; font-weight: 500; }
 .user-chip .chev { width: 16px; height: 16px; color: var(--muted); transition: transform .15s; }
 .user-switch.open .user-chip .chev { transform: rotate(180deg); }
 .avatar { width: 32px; height: 32px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 700; font-size: .9rem; flex: none; }
@@ -105,3 +112,20 @@
 
 .reminder-bell { position: relative; }
 .bell-badge { position: absolute; top: -5px; inset-inline-end: -5px; min-width: 17px; padding: 0 4px; border-radius: 9px; background: var(--bad, #d33); color: #fff; font-size: .68rem; line-height: 17px; text-align: center; }
+
+/* الشريط سطر واحد في كل عرض: اللي يضيق يختفي من الأقل أهمية الأول
+   (وسم التجربة، الساعة، اسم المحل، دور الشخص) قبل ما أي عنصر يطلع برّه. */
+@media (max-width: 1400px) {
+  .topbar .fresh-tag { display: none; }
+  .topbar .shop { max-width: 8rem; }
+}
+@media (max-width: 1240px) {
+  .topbar .status[title="الساعة"] { display: none; }
+  .topbar h1 { font-size: 1.2rem; }
+  .topbar .user-chip .who small { display: none; }
+}
+@media (max-width: 1020px) {
+  .topbar .shop { display: none; }
+  .topbar [data-topbar-shift-status] { display: none; }
+  .topbar .btn.sm { padding: 0 8px; }
+}

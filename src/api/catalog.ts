@@ -73,6 +73,16 @@ export interface ProductPatch {
   readonly clearBarcode?: boolean;
 }
 
+/**
+ * «قطعة / خدمة سريعة» من شاشة البيع: Rust بيعيد استخدام منتج `one_off` نشط
+ * بنفس الاسم والسعر لو موجود، وإلا بينشئه. بصلاحية البيع نفسها — البيّاع
+ * يقدر يبيع خدمة من غير ما يقدر يدير الكتالوج — ومفيش تكلفة بتتكتب هنا؛
+ * التكلفة بتتثبت على سطر الفاتورة وقت البيع.
+ */
+export async function createQuickOneOff(name: string, salePriceMinor: number): Promise<Product> {
+  return invoke<Product>('create_quick_one_off', { name, salePriceMinor });
+}
+
 export async function createProduct(input: NewProduct): Promise<Product> {
   return invoke<Product>('create_product', {
     name: input.name,

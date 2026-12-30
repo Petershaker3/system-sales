@@ -142,6 +142,72 @@ pub async fn create(
     }
 }
 
+/// «قطعة / خدمة سريعة» from the till: reuse the live `one_off` product with
+/// the same name and price, or create it.
+///
+/// This is the one catalogue write a seller may make, and it is deliberately
+/// narrow: `Permission::Sell`, disposition forced to `one_off`, no barcode,
+/// no category, no cost. A seller who could create ordinary products could
+/// invent stock and prices; a quick service carries no stock balance, and
+/// its price is the price on the invoice in front of them. Cost is never
+/// written here — the manager types it on the sale line, where the sale
+/// service gates it on `ManageCatalog`.
+pub async fn create_quick_one_off(
+    ctx: &CatalogContext,
+    session: &Session,
+    name: &str,
+    sale_price_minor: i64,
+) -> Result<Product, CatalogError> {
+    session
+        .authorize(Permission::Sell)
+        .map_err(|_| CatalogError::PermissionDenied)?;
+    let name = ProductName::new(name)?;
+    let sale_price = SalePrice::new_minor(sale_price_minor)?;
+    if sale_price.as_minor() <= 0 {
+        return Err(CatalogError::PriceNegative);
+    }
+    // Search-then-insert under `BEGIN IMMEDIATE`: the write lock is taken
+    // before the lookup, so two tills creating the same quick service at
+    // the same moment serialize — the second finds the first's row instead
+    // of duplicating it in the catalogue.
+    let mut tx = ctx
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| CatalogError::NoProductWithThisId)?;
+    if let Some(existing) =
+        repo::find_quick_one_off(&mut tx, name.as_str(), sale_price.as_minor())
+            .await
+            .map_err(|_| CatalogError::NoProductWithThisId)?
+    {
+        return Ok(existing);
+    }
+    let now = Timestamp::now().as_millis();
+    let actor = session.user_id();
+    let product = Product {
+        id: ProductId::generate(),
+        name,
+        disposition: Disposition::OneOff,
+        barcode: None,
+        sale_price: Some(sale_price),
+        department: None,
+        default_cost: None,
+        vat_rate_bp: None,
+        status: ProductStatus::Active,
+        created_by: actor,
+        updated_by: actor,
+        created_at: now,
+        updated_at: now,
+    };
+    repo::insert(&mut tx, &product)
+        .await
+        .map_err(|_| CatalogError::NoProductWithThisId)?;
+    tx.commit()
+        .await
+        .map_err(|_| CatalogError::NoProductWithThisId)?;
+    Ok(product)
+}
+
 /// Create a product inside a transaction the caller owns (`0035`).
 ///
 /// The receiving document uses this so «موديل جديد + أول كمية» is one commit:

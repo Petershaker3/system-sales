@@ -57,6 +57,10 @@ pub struct SaleLineInputDto {
     /// دي بس».
     #[serde(default)]
     pub unit_price_minor: Option<i64>,
+    /// تكلفة قطعة/خدمة سريعة (`one_off`) اتكتبت وقت البيع. الخدمة بتفرض
+    /// صلاحية المدير لو أكبر من صفر، وترفضها على سطر من المخزون.
+    #[serde(default)]
+    pub unit_cost_minor: Option<i64>,
 }
 
 impl SaleLineInputDto {
@@ -83,6 +87,10 @@ impl SaleLineInputDto {
     /// The price this line was typed for, if the operator typed one (`0035`).
     fn typed_price_minor(&self) -> Option<i64> {
         self.unit_price_minor
+    }
+
+    fn typed_cost_minor(&self) -> Option<i64> {
+        self.unit_cost_minor
     }
 }
 
@@ -183,12 +191,15 @@ pub async fn record_sale(
     let mut mapped_lines = Vec::with_capacity(lines.len());
     let mut line_discounts_minor = Vec::with_capacity(lines.len());
     let mut line_price_overrides_minor = Vec::with_capacity(lines.len());
+    let mut line_unit_costs_minor = Vec::with_capacity(lines.len());
     for dto in lines {
         let typed = dto.typed_price_minor();
+        let typed_cost = dto.typed_cost_minor();
         let (input, discount_minor) = dto.into_input_and_discount()?;
         mapped_lines.push(input);
         line_discounts_minor.push(discount_minor);
         line_price_overrides_minor.push(typed);
+        line_unit_costs_minor.push(typed_cost);
     }
     let mapped_payments: Option<Vec<SalePaymentInput>> =
         payments.map(|list| list.into_iter().map(SalePaymentInput::from).collect());
@@ -203,6 +214,7 @@ pub async fn record_sale(
         &line_discounts_minor,
         &line_price_overrides_minor,
         surcharge_minor.unwrap_or(0),
+        &line_unit_costs_minor,
     )
     .await?;
     // Authorize cost visibility from the session, not from caller role alone.
@@ -659,12 +671,15 @@ pub async fn record_sale_exchange(
     let mut mapped_new_lines = Vec::with_capacity(new_lines.len());
     let mut new_line_discounts_minor = Vec::with_capacity(new_lines.len());
     let mut new_line_price_overrides_minor = Vec::with_capacity(new_lines.len());
+    let mut new_line_unit_costs_minor = Vec::with_capacity(new_lines.len());
     for dto in new_lines {
         let typed = dto.typed_price_minor();
+        let typed_cost = dto.typed_cost_minor();
         let (input, discount_minor) = dto.into_input_and_discount()?;
         mapped_new_lines.push(input);
         new_line_discounts_minor.push(discount_minor);
         new_line_price_overrides_minor.push(typed);
+        new_line_unit_costs_minor.push(typed_cost);
     }
     let mapped_new_payments: Option<Vec<SalePaymentInput>> =
         new_payments.map(|list| list.into_iter().map(SalePaymentInput::from).collect());
@@ -679,6 +694,7 @@ pub async fn record_sale_exchange(
         &mapped_new_lines,
         &new_line_discounts_minor,
         &new_line_price_overrides_minor,
+        &new_line_unit_costs_minor,
         new_invoice_discount_minor.unwrap_or(0),
         new_surcharge_minor.unwrap_or(0),
         mapped_new_payments.as_deref(),

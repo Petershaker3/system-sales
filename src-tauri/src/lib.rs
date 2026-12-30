@@ -61,6 +61,7 @@ pub fn run() {
             commands::identity::whoami,
             commands::identity::reauthenticate,
             commands::catalog::create_product,
+            commands::catalog::create_quick_one_off,
             commands::catalog::get_product,
             commands::catalog::list_products,
             commands::catalog::update_product,
