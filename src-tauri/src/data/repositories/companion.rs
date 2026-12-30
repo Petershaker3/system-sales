@@ -126,7 +126,7 @@ pub async fn revoke_device(
     Ok(done.rows_affected() > 0)
 }
 
-/// One durable inbox draft. `payload_json` is the sanitized draft exactly as
+/// One durable inbox draft. `intake_json` is the sanitized draft exactly as
 /// the desktop will apply it; `resolved_product_id` is the desktop's own
 /// resolution, never the client's claim.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -135,7 +135,7 @@ pub struct IntakeRow {
     pub device_id: Option<String>,
     pub kind: String,
     pub status: String,
-    pub payload_json: String,
+    pub intake_json: String,
     pub resolved_product_id: Option<String>,
     pub received_at: i64,
 }
@@ -146,7 +146,7 @@ fn intake_from_row(row: &sqlx::sqlite::SqliteRow) -> IntakeRow {
         device_id: row.get("device_id"),
         kind: row.get("kind"),
         status: row.get("status"),
-        payload_json: row.get("payload_json"),
+        intake_json: row.get("intake_json"),
         resolved_product_id: row.get("resolved_product_id"),
         received_at: row.get("received_at"),
     }
@@ -161,14 +161,14 @@ pub async fn insert_intake_if_absent(
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "INSERT INTO companion_intakes \
-         (id, device_id, kind, status, payload_json, resolved_product_id, received_at) \
+         (id, device_id, kind, status, intake_json, resolved_product_id, received_at) \
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (id) DO NOTHING",
     )
     .bind(&intake.id)
     .bind(&intake.device_id)
     .bind(&intake.kind)
     .bind(&intake.status)
-    .bind(&intake.payload_json)
+    .bind(&intake.intake_json)
     .bind(&intake.resolved_product_id)
     .bind(intake.received_at)
     .execute(&mut *conn)
@@ -182,7 +182,7 @@ pub async fn get_intake(
     id: &str,
 ) -> Result<Option<IntakeRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, device_id, kind, status, payload_json, resolved_product_id, received_at \
+        "SELECT id, device_id, kind, status, intake_json, resolved_product_id, received_at \
          FROM companion_intakes WHERE id = ?1",
     )
     .bind(id)
@@ -196,7 +196,7 @@ pub async fn list_pending_intakes(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<IntakeRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, device_id, kind, status, payload_json, resolved_product_id, received_at \
+        "SELECT id, device_id, kind, status, intake_json, resolved_product_id, received_at \
          FROM companion_intakes WHERE status = 'pending' ORDER BY received_at, id",
     )
     .fetch_all(&mut *conn)

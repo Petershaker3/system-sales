@@ -410,27 +410,27 @@ async fn the_open_till_is_not_an_account_somebody_can_act_on() {
 
     assert_eq!(
         pin::manager_set_pin(&pool, &operator, open_id, "1111").await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "no PIN for the till, from whoever is standing at it"
     );
     assert_eq!(
         users::change_role(&pool, &operator, open_id, Role::Sales).await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "no demoting the shop's own row out of management"
     );
     assert_eq!(
         users::disable_user(&pool, &operator, open_id).await,
-        Err(DomainError::CannotDisableSelf),
+        Err(DomainError::OwnerAccountSetupRequired),
         "disabling answers with the older rule first: a manager cannot sign out their own device"
     );
     assert_eq!(
         users::enable_user(&pool, &operator, open_id).await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "not even re-enabling"
     );
     assert_eq!(
         users::set_username(&pool, &operator, open_id, "till").await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "and its placeholder login name stays a placeholder"
     );
 

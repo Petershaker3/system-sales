@@ -783,7 +783,7 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
             device_id: Some(device.id.clone()),
             kind: kind.to_string(),
             status: "pending".to_string(),
-            payload_json: payload,
+            intake_json: payload,
             resolved_product_id: None,
             received_at: now_ms,
         },
@@ -985,7 +985,7 @@ async fn migrate_legacy_companion_state(
                     device_id: None,
                     kind: kind.to_string(),
                     status: "pending".to_string(),
-                    payload_json: payload,
+                    intake_json: payload,
                     resolved_product_id: resolved,
                     received_at: if draft.created_at > 0 {
                         draft.created_at
@@ -1124,7 +1124,7 @@ async fn build_status(
             .into_iter()
             .filter_map(|row| {
                 let mut draft: CompanionIntakeDraft =
-                    serde_json::from_str(&row.payload_json).ok()?;
+                    serde_json::from_str(&row.intake_json).ok()?;
                 draft.id = row.id;
                 draft.product_id = row.resolved_product_id;
                 Some(draft)
@@ -2191,7 +2191,7 @@ async fn read_intake(
 
 fn draft_from_row(row: &companion_repo::IntakeRow) -> Result<CompanionIntakeDraft, CompanionLinkError> {
     let mut draft: CompanionIntakeDraft =
-        serde_json::from_str(&row.payload_json).map_err(|_| DomainError::StorageUnavailable)?;
+        serde_json::from_str(&row.intake_json).map_err(|_| DomainError::StorageUnavailable)?;
     draft.id = row.id.clone();
     draft.product_id = row.resolved_product_id.clone();
     Ok(draft)

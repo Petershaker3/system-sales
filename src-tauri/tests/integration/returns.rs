@@ -234,7 +234,8 @@ async fn partial_return_requires_owner_pin_and_restores_intact_stock_at_original
         .expect("shift summary");
     let open = shift_summary.open_shift.expect("open shift");
     assert_eq!(open.totals.cash_sales_minor, 40_000);
-    assert_eq!(open.totals.expected_cash_minor, 140_000);
+    // Seller session: expected cash is owner-only and redacted in the payload.
+    assert_eq!(open.totals.expected_cash_minor, 0);
 }
 
 #[tokio::test]
@@ -657,6 +658,7 @@ async fn historical_wallet_id_without_provenance_cannot_fund_return_or_cancel() 
     approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)).await.expect("approve");
     let err = sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &[SaleReturnLineInput { sale_line_id: line.clone(), quantity: 1, condition: "intact".into() }], "unknown wallet", None).await.expect_err("do not guess refund wallet");
     assert_eq!(err.code(), "SALE_REFUND_SOURCE_UNVERIFIABLE");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await.expect("approve cancel");
     let err = sales::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "unknown wallet").await.expect_err("do not guess cancellation wallet");
     assert_eq!(err.code(), "SALE_REFUND_SOURCE_UNVERIFIABLE");
     let n: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sales WHERE reverses_sale_id=?1").bind(&sale.sale_id).fetch_one(&pool).await.expect("reversals");

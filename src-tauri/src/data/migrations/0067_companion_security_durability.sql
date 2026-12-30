@@ -35,7 +35,7 @@ CREATE TABLE companion_intakes (
     kind                TEXT NOT NULL CHECK (kind IN ('product', 'expense')),
     status              TEXT NOT NULL DEFAULT 'pending'
                         CHECK (status IN ('pending', 'accepted', 'rejected')),
-    payload_json        TEXT NOT NULL,
+    intake_json        TEXT NOT NULL,
     resolved_product_id TEXT NULL,
     received_at         INTEGER NOT NULL,
     decided_at          INTEGER NULL,
