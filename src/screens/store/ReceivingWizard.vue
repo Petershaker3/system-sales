@@ -51,11 +51,12 @@ import {
   LOW_CONFIDENCE,
   matchOcrLines,
   ocrReviewProblem,
+  parseInvoiceOcrDocument,
   patchOcrLine as patchOcrLineValue,
-  parseInvoiceOcrText,
   type OcrLine,
 } from './invoice-ocr';
 import { extractPdfText } from './pdf-text';
+import { pdfNeedsRendering, renderPdfPages } from './pdf-pages';
 import SupplierPicker from './SupplierPicker.vue';
 
 const props = defineProps<{
@@ -318,9 +319,11 @@ function addLine(): void {
 // --- paper invoice photo (ADR-063): OCR draft, reviewed, never auto-posted --
 const ocrOpen = ref(false);
 const ocrImage = ref('');
+const ocrPageImages = ref<string[]>([]);
 const ocrText = ref('');
 const ocrLines = ref<OcrLine[]>([]);
 const ocrNoNumber = ref(false);
+const ocrSupplierName = ref('');
 
 async function onOcrImage(event: Event): Promise<void> {
   const files = [...((event.target as HTMLInputElement).files ?? [])];
@@ -328,10 +331,21 @@ async function onOcrImage(event: Event): Promise<void> {
     if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
       const text = await extractPdfText(file);
       if (text) {
-        ocrText.value = [ocrText.value, text].filter(Boolean).join('\n');
+        ocrText.value = [ocrText.value, text].filter(Boolean).join('\n\f\n');
         readOcrText();
-      } else {
-        error.value = 'الـPDF ده صورة ممسوحة من غير نص — صوّر صفحاته أو الصق نص القراءة.';
+      }
+      if (pdfNeedsRendering(text, ocrLines.value.length)) {
+        // Scanned PDF: render its pages to images for review/OCR instead
+        // of rejecting it. Lines are typed/reviewed beside the pages
+        // until the bundled OCR engine phase reads them.
+        try {
+          ocrPageImages.value = await renderPdfPages(file);
+          error.value = ocrPageImages.value.length > 0
+            ? 'الـPDF ده صورة ممسوحة — صفحاته اتعرضت تحت للمراجعة، اكتب أو الصق سطورها جنبها.'
+            : 'الـPDF ما اتقراش — جرّب تصوير صفحاته.';
+        } catch {
+          error.value = 'الـPDF ما اتعرضش — جرّب تصوير صفحاته أو الصق نص القراءة.';
+        }
       }
     } else {
       const reader = new FileReader();
@@ -342,11 +356,26 @@ async function onOcrImage(event: Event): Promise<void> {
 }
 
 function readOcrText(): void {
+  const doc = parseInvoiceOcrDocument(ocrText.value);
   ocrLines.value = matchOcrLines(
-    parseInvoiceOcrText(ocrText.value),
+    doc.lines,
     products.value.map((p) => ({ id: p.id, name: p.name, barcode: p.barcode ?? null })),
   );
-  error.value = ocrLines.value.length === 0 ? 'مفيش سطور مقروءة — راجع النص أو اكتب السطور يدويًا جنب الصورة.' : '';
+  // Header fields fill only empty boxes; the owner still reviews them,
+  // and picks the merchant himself (a read name is not a merchant id).
+  if (doc.header.documentRef && draft.value.documentRef.trim() === '') {
+    draft.value = { ...draft.value, documentRef: doc.header.documentRef };
+    ocrNoNumber.value = false;
+  }
+  if (doc.header.purchaseDate && draft.value.purchaseDate.trim() === '') {
+    draft.value = { ...draft.value, purchaseDate: doc.header.purchaseDate };
+  }
+  ocrSupplierName.value = doc.header.supplierName ?? '';
+  error.value = doc.header.headerConflict
+    ? 'الصفحات فيها أكتر من رقم فاتورة — راجع إنها فاتورة واحدة قبل الحفظ.'
+    : ocrLines.value.length === 0
+      ? 'مفيش سطور مقروءة — راجع النص أو اكتب السطور يدويًا جنب الصورة.'
+      : '';
 }
 
 function patchOcrLine(key: string, patch: Partial<OcrLine>): void {
@@ -901,6 +930,9 @@ onMounted(async () => {
                 <span class="label">صورة من الكاميرا أو المعرض، أو ملف PDF</span>
                 <input type="file" accept="image/*,application/pdf" multiple data-wiz-ocr-image @change="onOcrImage" />
                 <img v-if="ocrImage" :src="ocrImage" alt="صورة الفاتورة الورقية" class="wiz-ocr-img" />
+                <img v-for="(pageImage, index) in ocrPageImages" :key="index"
+                  :src="pageImage" :alt="`صفحة الفاتورة ${index + 1}`" class="wiz-ocr-img"
+                  data-wiz-ocr-pdf-page />
               </label>
               <label class="field">
                 <span class="label">نص القراءة</span>

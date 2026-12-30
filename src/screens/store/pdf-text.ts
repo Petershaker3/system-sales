@@ -42,5 +42,5 @@ export async function extractPdfText(file: Blob): Promise<string> {
     }
     if (text) pages.push(text);
   }
-  return pages.join('\n');
+  return pages.join('\n\f\n'); // page break: multi-page merge drops repeated headers
 }

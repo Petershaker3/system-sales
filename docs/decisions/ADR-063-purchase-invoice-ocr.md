@@ -66,3 +66,25 @@ one must be manually corrected/reviewed before it can join the invoice.
 - OCR engine wiring (bundled Tesseract) remains the next phase; this
   branch still ships parser + review + confirmation, and real-photo
   accuracy stays unproven.
+
+## Supplier RTL table format (trained on Peter's invoice shape)
+One real supplier format is now a parser fixture with synthetic masked
+data only (no real names/numbers in repo or tests): RTL columns
+م/اسم الصنف/وحدة عدد/الكمية/عبوة/إجمالي/السعر/القيمة, Arabic-Indic
+digits with «,00» decimals, English model codes inside Arabic names,
+two-line wrapped names, header invoice number/date/supplier/customer,
+and page 1/2 with repeated headers. Rows parse in logical RTL or visual
+LTR order; إجمالي is the stock quantity, إجمالي×السعر=القيمة validates
+per line (pack-price derivation when الكمية×سعر العبوة=القيمة), and a
+disagreeing value or wrapped name stays low-confidence/unreviewed.
+Multi-page merge drops repeated headers and repeated rows; a different
+invoice number on a later page is a stated header conflict.
+
+## Scanned PDF path
+A supplier PDF may be a scan (full-page images, no usable text layer —
+verified locally on a real sample: 2 pages, our text extractor read
+nothing). That is never a rejection: PDF.js (Apache-2.0, lazy-loaded
+only on this path, ~330KB + worker chunk) renders up to 10 pages to
+images beside the draft for owner review and the OCR engine phase.
+Text-layer PDFs still parse directly; a garbled text layer that parses
+to zero lines also falls through to rendering.
