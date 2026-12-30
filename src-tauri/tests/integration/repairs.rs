@@ -308,7 +308,7 @@ async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shif
     pin::set_own_pin(&pool, &manager_session, None, OWNER_PIN)
         .await
         .expect("set owner pin");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::WALLET_OPENING_EDIT).with_target("vf").with_amount(1_000_000)), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::WALLET_OPENING_EDIT).with_target("vf").with_amount(1_000_000))
         .await
         .expect("owner approval for the opening balance");
     wallet_service::update_wallet(
@@ -1075,7 +1075,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
         "step-up approval is required before acknowledging legacy parts"
     );
 
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id)), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id))
         .await
         .expect("primary owner approves acting manager");
     sqlx::query(
@@ -1110,7 +1110,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
     assert_eq!(count_after_rollback, 0);
 
     // 3. Valid attestation stores distinct actor_id (acting manager) and approved_by (approving owner).
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id)), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id))
         .await
         .expect("primary owner re-approves acting manager");
     repair_service::acknowledge_legacy_repair_parts_used(
@@ -1187,7 +1187,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
     assert_eq!(after_overview.hardware.net_profit_minor, Some(-50));
 
     // 4. Duplicate acknowledgement is rejected even with fresh owner approval.
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id)), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id))
         .await
         .expect("fresh owner approval for duplicate check");
     assert!(

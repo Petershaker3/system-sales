@@ -164,7 +164,7 @@ async fn discount_above_limit_requires_owner_pin_approval_and_records_approved_b
     .expect_err("6% discount without owner approval must be refused");
     assert_eq!(refused.code(), "OWNER_APPROVAL_REQUIRED");
 
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_DISCOUNT).with_amount(600)), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_DISCOUNT).with_amount(600))
         .await
         .expect("owner grants PIN approval");
 
@@ -312,7 +312,7 @@ async fn invalid_discounts_are_refused_and_cancelling_copies_discounts_to_revers
     auth::login(&pool, tokens.as_ref(), manager_uid, PASSWORD)
         .await
         .expect("login manager");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id))
         .await
         .expect("grant cancel approval");
 

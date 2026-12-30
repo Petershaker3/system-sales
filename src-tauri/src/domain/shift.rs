@@ -340,6 +340,12 @@ pub struct ShiftTotals {
     pub net_profit_minor: i64,
 }
 
+/// Seller cash-out cap in piastres (1000 EGP): a drawer expense or used-phone
+/// payout above this needs an owner PIN approval bound to the amount, and an
+/// owner draw always does for a non-manager (security review §9). A constant,
+/// not a setting, because appearance settings are readable before login.
+pub const SELLER_CASH_OUT_CAP_MINOR: i64 = 100_000;
+
 impl ShiftTotals {
     /// Compute expected cash in drawer and gross/net profit from the shift's raw totals.
     #[allow(clippy::too_many_arguments)]

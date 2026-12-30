@@ -189,7 +189,7 @@ async fn historical_tickets_upgrade_with_identical_money() {
     .expect("before snapshot");
     pool.close().await;
 
-    let upgraded = db::open(&path).await.expect("upgrade through 0068 (0067 reserved for the companion branch)");
+    let upgraded = db::open(&path).await.expect("upgrade through 0068");
     let after: Vec<(String, i64, i64, i64, i64, String, String, String)> = sqlx::query_as(
         "SELECT id, estimated_price_minor, final_price_minor, parts_cost_minor,
                 deposit_minor, status, part_name, due_label
@@ -225,7 +225,7 @@ async fn historical_tickets_upgrade_with_identical_money() {
         .fetch_all(&upgraded)
         .await
         .expect("ledger");
-    assert_eq!(ledger, (1..=66).chain([68]).collect::<Vec<i64>>());
+    assert_eq!(ledger, (1..=68).collect::<Vec<i64>>());
 }
 
 #[tokio::test]

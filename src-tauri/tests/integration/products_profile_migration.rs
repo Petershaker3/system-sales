@@ -160,8 +160,8 @@ async fn all_migrations_apply_in_order_on_a_fresh_database() {
 
     assert_eq!(
         versions,
-        (1..=66).chain([68]).collect::<Vec<i64>>(),
-        "every migration must be recorded in order, with 0068 (approval operation binding) last and 0067 reserved"
+        (1..=68).collect::<Vec<i64>>(),
+        "every migration must be recorded in order, with 0068 (approval operation binding) last"
     );
 }
 

@@ -487,7 +487,7 @@ async fn populated_v38_upgrades_without_inventing_refund_allocations() {
         .execute(&pool).await.expect("legacy wallet assignment");
     pool.close().await;
     let upgraded = db::open(&path).await.expect("SQLx upgrade through v58");
-    assert_eq!(ledger(&upgraded).await.last().copied(), Some(66));
+    assert_eq!(ledger(&upgraded).await.last().copied(), Some(68));
     let payments: i64 = sqlx::query_scalar("SELECT SUM(amount_minor) FROM sale_payments WHERE id IN ('original','refund')").fetch_one(&upgraded).await.expect("payments preserved");
     assert_eq!(payments, 1300);
     let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM refund_payment_allocations").fetch_one(&upgraded).await.expect("links");
@@ -592,7 +592,7 @@ async fn populated_review_upgrade_preserves_evidence_and_original_payment() {
     let undated: (Option<i64>, Option<String>) = sqlx::query_as("SELECT cancelled_at, cancelled_parts_status FROM repairs WHERE id='cancelled-without-audit'")
         .fetch_one(&upgraded).await.expect("cancellation without evidence remains undated");
     assert_eq!(undated, (None, None));
-    assert_eq!(ledger(&upgraded).await.last().copied(), Some(66));
+    assert_eq!(ledger(&upgraded).await.last().copied(), Some(68));
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&upgraded).await.expect("integrity");
     assert_eq!(integrity, "ok");
     let foreign_keys: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
