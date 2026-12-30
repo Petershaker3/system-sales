@@ -20,7 +20,7 @@ use mobile_shop_system_lib::domain::catalog::{
 use mobile_shop_system_lib::domain::identity::{
     group_recovery_code, is_locked, normalize_recovery_code, password_is_acceptable,
     register_failure, register_success,
-    Assurance,
+    ApprovalOperation, Assurance,
     CredentialVerifier, DomainError, LockoutState, OwnerApproval, Permission, Role, Sensitivity,
     Session, SessionFacts, SessionToken, Timestamp, UserId, ABSOLUTE_LIFETIME_MS,
     IDLE_TIMEOUT_MS, LOCKOUT_MS, MAX_FAILED_ATTEMPTS, MIN_PASSWORD_LEN, OWNER_APPROVAL_TTL_MS,
@@ -1572,7 +1572,7 @@ fn routine_work_never_asks_for_an_approval() {
 fn routine_work_does_not_claim_a_waiting_approval() {
     // Claiming it would make the service spend it on a sale.
     let approval = OwnerApproval::granted(UserId::generate(), at(0));
-    let session = session_with(Assurance::Normal, Some(approval));
+    let session = session_with(Assurance::Normal, Some(approval.clone()));
     assert_eq!(
         session.require_sensitivity(Sensitivity::Routine, at(0)),
         Ok(None)
@@ -1594,29 +1594,25 @@ fn sensitive_work_without_an_approval_asks_for_the_owner() {
 #[test]
 fn a_fresh_approval_is_handed_to_the_operation_that_will_spend_it() {
     let owner = UserId::generate();
-    let approval = OwnerApproval::granted(owner, at(0));
-    let session = session_with(Assurance::Normal, Some(approval));
+    let operation = ApprovalOperation::new("sale_cancel").with_target("sale-1");
+    let approval = OwnerApproval::granted_for(owner, at(0), operation.clone());
+    let session = session_with(Assurance::Normal, Some(approval.clone()));
     let granted = session
-        .require_sensitivity(Sensitivity::Sensitive, at(1))
+        .require_sensitivity_for(&operation, at(1))
         .expect("a one-minute-old approval is fresh");
-    assert_eq!(granted, Some(approval));
+    assert_eq!(granted, Some(approval.clone()));
     assert_eq!(granted.map(|spent| spent.approved_by()), Some(owner));
 }
 
 #[test]
 fn an_open_shop_carries_its_own_approval_for_sensitive_work() {
-    // `ADR-039`: the owner-PIN approval protects the shop from a seller at an
-    // unattended till. A shop with no account has no seller and no PIN, so the
-    // approval is the session itself, and the audit names the open row on both
-    // sides — which is the truth rather than a gap.
+    // Security review §1: routine selling stays free in open mode, but
+    // sensitive work never auto-approves — the first such operation asks
+    // for the owner account/PIN to be created instead.
     let session = open_mode_session();
-    let granted = session
-        .require_sensitivity(Sensitivity::Sensitive, at(0))
-        .expect("a shop with no account is not kept from its own stock");
     assert_eq!(
-        granted.map(|approval| approval.approved_by()),
-        Some(session.user_id()),
-        "the approver of an open shop is the open row itself"
+        session.require_sensitivity(Sensitivity::Sensitive, at(0)),
+        Err(DomainError::OwnerAccountSetupRequired)
     );
 }
 
@@ -1683,21 +1679,22 @@ fn an_approval_is_fresh_inside_the_window_and_stale_at_the_boundary() {
 
 #[test]
 fn a_session_refuses_an_approval_exactly_at_the_window() {
-    let approval = OwnerApproval::granted(UserId::generate(), at(0));
-    let session = session_with(Assurance::Normal, Some(approval));
+    let operation = ApprovalOperation::new("sale_cancel").with_target("sale-1");
+    let approval = OwnerApproval::granted_for(UserId::generate(), at(0), operation.clone());
+    let session = session_with(Assurance::Normal, Some(approval.clone()));
     assert_eq!(
-        session.require_sensitivity(
-            Sensitivity::Sensitive,
+        session.require_sensitivity_for(
+            &operation,
             at(0).plus_millis(OWNER_APPROVAL_TTL_MS)
         ),
         Err(DomainError::OwnerApprovalRequired)
     );
     assert_eq!(
-        session.require_sensitivity(
-            Sensitivity::Sensitive,
+        session.require_sensitivity_for(
+            &operation,
             at(0).plus_millis(OWNER_APPROVAL_TTL_MS - 1)
         ),
-        Ok(Some(approval))
+        Ok(Some(approval.clone()))
     );
 }
 
@@ -1708,7 +1705,7 @@ fn an_approval_stamped_in_the_future_is_not_fresh() {
     // one more PIN entry.
     let approval = OwnerApproval::granted(UserId::generate(), at(10));
     assert!(!approval.is_fresh(at(9), OWNER_APPROVAL_TTL_MS));
-    let session = session_with(Assurance::Normal, Some(approval));
+    let session = session_with(Assurance::Normal, Some(approval.clone()));
     assert_eq!(
         session.require_sensitivity(Sensitivity::Sensitive, at(9)),
         Err(DomainError::OwnerApprovalRequired)
@@ -1738,7 +1735,7 @@ fn owner_approvals_compare_by_approver_and_moment() {
 fn a_session_carries_its_approval_through_open_unchanged() {
     let approval = OwnerApproval::granted(UserId::generate(), at(0));
     assert_eq!(
-        session_with(Assurance::Normal, Some(approval)).owner_approval(),
+        session_with(Assurance::Normal, Some(approval.clone())).owner_approval(),
         Some(approval)
     );
     assert_eq!(session_with(Assurance::Normal, None).owner_approval(), None);

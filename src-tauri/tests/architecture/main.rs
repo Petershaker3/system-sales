@@ -4382,7 +4382,7 @@ const REPAIR_DOMAIN: &str = include_str!("../../src/domain/repair.rs");
 #[test]
 fn undoing_a_repair_reverses_its_money_and_is_reachable_from_the_card() {
     assert!(
-        REPAIR_SERVICE.contains("require_sensitivity(Sensitivity::Sensitive, now)?"),
+        REPAIR_SERVICE.contains("require_sensitivity_for("),
         "giving money back is sensitive work: it needs the owner's PIN (`ADR-017`, `ADR-046`)"
     );
     assert!(
