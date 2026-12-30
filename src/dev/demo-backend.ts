@@ -6894,8 +6894,14 @@ const handlers: Record<string, (args: Args) => unknown> = {
     return repairTicketDto(rep, u.role === 'manager');
   },
   companion_overview: () => {
-    requireUser();
-    return demoCompanionStatusDto();
+    const user = requireUser();
+    const dto = demoCompanionStatusDto();
+    // Mirror the real backend: pairing codes/payloads and pending intakes
+    // are owner-only; a seller's payload carries none of them.
+    if (user.role !== 'manager') {
+      return { ...dto, pairCode: '', pairPayload: '', pairCodeExpiresAt: null, remoteCode: '', remotePayload: '', pendingIntakes: [] };
+    }
+    return dto;
   },
   pair_companion_device: (args) => {
     requireManager();

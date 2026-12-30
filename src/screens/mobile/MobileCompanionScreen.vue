@@ -698,7 +698,7 @@ onUnmounted(() => {
             عنوان الكمبيوتر:
             <bdi dir="ltr" class="mono" data-companion-host-address>{{ hostIp }}:{{ port }}</bdi>
           </span>
-          <span class="muted" data-companion-payload>
+          <span class="muted payload-line" data-companion-payload>
             <bdi dir="ltr" class="mono">{{ companion?.pairPayload ?? '' }}</bdi>
           </span>
           <span class="muted">
@@ -1365,4 +1365,7 @@ onUnmounted(() => {
   background: var(--bg);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
 }
+/* The payload embeds the Arabic shop name; isolate the whole line LTR so it
+   reads in wire order instead of splitting around the name. */
+.payload-line { direction: ltr; unicode-bidi: isolate; text-align: left; }
 </style>
