@@ -128,6 +128,11 @@ pub mod approval_kind {
     pub const REPAIR_DELIVER: &str = "repair_deliver";
     pub const REPAIR_UPDATE: &str = "repair_update";
     pub const REPAIR_CANCEL_REFUND: &str = "repair_cancel_refund";
+    /// Designating a handset as a biometric approver (`0071`). PIN-only by
+    /// construction: it is in `ALL` (so a PIN approval can bind to it) but
+    /// deliberately has no `approval_description`, so a biometric request
+    /// can never be opened for it — a phone cannot designate itself.
+    pub const DEVICE_APPROVER_DESIGNATE: &str = "device_approver_designate";
 
     pub const ALL: &[&str] = &[
         SALE_DISCOUNT, SALE_CANCEL, SALE_RETURN, SALE_EXCHANGE,
@@ -137,9 +142,37 @@ pub mod approval_kind {
         REPAIR_PART_DISPOSITION, REPAIR_LEGACY_PARTS_ACK, REPAIR_HISTORICAL_COST,
         REPAIR_MANUAL_CANCELLATION_DATE, REPAIR_STATUS, REPAIR_PART_LINES_CONFIRM,
         REPAIR_DELIVER, REPAIR_UPDATE, REPAIR_CANCEL_REFUND,
+        DEVICE_APPROVER_DESIGNATE,
     ];
 
     pub fn is_known(kind: &str) -> bool { ALL.contains(&kind) }
+}
+
+/// How an owner approval was granted (`0070`): the PIN typed on the till,
+/// or the owner's fingerprint/face on a designated paired phone. The PIN is
+/// the permanent fallback — biometric approval never replaces it, and the
+/// system never depends on the phone being present.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ApprovalMethod {
+    Pin,
+    Biometric,
+}
+
+impl ApprovalMethod {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ApprovalMethod::Pin => "pin",
+            ApprovalMethod::Biometric => "biometric",
+        }
+    }
+
+    pub fn parse(raw: Option<&str>) -> ApprovalMethod {
+        match raw {
+            Some("biometric") => ApprovalMethod::Biometric,
+            // Rows written before `0070` carry NULL: they were PIN approvals.
+            _ => ApprovalMethod::Pin,
+        }
+    }
 }
 
 /// An owner approval waiting on a session: who approved, when, and for what.
@@ -148,6 +181,8 @@ pub struct OwnerApproval {
     approved_by: UserId,
     approved_at: Timestamp,
     operation: Option<ApprovalOperation>,
+    method: ApprovalMethod,
+    device_name: Option<String>,
 }
 
 impl OwnerApproval {
@@ -155,7 +190,13 @@ impl OwnerApproval {
     /// `0068` reads back this way; it can no longer spend on anything, because
     /// every sensitive operation now declares what it expects.
     pub fn granted(approved_by: UserId, approved_at: Timestamp) -> Self {
-        Self { approved_by, approved_at, operation: None }
+        Self {
+            approved_by,
+            approved_at,
+            operation: None,
+            method: ApprovalMethod::Pin,
+            device_name: None,
+        }
     }
 
     pub fn granted_for(
@@ -163,7 +204,52 @@ impl OwnerApproval {
         approved_at: Timestamp,
         operation: ApprovalOperation,
     ) -> Self {
-        Self { approved_by, approved_at, operation: Some(operation) }
+        Self {
+            approved_by,
+            approved_at,
+            operation: Some(operation),
+            method: ApprovalMethod::Pin,
+            device_name: None,
+        }
+    }
+
+    /// Granted by fingerprint/face on the owner's designated phone (`0070`).
+    /// `approved_by` is the manager account that phone was designated for —
+    /// the same approver a PIN approval would name, so spending, freshness
+    /// and the audit trail treat the two methods identically.
+    pub fn granted_biometric(
+        approved_by: UserId,
+        approved_at: Timestamp,
+        operation: ApprovalOperation,
+        device_name: String,
+    ) -> Self {
+        Self {
+            approved_by,
+            approved_at,
+            operation: Some(operation),
+            method: ApprovalMethod::Biometric,
+            device_name: Some(device_name),
+        }
+    }
+
+    /// Read back from a session row, method and handset included.
+    pub fn from_row(
+        approved_by: UserId,
+        approved_at: Timestamp,
+        operation: Option<ApprovalOperation>,
+        method: ApprovalMethod,
+        device_name: Option<String>,
+    ) -> Self {
+        Self { approved_by, approved_at, operation, method, device_name }
+    }
+
+    pub fn method(&self) -> ApprovalMethod {
+        self.method
+    }
+
+    /// The handset a biometric approval came from; `None` for a PIN.
+    pub fn device_name(&self) -> Option<&str> {
+        self.device_name.as_deref()
     }
 
     pub fn operation(&self) -> Option<&ApprovalOperation> {

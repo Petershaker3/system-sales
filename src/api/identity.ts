@@ -46,7 +46,11 @@ export type ApprovalOperationKind =
   | 'repair_part_lines_confirm'
   | 'repair_deliver'
   | 'repair_update'
-  | 'repair_cancel_refund';
+  | 'repair_cancel_refund'
+  // Designating a handset as a biometric approver (`0071`): PIN-only —
+  // Rust opens no biometric request for this kind, so a phone can never
+  // designate itself.
+  | 'device_approver_designate';
 
 export interface ApprovalOperation {
   readonly kind: ApprovalOperationKind;

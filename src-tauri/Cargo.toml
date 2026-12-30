@@ -23,6 +23,10 @@ tauri = { version = "=2.12.0", features = [] }
 # Native file/folder pickers for backup save/restore (owner chooses the
 # place in the OS explorer). Pinned exactly like every dependency.
 tauri-plugin-dialog = "=2.8.4"
+# In-repo plugin: native Android BiometricPrompt for owner approval
+# (`0070`, `ADR-062`). Local path, no new registry dependency; its only
+# Android library is androidx.biometric, declared in its build.gradle.kts.
+tauri-plugin-biometric-approval = { path = "plugins/biometric-approval" }
 
 # Persistence lives under src-tauri/src/data/repositories/ and is the ONLY
 # place SQLx may appear. src-tauri/src/domain/ must not depend on it.
@@ -94,6 +98,16 @@ chacha20poly1305 = { version = "=0.11.0", default-features = false, features = [
 # Bounds the lifetime of derived keys and raw password bytes. The whole point of
 # a KDF is that the key does not linger in memory after use.
 zeroize = "=1.9.0"
+
+# EC P-256 verification for the biometric approver key (`0071`, `ADR-062`):
+# the phone's Android Keystore private key signs an approval only after a
+# fresh strong-biometric prompt; the PC verifies with the registered public
+# key. Pure Rust (RustCrypto, Apache-2.0 OR MIT), no OpenSSL for the Android
+# cross-build. Default features off: ECDSA + SPKI parsing only, no PEM/JWK.
+p256 = { version = "=0.13.2", default-features = false, features = ["ecdsa", "pkcs8", "std"] }
+# Base64 for the SPKI public key and the DER signature on the LAN wire
+# (`0071`). Already in the tree transitively; pinned exactly like the rest.
+base64 = "=0.22.1"
 
 # Target-gated so each build links only its own native backend. Neither pulls
 # OpenSSL, which matters because the Android cross-build is already fragile.

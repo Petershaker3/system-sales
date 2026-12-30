@@ -10,10 +10,16 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 
 import * as api from '../api/identity';
+import {
+  biometricApprovalStatus,
+  cancelBiometricApproval,
+  requestBiometricApproval,
+} from '../api/companion';
 import * as lifecycle from '../api/lifecycle';
 import { asCommandError, describeError, ErrorCode } from '../api/errors';
 import type { ApprovalOperation, UserSummary } from '../api/identity';
-import { toLatinDigits } from '../ui/format';
+import { num, toLatinDigits } from '../ui/format';
+import Icon from '../ui/Icon.vue';
 import Modal from '../ui/Modal.vue';
 import PinPad from '../ui/PinPad.vue';
 import { toast } from '../ui/toast';
@@ -39,6 +45,92 @@ const error = ref('');
 const busy = ref(false);
 const pad = ref<InstanceType<typeof PinPad> | null>(null);
 
+// --- biometric approval from the owner's phone (`0070`) --------------------
+// The request goes to the handset(s) the owner marked as approvers; the
+// fingerprint/face check happens there and the signed decision stamps
+// this session, bound to this exact operation. The PIN pad below never
+// leaves the screen while waiting: the phone is a convenience, never a
+// dependency, and typing the PIN cancels the phone request.
+type BiometricState = 'none' | 'waiting' | 'rejected' | 'expired';
+const biometricState = ref<BiometricState>('none');
+const biometricRequestId = ref<string | null>(null);
+const biometricDevices = ref<readonly string[]>([]);
+const biometricExpiresAt = ref(0);
+const biometricSecondsLeft = ref(0);
+let biometricTimer: ReturnType<typeof setInterval> | undefined;
+
+function stopBiometricTimer(): void {
+  if (biometricTimer !== undefined) clearInterval(biometricTimer);
+  biometricTimer = undefined;
+}
+
+async function openBiometricRequest(): Promise<void> {
+  try {
+    const opened = await requestBiometricApproval(props.operation);
+    if (!opened.available || opened.requestId === null || opened.expiresAt === null) {
+      biometricState.value = 'none';
+      return;
+    }
+    biometricRequestId.value = opened.requestId;
+    biometricDevices.value = opened.deviceNames;
+    biometricExpiresAt.value = opened.expiresAt;
+    biometricState.value = 'waiting';
+    stopBiometricTimer();
+    biometricTimer = setInterval(() => void pollBiometric(), 1200);
+    void pollBiometric();
+  } catch {
+    // No approver phone, no session, no LAN: the PIN prompt stands alone.
+    biometricState.value = 'none';
+  }
+}
+
+async function pollBiometric(): Promise<void> {
+  const requestId = biometricRequestId.value;
+  if (requestId === null || biometricState.value !== 'waiting') return;
+  biometricSecondsLeft.value = Math.max(
+    0,
+    Math.ceil((biometricExpiresAt.value - Date.now()) / 1000),
+  );
+  try {
+    const status = await biometricApprovalStatus(requestId);
+    if (status.status === 'approved') {
+      stopBiometricTimer();
+      emit('approved');
+    } else if (status.status === 'rejected') {
+      stopBiometricTimer();
+      biometricState.value = 'rejected';
+    } else if (status.status === 'expired' || status.status === 'cancelled') {
+      stopBiometricTimer();
+      biometricState.value = 'expired';
+    }
+  } catch {
+    // A failed poll proves nothing; the countdown and the PIN remain.
+    if (biometricSecondsLeft.value <= 0) {
+      stopBiometricTimer();
+      biometricState.value = 'expired';
+    }
+  }
+}
+
+/** Back out of the phone request; the PIN pad is already on screen. */
+async function cancelBiometric(): Promise<void> {
+  const requestId = biometricRequestId.value;
+  stopBiometricTimer();
+  biometricState.value = 'none';
+  biometricRequestId.value = null;
+  if (requestId !== null) {
+    await cancelBiometricApproval(requestId).catch(() => undefined);
+  }
+}
+
+// Demo only: simulate the owner's phone answering, so the waiting state
+// can be seen without a handset. Labelled as a simulation wherever shown.
+async function demoBiometricDecision(decision: 'approved' | 'rejected'): Promise<void> {
+  const { invoke } = await import('@tauri-apps/api/core');
+  await invoke('demo_biometric_decision', { decision }).catch(() => undefined);
+  void pollBiometric();
+}
+
 function choose(user: UserSummary): void {
   chosen.value = user;
   error.value = '';
@@ -52,6 +144,9 @@ async function submit(pin: string): Promise<void> {
   error.value = '';
   try {
     await api.approveWithOwnerPin(approver.id, pin, props.operation);
+    // PIN won: the phone request is moot. (Cancelling only on success
+    // leaves the phone able to answer after a mistyped PIN.)
+    await cancelBiometric();
     emit('approved');
   } catch (err) {
     // This is an approval, not a sign-in: a wrong PIN is said as one.
@@ -163,8 +258,16 @@ onMounted(async () => {
   } finally {
     loaded.value = true;
   }
+  void openBiometricRequest();
 });
-onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true));
+onBeforeUnmount(() => {
+  window.removeEventListener('keydown', onKey, true);
+  stopBiometricTimer();
+  const requestId = biometricRequestId.value;
+  if (requestId !== null && biometricState.value === 'waiting') {
+    void cancelBiometricApproval(requestId).catch(() => undefined);
+  }
+});
 </script>
 
 <template>
@@ -213,6 +316,57 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true));
       <p v-else-if="!loaded" class="muted">لحظة واحدة…</p>
 
       <template v-else-if="chosen">
+        <section
+          v-if="biometricState === 'waiting'"
+          class="biometric-wait"
+          data-biometric-waiting
+          aria-live="polite"
+        >
+          <span class="t-ico biometric-ico"><Icon name="fingerprint" /></span>
+          <div class="biometric-text">
+            <b>مستني موافقة المالك من الموبايل</b>
+            <small>
+              طلب الموافقة راح لـ«{{ biometricDevices.join('» و«') }}» — البصمة أو
+              الوش هناك، ومش لازم تكتب الـ <bdi dir="auto">PIN</bdi> قدام حد.
+              فاضل {{ num(biometricSecondsLeft) }} ثانية.
+            </small>
+          </div>
+          <button
+            type="button"
+            class="btn sm ghost"
+            data-biometric-cancel
+            @click="cancelBiometric"
+          >
+            إلغاء الطلب
+          </button>
+          <div v-if="demo" class="biometric-demo" data-biometric-demo>
+            <span class="tag warn">تجربة</span>
+            <button type="button" class="btn sm" data-biometric-demo-approve @click="demoBiometricDecision('approved')">
+              محاكاة: وافق من الموبايل
+            </button>
+            <button type="button" class="btn sm ghost" data-biometric-demo-reject @click="demoBiometricDecision('rejected')">
+              محاكاة: رفض
+            </button>
+          </div>
+        </section>
+        <section
+          v-else-if="biometricState === 'rejected' || biometricState === 'expired'"
+          class="biometric-wait"
+          data-biometric-ended
+          aria-live="polite"
+        >
+          <span class="t-ico biometric-ico"><Icon name="fingerprint" /></span>
+          <div class="biometric-text">
+            <b>{{ biometricState === 'rejected' ? 'المالك رفض من الموبايل' : 'طلب الموافقة انتهى' }}</b>
+            <small>العملية ما اتنفذتش. ابعت طلب جديد للموبايل، أو وافق بالـ <bdi dir="auto">PIN</bdi> تحت.</small>
+          </div>
+          <button type="button" class="btn sm" data-biometric-resend @click="openBiometricRequest">
+            ابعت طلب جديد
+          </button>
+        </section>
+        <div v-if="biometricState !== 'none'" class="biometric-or" aria-hidden="true">
+          <span>أو اكتب الـ <bdi dir="auto">PIN</bdi></span>
+        </div>
         <div v-if="approvers.length > 1" class="chips approvers" role="radiogroup" aria-label="مين هيوافق">
           <button
             v-for="user in approvers"
@@ -262,6 +416,42 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true));
 
 <style scoped>
 .approve { text-align: center; }
+.biometric-wait {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  text-align: start;
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  padding: 12px;
+  margin-bottom: 12px;
+  background: var(--surface-2);
+}
+.biometric-ico { flex: none; }
+.biometric-text { flex: 1 1 180px; min-width: 0; display: grid; gap: 2px; }
+.biometric-text small { color: var(--muted); line-height: 1.6; }
+.biometric-demo {
+  flex: 1 1 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.biometric-or {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--muted);
+  margin: 4px 0 12px;
+  font-size: 0.9em;
+}
+.biometric-or::before,
+.biometric-or::after {
+  content: '';
+  flex: 1;
+  border-top: 1px solid var(--border-strong);
+}
 .setup-form { text-align: start; }
 .approvers { justify-content: center; margin-bottom: 12px; }
 .approver { justify-content: center; text-align: start; }

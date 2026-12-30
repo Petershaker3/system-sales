@@ -839,6 +839,10 @@ mod repairs;
 // pairing payload, and POS / receiving scan queue.
 mod companion;
 
+// `0070`/`ADR-062`: biometric owner approval from a designated phone —
+// signed decisions, replay/tamper/expiry refusal, PIN fallback.
+mod biometric_approval;
+
 // `ADR-039`: the shop runs from the first launch on the open owner row, and the
 // account is claimed afterwards from الإعدادات.
 mod open_mode;

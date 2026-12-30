@@ -76,3 +76,74 @@ test('a different kind never spends, even with the same target', () => {
     'OWNER_APPROVAL_REQUIRED',
   );
 });
+
+// Biometric approval simulation (`0070`): the demo has no handset, so the
+// labelled simulation answers the request. Same binding rules as Rust;
+// no signature exists here and none is claimed.
+test('demo biometric approval binds to the exact operation and spends once', () => {
+  login('u-youssef');
+  const opened = invoke('request_biometric_approval', {
+    operation: { kind: 'drawer_expense', amountMinor: 150_000 },
+  }) as { available: boolean; deviceNames: string[] };
+  assert.equal(opened.available, true);
+  assert.deepEqual(opened.deviceNames, ['موبايل بيتر']);
+  const pending = invoke('companion_poll_biometric_approval') as {
+    description: string;
+    amountMinor: number;
+  };
+  assert.equal(pending.description, 'مصروف من الدرج');
+  assert.equal(pending.amountMinor, 150_000);
+  invoke('demo_biometric_decision', { decision: 'approved' });
+  // Wrong amount does not spend it; the exact amount does, once.
+  assert.equal(
+    codeOf(() => invoke('record_expense', { category: 'نقل', amountMinor: 200_000 })),
+    'OWNER_APPROVAL_REQUIRED',
+  );
+  assert.equal(
+    codeOf(() => invoke('record_expense', { category: 'نقل', amountMinor: 150_000 })),
+    'NO_ERROR',
+  );
+  assert.equal(
+    codeOf(() => invoke('record_expense', { category: 'نقل', amountMinor: 150_000 })),
+    'OWNER_APPROVAL_REQUIRED',
+  );
+});
+
+test('demo biometric rejection spends nothing; PIN still approves', () => {
+  login('u-youssef');
+  invoke('request_biometric_approval', {
+    operation: { kind: 'drawer_expense', amountMinor: 150_000 },
+  });
+  invoke('demo_biometric_decision', { decision: 'rejected' });
+  assert.equal(
+    codeOf(() => invoke('record_expense', { category: 'نقل', amountMinor: 150_000 })),
+    'OWNER_APPROVAL_REQUIRED',
+  );
+  approve({ kind: 'drawer_expense', amountMinor: 150_000 });
+  assert.equal(
+    codeOf(() => invoke('record_expense', { category: 'نقل', amountMinor: 150_000 })),
+    'NO_ERROR',
+  );
+});
+
+test('demo with no designated approver is PIN-only, not an error', () => {
+  login('u-peter');
+  invoke('set_companion_device_approver', { deviceId: 'dev-owner-1', enabled: false });
+  try {
+    const opened = invoke('request_biometric_approval', {
+      operation: { kind: 'owner_draw', amountMinor: 50_000 },
+    }) as { available: boolean };
+    assert.equal(opened.available, false);
+  } finally {
+    // Designation is PIN-only (`0071`): without a fresh PIN approval
+    // bound to this handset it is refused, with one it spends once.
+    assert.equal(
+      codeOf(() =>
+        invoke('set_companion_device_approver', { deviceId: 'dev-owner-1', enabled: true }),
+      ),
+      'OWNER_APPROVAL_REQUIRED',
+    );
+    approve({ kind: 'device_approver_designate', target: 'dev-owner-1' });
+    invoke('set_companion_device_approver', { deviceId: 'dev-owner-1', enabled: true });
+  }
+});

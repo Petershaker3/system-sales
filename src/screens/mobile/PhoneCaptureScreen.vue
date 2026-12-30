@@ -14,13 +14,22 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import {
   companionClearOutbox,
   companionConnectHost,
+  companionDecideBiometricApproval,
   companionOverview,
+  companionPollBiometricApproval,
+  companionRegisterApproverKey,
   companionProbeHost,
   companionPushCaptures,
   companionSaveCapture,
   type CompanionIntakeDraft,
   type CompanionStatus,
+  type PendingApprovalForPhone,
 } from '../../api/companion';
+import {
+  biometricApprovalChallenge,
+  ensureApproverKey,
+  signBiometricChallenge,
+} from '../../api/biometric';
 import { describeError } from '../../api/errors';
 import type { Session } from '../../api/identity';
 import { posCatalog, type PosProduct } from '../../api/pos';
@@ -205,6 +214,138 @@ const expenseDraftError = computed<string | null>(() =>
 const expenseProblem = computed<string | null>(() =>
   expenseTouched.value ? expenseDraftError.value : null,
 );
+
+// --- biometric owner approval (`0070` + `0071`) ------------------------------
+// Only a handset the owner designated as an approver is ever shown a
+// request: the computer answers `null` to every other phone, seller's
+// included. Approving signs the canonical challenge with the Keystore
+// approver key inside the native strong-biometric prompt — the signature
+// cannot exist without the owner's finger/face, and this screen only
+// carries it to the computer. Rejecting needs no biometric: it is the
+// safe direction, and the PIN on the PC remains.
+const demo = import.meta.env.VITE_DEMO === '1';
+const pendingApproval = ref<PendingApprovalForPhone | null>(null);
+const approvalBusy = ref(false);
+const approvalSecondsLeft = computed(() =>
+  pendingApproval.value === null
+    ? 0
+    : Math.max(0, Math.ceil((pendingApproval.value.expiresAt - nowMs.value) / 1000)),
+);
+
+// «تفعيل مفتاح البصمة»: make (or remake) this phone's Keystore approver
+// key and register its public half with the computer. Registration alone
+// approves nothing — the owner then designates this handset in the PC
+// settings, with the PIN.
+const approverKeyBusy = ref(false);
+const approverKeyFingerprint = ref('');
+
+async function activateApproverKey(): Promise<void> {
+  if (approverKeyBusy.value) return;
+  approverKeyBusy.value = true;
+  try {
+    const ensured = await ensureApproverKey();
+    if (ensured.status === 'unavailable') {
+      toast('الموبايل ده ما فيهوش بصمة أو وش قوي متسجل — الموافقة هتفضل بالـ PIN على الكمبيوتر', 'err');
+      return;
+    }
+    if (ensured.status !== 'ready') {
+      toast('مفتاح البصمة ما اتعملش — جرّب تاني', 'err');
+      return;
+    }
+    const fingerprint = await companionRegisterApproverKey(ensured.key.publicKey);
+    approverKeyFingerprint.value = fingerprint;
+    toast(
+      ensured.key.changed
+        ? 'اتعمل مفتاح بصمة جديد واتسجّل على الكمبيوتر — الاعتماد القديم اتلغى، والمالك يعتمد الموبايل من جديد بالـ PIN من إعدادات الكمبيوتر'
+        : 'اتسجّل مفتاح البصمة على الكمبيوتر — المالك يعتمد الموبايل ده من إعدادات الكمبيوتر بالـ PIN عشان توصله طلبات الموافقة',
+      'ok',
+    );
+  } catch (error) {
+    toast(describeError(error), 'err');
+  } finally {
+    approverKeyBusy.value = false;
+  }
+}
+
+async function pollApproval(): Promise<void> {
+  if (approvalBusy.value) return;
+  try {
+    pendingApproval.value = await companionPollBiometricApproval();
+  } catch {
+    // Computer unreachable: no card, no noise — capture keeps working.
+    pendingApproval.value = null;
+  }
+}
+
+async function approveWithBiometric(): Promise<void> {
+  const request = pendingApproval.value;
+  if (request === null || approvalBusy.value) return;
+  approvalBusy.value = true;
+  try {
+    const outcome = await signBiometricChallenge({
+      title: request.description,
+      subtitle:
+        request.amountMinor === null
+          ? 'وافق ببصمتك أو وشك عشان العملية تكمل على الكمبيوتر'
+          : `المبلغ ${money(request.amountMinor)} — وافق ببصمتك أو وشك`,
+      challenge: biometricApprovalChallenge({
+        requestId: request.requestId,
+        decision: 'approved',
+        operationHash: request.operationHash,
+        deviceId: request.deviceId,
+      }),
+    });
+    if (outcome.status === 'cancelled') {
+      toast('اتلغت الموافقة — الطلب لسه مستني، أو وافق بالـ PIN على الكمبيوتر', 'info');
+      return;
+    }
+    if (outcome.status === 'unavailable') {
+      toast('الموبايل ده ما فيهوش بصمة أو وش قوي متسجل — وافق بالـ PIN على الكمبيوتر', 'err');
+      return;
+    }
+    if (outcome.status === 'key-invalidated') {
+      toast('مفتاح البصمة اتلغى عشان اتسجلت بصمة جديدة على الموبايل — فعّل «مفتاح البصمة» من تحت، والمالك يعتمد الموبايل من جديد بالـ PIN. دلوقتي وافق بالـ PIN على الكمبيوتر', 'err');
+      return;
+    }
+    if (outcome.status !== 'signed') {
+      toast('البصمة ما اتعرفتش — جرّب تاني أو وافق بالـ PIN على الكمبيوتر', 'err');
+      return;
+    }
+    await companionDecideBiometricApproval({
+      requestId: request.requestId,
+      decision: 'approved',
+      operationHash: request.operationHash,
+      biometricSignature: outcome.signature,
+    });
+    pendingApproval.value = null;
+    toast('اتسجلت موافقتك — العملية هتكمل على الكمبيوتر', 'ok');
+  } catch (error) {
+    toast(describeError(error), 'err');
+    void pollApproval();
+  } finally {
+    approvalBusy.value = false;
+  }
+}
+
+async function rejectApproval(): Promise<void> {
+  const request = pendingApproval.value;
+  if (request === null || approvalBusy.value) return;
+  approvalBusy.value = true;
+  try {
+    await companionDecideBiometricApproval({
+      requestId: request.requestId,
+      decision: 'rejected',
+      operationHash: request.operationHash,
+    });
+    pendingApproval.value = null;
+    toast('اترفض الطلب — العملية ما اتنفذتش', 'info');
+  } catch (error) {
+    toast(describeError(error), 'err');
+    void pollApproval();
+  } finally {
+    approvalBusy.value = false;
+  }
+}
 
 async function loadAll(): Promise<void> {
   companion.value = await companionOverview().catch(() => null);
@@ -480,12 +621,14 @@ async function clearDelivered(): Promise<void> {
 
 onMounted(() => {
   void loadAll().then(() => tryoutLink());
+  void pollApproval();
   ticker = setInterval(() => {
     nowMs.value = Date.now();
     void companionOverview()
       .then((status) => (companion.value = status))
       .catch(() => undefined);
-  }, 4_000);
+    void pollApproval();
+  }, 2_500);
 });
 
 onUnmounted(() => {
@@ -552,6 +695,90 @@ async function tryoutLink(): Promise<void> {
     <p v-if="linkLine.detail !== ''" class="muted" data-capture-link-detail>
       {{ linkLine.detail }}
     </p>
+
+    <!-- Owner approval by fingerprint/face (`0070`): shown only on a
+         handset the owner marked as an approver. Exactly what is being
+         approved, and its amount, before any finger touches the sensor. -->
+    <section
+      v-if="pendingApproval !== null"
+      class="card approval-card"
+      data-biometric-approval-card
+      aria-live="polite"
+    >
+      <div class="card-h">
+        <h3><Icon name="fingerprint" /> موافقة المالك مطلوبة</h3>
+        <span v-if="demo" class="tag warn">تجربة</span>
+        <span class="tag" data-biometric-approval-countdown>
+          فاضل {{ num(approvalSecondsLeft) }} ثانية
+        </span>
+      </div>
+      <p class="approval-what" data-biometric-approval-what>{{ pendingApproval.description }}</p>
+      <p
+        v-if="pendingApproval.amountMinor !== null"
+        class="approval-amount"
+        data-biometric-approval-amount
+      >
+        {{ money(pendingApproval.amountMinor) }}
+      </p>
+      <p class="muted">
+        العملية دي مستنية على الكمبيوتر. وافق ببصمتك أو وشك، أو ارفض —
+        والـ <bdi dir="auto">PIN</bdi> على الكمبيوتر بديل شغال دايمًا.
+      </p>
+      <div class="approval-actions">
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="approvalBusy"
+          data-biometric-approve
+          @click="approveWithBiometric"
+        >
+          <Icon name="fingerprint" /> وافق بالبصمة
+        </button>
+        <button
+          type="button"
+          class="btn ghost danger"
+          :disabled="approvalBusy"
+          data-biometric-reject
+          @click="rejectApproval"
+        >
+          ارفض
+        </button>
+      </div>
+    </section>
+
+    <!-- Approver key registration (`0071`): one tap makes this phone's
+         Keystore key and registers its public half with the computer.
+         The owner then designates the handset on the PC, with the PIN —
+         registration alone approves nothing. -->
+    <section v-if="storedHost !== ''" class="card" data-approver-key-card>
+      <div class="card-h">
+        <h3><Icon name="fingerprint" /> مفتاح البصمة</h3>
+        <span v-if="demo" class="tag warn">تجربة</span>
+      </div>
+      <p class="muted">
+        لو الموبايل ده هو موبايل المالك، فعّل مفتاح البصمة مرة واحدة:
+        المفتاح بيتعمل جوه الموبايل ومبيطلعش منه، والكمبيوتر بيسجّل
+        نصّه العام بس. بعدها المالك يعتمد الموبايل من إعدادات الكمبيوتر
+        بالـ <bdi dir="auto">PIN</bdi>، وطلبات الموافقة توصله هنا ويوافق
+        ببصمته بدل كتابة الـ <bdi dir="auto">PIN</bdi> قدام حد.
+      </p>
+      <p v-if="approverKeyFingerprint !== ''" class="muted" data-approver-key-fingerprint>
+        بصمة المفتاح المسجلة:
+        <bdi dir="ltr" class="mono">{{ approverKeyFingerprint.slice(0, 16) }}…</bdi>
+      </p>
+      <div class="approval-actions">
+        <button
+          type="button"
+          class="btn"
+          :disabled="approverKeyBusy"
+          data-activate-approver-key
+          @click="activateApproverKey"
+        >
+          <Icon name="fingerprint" />
+          {{ approverKeyBusy ? 'بيفعّل…' : 'تفعيل مفتاح البصمة' }}
+        </button>
+      </div>
+    </section>
 
     <section class="card" data-capture-link>
       <div class="card-h">
@@ -1029,4 +1256,9 @@ async function tryoutLink(): Promise<void> {
 .status[data-tone='err'] .dot {
   background: #be123c;
 }
+.approval-card { border-color: var(--accent-text, var(--border-strong)); }
+.approval-what { font-size: 1.15rem; font-weight: 700; margin: 4px 0 0; }
+.approval-amount { font-size: 1.6rem; font-weight: 800; margin: 2px 0 6px; }
+.approval-actions { display: flex; gap: 10px; margin-top: 12px; }
+.approval-actions .btn { flex: 1; min-height: 48px; justify-content: center; }
 </style>

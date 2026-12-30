@@ -18,6 +18,18 @@ pub struct DeviceRow {
     pub paired_at: i64,
     pub last_seen_at: i64,
     pub revoked_at: Option<i64>,
+    /// The owner designated this handset a biometric approver (`0070`).
+    pub approval_enabled: bool,
+    /// The manager account the designation answers for.
+    pub approver_user_id: Option<String>,
+    /// That manager's display name, joined for the settings list.
+    pub approver_name: Option<String>,
+    /// Base64 SPKI DER of the handset's Keystore approver public key
+    /// (`0071`). `None` until the phone registers one; designation and
+    /// deciding both require it.
+    pub approver_public_key: Option<String>,
+    /// When that key was registered over the signed envelope.
+    pub approver_key_registered_at: Option<i64>,
 }
 
 fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> DeviceRow {
@@ -29,16 +41,22 @@ fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> DeviceRow {
         paired_at: row.get("paired_at"),
         last_seen_at: row.get("last_seen_at"),
         revoked_at: row.get("revoked_at"),
+        approval_enabled: row.get::<i64, _>("approval_enabled") != 0,
+        approver_user_id: row.get("approver_user_id"),
+        approver_name: row.get("approver_name"),
+        approver_public_key: row.get("approver_public_key"),
+        approver_key_registered_at: row.get("approver_key_registered_at"),
     }
 }
+
 
 pub async fn get_device(
     conn: &mut SqliteConnection,
     id: &str,
 ) -> Result<Option<DeviceRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, name, model, secret_hash, paired_at, last_seen_at, revoked_at \
-         FROM companion_devices WHERE id = ?1",
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
+         LEFT JOIN users u ON u.id = d.approver_user_id WHERE d.id = ?1",
     )
     .bind(id)
     .fetch_optional(&mut *conn)
@@ -51,8 +69,9 @@ pub async fn list_active_devices(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<DeviceRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, name, model, secret_hash, paired_at, last_seen_at, revoked_at \
-         FROM companion_devices WHERE revoked_at IS NULL ORDER BY paired_at, id",
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
+         LEFT JOIN users u ON u.id = d.approver_user_id \
+         WHERE d.revoked_at IS NULL ORDER BY d.paired_at, d.id",
     )
     .fetch_all(&mut *conn)
     .await?;
@@ -68,8 +87,11 @@ pub async fn insert_device_if_absent(
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "INSERT INTO companion_devices \
-         (id, name, model, secret_hash, paired_at, last_seen_at, revoked_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7) ON CONFLICT (id) DO NOTHING",
+         (id, name, model, secret_hash, paired_at, last_seen_at, revoked_at, \
+          approval_enabled, approver_user_id, approver_public_key, \
+          approver_key_registered_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT (id) DO NOTHING",
     )
     .bind(&device.id)
     .bind(&device.name)
@@ -78,6 +100,10 @@ pub async fn insert_device_if_absent(
     .bind(device.paired_at)
     .bind(device.last_seen_at)
     .bind(device.revoked_at)
+    .bind(i64::from(device.approval_enabled))
+    .bind(&device.approver_user_id)
+    .bind(&device.approver_public_key)
+    .bind(device.approver_key_registered_at)
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() > 0)
@@ -116,7 +142,9 @@ pub async fn revoke_device(
     now_ms: i64,
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
-        "UPDATE companion_devices SET revoked_at = ?2 \
+        "UPDATE companion_devices SET revoked_at = ?2, approval_enabled = 0, \
+         approver_user_id = NULL, approver_public_key = NULL, \
+         approver_key_registered_at = NULL \
          WHERE id = ?1 AND revoked_at IS NULL",
     )
     .bind(id)
@@ -313,4 +341,274 @@ pub async fn set_setting_system(
     .execute(&mut *conn)
     .await?;
     Ok(())
+}
+
+/// Mark (or unmark) a handset as a biometric approver for one manager
+/// (`0070`, key required since `0071`). Only a live device that holds a
+/// credential **and** has registered its Keystore approver public key can
+/// be marked: both `IS NOT NULL` guards live in the statement, so neither
+/// a hand-typed label nor a keyless phone can become an approver by a
+/// service mistake. Unmarking is always allowed. `false` means nothing
+/// changed.
+pub async fn set_device_approver(
+    conn: &mut SqliteConnection,
+    id: &str,
+    enabled: bool,
+    approver_user_id: Option<&str>,
+) -> Result<bool, sqlx::Error> {
+    let done = if enabled {
+        sqlx::query(
+            "UPDATE companion_devices SET approval_enabled = 1, approver_user_id = ?2 \
+             WHERE id = ?1 AND revoked_at IS NULL AND secret_hash IS NOT NULL \
+               AND approver_public_key IS NOT NULL",
+        )
+        .bind(id)
+        .bind(approver_user_id)
+        .execute(&mut *conn)
+        .await?
+    } else {
+        sqlx::query(
+            "UPDATE companion_devices SET approval_enabled = 0, approver_user_id = NULL \
+             WHERE id = ?1 AND revoked_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *conn)
+        .await?
+    };
+    Ok(done.rows_affected() > 0)
+}
+
+/// Register (or re-register) a handset's Keystore approver public key
+/// (`0071`), from the signed LAN envelope. The same key again is
+/// idempotent and keeps any designation; a **different** key clears the
+/// designation in the same statement — the owner approved that handset
+/// with that key, and a new key (new enrollment, new phone internals) is
+/// a new approver until the owner designates it again with the PIN.
+/// Only a live, credentialed device can register. `false` = nothing did.
+pub async fn register_approver_key(
+    conn: &mut SqliteConnection,
+    id: &str,
+    public_key: &str,
+    registered_at: i64,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE companion_devices SET \
+             approval_enabled = CASE \
+                 WHEN approver_public_key IS NOT NULL \
+                      AND approver_public_key <> ?2 THEN 0 \
+                 ELSE approval_enabled END, \
+             approver_user_id = CASE \
+                 WHEN approver_public_key IS NOT NULL \
+                      AND approver_public_key <> ?2 THEN NULL \
+                 ELSE approver_user_id END, \
+             approver_public_key = ?2, \
+             approver_key_registered_at = ?3 \
+         WHERE id = ?1 AND revoked_at IS NULL AND secret_hash IS NOT NULL",
+    )
+    .bind(id)
+    .bind(public_key)
+    .bind(registered_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Whether this manager currently holds a PIN. A biometric approver must:
+/// the PIN is the permanent fallback, and spending an approval re-checks
+/// the approver still holds one (`consume_owner_approval`).
+pub async fn manager_has_pin(
+    conn: &mut SqliteConnection,
+    user_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM users u JOIN user_credentials c ON c.user_id = u.id \
+         WHERE u.id = ?1 AND u.role = 'manager' AND u.disabled_at IS NULL \
+           AND c.pin_verifier IS NOT NULL",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Designated approver handsets that could answer right now: marked, not
+/// revoked, holding a credential **and a registered approver key**
+/// (`0071`), and answering for a manager who is still active and still
+/// holds a PIN. A designation whose manager was demoted, disabled or left
+/// PIN-less simply stops being offered — fail closed.
+pub async fn list_approval_devices(
+    conn: &mut SqliteConnection,
+) -> Result<Vec<DeviceRow>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
+         JOIN users u ON u.id = d.approver_user_id \
+         JOIN user_credentials c ON c.user_id = u.id \
+         WHERE d.approval_enabled = 1 AND d.revoked_at IS NULL \
+           AND d.secret_hash IS NOT NULL AND d.approver_public_key IS NOT NULL \
+           AND u.role = 'manager' \
+           AND u.disabled_at IS NULL AND c.pin_verifier IS NOT NULL \
+         ORDER BY d.paired_at, d.id",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.iter().map(device_from_row).collect())
+}
+
+/// One biometric approval request (`0070`), as stored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalRequestRow {
+    pub id: String,
+    pub nonce: String,
+    pub session_token_hash: String,
+    pub operator_user_id: String,
+    pub operation_kind: String,
+    pub operation_target: Option<String>,
+    pub operation_amount_minor: Option<i64>,
+    pub description: String,
+    pub operation_hash: String,
+    pub status: String,
+    pub created_at: i64,
+    pub expires_at: i64,
+    pub decided_device_name: Option<String>,
+}
+
+fn approval_request_from_row(row: &sqlx::sqlite::SqliteRow) -> ApprovalRequestRow {
+    ApprovalRequestRow {
+        id: row.get("id"),
+        nonce: row.get("nonce"),
+        session_token_hash: row.get("session_token_hash"),
+        operator_user_id: row.get("operator_user_id"),
+        operation_kind: row.get("operation_kind"),
+        operation_target: row.get("operation_target"),
+        operation_amount_minor: row.get("operation_amount_minor"),
+        description: row.get("description"),
+        operation_hash: row.get("operation_hash"),
+        status: row.get("status"),
+        created_at: row.get("created_at"),
+        expires_at: row.get("expires_at"),
+        decided_device_name: row.get("decided_device_name"),
+    }
+}
+
+
+pub async fn insert_approval_request(
+    conn: &mut SqliteConnection,
+    request: &ApprovalRequestRow,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO biometric_approval_requests \
+         (id, nonce, session_token_hash, operator_user_id, operation_kind, \
+          operation_target, operation_amount_minor, description, operation_hash, \
+          status, created_at, expires_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'pending', ?10, ?11)",
+    )
+    .bind(&request.id)
+    .bind(&request.nonce)
+    .bind(&request.session_token_hash)
+    .bind(&request.operator_user_id)
+    .bind(&request.operation_kind)
+    .bind(&request.operation_target)
+    .bind(request.operation_amount_minor)
+    .bind(&request.description)
+    .bind(&request.operation_hash)
+    .bind(request.created_at)
+    .bind(request.expires_at)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
+pub async fn get_approval_request(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<ApprovalRequestRow>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, nonce, session_token_hash, operator_user_id, operation_kind, operation_target, operation_amount_minor, description, operation_hash, status, created_at, expires_at, decided_device_name FROM biometric_approval_requests WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.as_ref().map(approval_request_from_row))
+}
+
+/// The newest still-answerable request, for a designated phone's poll.
+pub async fn latest_pending_approval_request(
+    conn: &mut SqliteConnection,
+    now_ms: i64,
+) -> Result<Option<ApprovalRequestRow>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, nonce, session_token_hash, operator_user_id, operation_kind, operation_target, operation_amount_minor, description, operation_hash, status, created_at, expires_at, decided_device_name FROM biometric_approval_requests \
+         WHERE status = 'pending' AND expires_at > ?1 \
+         ORDER BY created_at DESC, id DESC LIMIT 1",
+    )
+    .bind(now_ms)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(row.as_ref().map(approval_request_from_row))
+}
+
+/// Decide a pending, unexpired request exactly once. `false` means it was
+/// already decided, cancelled or expired — a replay finds nothing to spend.
+pub async fn decide_approval_request(
+    conn: &mut SqliteConnection,
+    id: &str,
+    status: &str,
+    decided_at: i64,
+    device_id: &str,
+    device_name: &str,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE biometric_approval_requests \
+         SET status = ?2, decided_at = ?3, decided_device_id = ?4, \
+             decided_device_name = ?5 \
+         WHERE id = ?1 AND status = 'pending' AND expires_at > ?3",
+    )
+    .bind(id)
+    .bind(status)
+    .bind(decided_at)
+    .bind(device_id)
+    .bind(device_name)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() == 1)
+}
+
+/// Cancel this session's pending requests (the operator backed out, chose
+/// the PIN, or opened a newer request). Scoped by the session hash so one
+/// till session can never cancel another's.
+pub async fn cancel_pending_approval_requests(
+    conn: &mut SqliteConnection,
+    session_token_hash: &str,
+    request_id: Option<&str>,
+    now_ms: i64,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE biometric_approval_requests \
+         SET status = 'cancelled', decided_at = ?3 \
+         WHERE session_token_hash = ?1 AND status = 'pending' \
+           AND (?2 IS NULL OR id = ?2)",
+    )
+    .bind(session_token_hash)
+    .bind(request_id)
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
+}
+
+/// Stamp every pending request whose window has closed as expired, so the
+/// record says what happened instead of a pending row that can never answer.
+pub async fn expire_stale_approval_requests(
+    conn: &mut SqliteConnection,
+    now_ms: i64,
+) -> Result<u64, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE biometric_approval_requests \
+         SET status = 'expired', decided_at = ?1 \
+         WHERE status = 'pending' AND expires_at <= ?1",
+    )
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected())
 }

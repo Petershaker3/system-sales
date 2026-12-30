@@ -9,6 +9,8 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
+import type { ApprovalOperation } from './identity';
+
 export interface PairedDevice {
   readonly id: string;
   readonly name: string;
@@ -21,6 +23,45 @@ export interface PairedDevice {
   readonly lastSeenAt: number;
   /** Derived from `lastSeenAt` by the service, never stored as a wish. */
   readonly online: boolean;
+  /** Holds a per-device secret (scanned a pairing QR); a hand-typed label has none. */
+  readonly hasCredential: boolean;
+  /** The owner marked this handset a biometric approver (`0070`). Manager view only. */
+  readonly approvalEnabled: boolean;
+  /** The manager account this approver answers for, by name. */
+  readonly approverName: string | null;
+  /**
+   * SHA-256 fingerprint of the handset's registered Keystore approver
+   * key (`0071`); `null` until the phone registers one. Manager view
+   * only — masked for sellers like the designation itself.
+   */
+  readonly approverKeyFingerprint: string | null;
+}
+
+/** What opening a biometric approval request answered (`0070`). */
+export interface ApprovalRequestOpened {
+  /** False = no designated approver phone; the PIN prompt stands alone. Not an error. */
+  readonly available: boolean;
+  readonly requestId: string | null;
+  readonly expiresAt: number | null;
+  readonly deviceNames: readonly string[];
+}
+
+export interface ApprovalRequestStatus {
+  readonly status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired';
+  readonly expiresAt: number;
+  readonly deviceName: string | null;
+}
+
+/** The pending approval a designated phone is asked to answer. */
+export interface PendingApprovalForPhone {
+  readonly requestId: string;
+  readonly operationKind: string;
+  readonly description: string;
+  readonly amountMinor: number | null;
+  readonly expiresAt: number;
+  readonly operationHash: string;
+  /** This handset's own device id, echoed by the PC for the challenge. */
+  readonly deviceId: string;
 }
 
 export interface CompanionScanItem {
@@ -221,4 +262,79 @@ export async function companionRejectIntake(intakeId: string): Promise<Companion
 /** A new pairing code: the lock-out of every handset that has the old one. */
 export async function companionRotatePairCode(): Promise<CompanionStatus> {
   return invoke<CompanionStatus>('companion_rotate_pair_code');
+}
+
+/**
+ * Mark (or unmark) a paired handset as a biometric approver. Manager
+ * account required in Rust; enabling also needs a registered approver
+ * key and a fresh PIN approval bound to the designation (`0071`) — wrap
+ * the enabling call in `withOwnerApproval`.
+ */
+export async function setCompanionDeviceApprover(
+  deviceId: string,
+  enabled: boolean,
+): Promise<CompanionStatus> {
+  return invoke<CompanionStatus>('set_companion_device_approver', { deviceId, enabled });
+}
+
+/**
+ * Ask the owner's designated phone to approve one sensitive operation by
+ * fingerprint/face (`0070`). Resolves `available: false` when no approver
+ * phone is designated — the PIN prompt then stands alone, as before.
+ */
+export async function requestBiometricApproval(
+  operation: ApprovalOperation,
+): Promise<ApprovalRequestOpened> {
+  return invoke<ApprovalRequestOpened>('request_biometric_approval', {
+    operation: {
+      kind: operation.kind,
+      target: operation.target ?? null,
+      amountMinor: operation.amountMinor ?? null,
+    },
+  });
+}
+
+export async function biometricApprovalStatus(
+  requestId: string,
+): Promise<ApprovalRequestStatus> {
+  return invoke<ApprovalRequestStatus>('biometric_approval_status', { requestId });
+}
+
+export async function cancelBiometricApproval(requestId: string): Promise<void> {
+  return invoke<void>('cancel_biometric_approval', { requestId });
+}
+
+/** Handset side: is an approval request waiting for this phone? */
+export async function companionPollBiometricApproval(): Promise<PendingApprovalForPhone | null> {
+  return invoke<PendingApprovalForPhone | null>('companion_poll_biometric_approval');
+}
+
+/**
+ * Handset side: register this phone's Keystore approver public key with
+ * the computer (`0071`). Resolves with the fingerprint the computer
+ * stored. Registration grants nothing alone — the owner still designates
+ * the handset on the PC, with the PIN.
+ */
+export async function companionRegisterApproverKey(publicKey: string): Promise<string> {
+  return invoke<string>('companion_register_approver_key', { publicKey });
+}
+
+/**
+ * Handset side: send the decision. An approval carries the ECDSA
+ * signature the native plugin produced inside the BiometricPrompt
+ * (`0071`) — nothing here or in Rust can sign a decision. A rejection
+ * carries no signature: refusing is the safe direction.
+ */
+export async function companionDecideBiometricApproval(input: {
+  requestId: string;
+  decision: 'approved' | 'rejected';
+  operationHash: string;
+  biometricSignature?: string | null;
+}): Promise<void> {
+  return invoke<void>('companion_decide_biometric_approval', {
+    requestId: input.requestId,
+    decision: input.decision,
+    operationHash: input.operationHash,
+    biometricSignature: input.biometricSignature ?? null,
+  });
 }
