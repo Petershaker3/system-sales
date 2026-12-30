@@ -36,14 +36,15 @@
   .nav-btn .lock-badge { top: 2px; inset-inline-start: 8px; }
   .content { overflow: auto; overscroll-behavior: contain; -webkit-overflow-scrolling: touch; }
 
-  /* ===== 2· الشريط العلوي: عنوان، وردية، وحساب ===== */
-  /* سطر للعنوان وللحساب اللي شغال، وسطر تحته أزرار الوردية والدليل: الشريط مكانه
-     فوق، مش اتنين شريط فوق بعض. */
-  .topbar { height: auto; min-height: 48px; padding: 6px 10px; gap: 6px; flex-wrap: wrap; z-index: 25; }
+  /* ===== 2· الشريط العلوي: كله سطر واحد (طلب المالك) =====
+     اللوجو واسم المحل يمين، العناصر والأيقونات جنب بعض، والشخص أقصى الشمال
+     في نفس السطر — اللي يضيق يتقصّر أو يبقى أيقونة، والشريط ما يلفش. */
+  .topbar { height: 48px; min-height: 48px; padding: 0 10px; gap: 6px; flex-wrap: nowrap; z-index: 25; }
   .topbar .sp { display: none; }
-  .topbar h1 { font-size: 1.12rem; order: 0; }
-  .topbar .user-switch { order: 1; margin-inline-start: auto; }
-  .topbar .status, .topbar .btn { order: 2; }
+  .topbar .shop { max-width: 5.5rem; }
+  .topbar h1 { font-size: 1.12rem; }
+  .topbar .user-switch { margin-inline-start: auto; }
+  .topbar .user-chip .who small { display: none; }
   /* الدليل ومصروف الدرج أيقونة بس (عنوانينهم في الـ tooltip وفي الشاشات نفسها)،
      فالسطر يفضل سطر واحد والوردية هي الزرار اللي له اسم. */
   .topbar [data-open-system-guide] span, .topbar [data-open-drawer-expense] span { display: none; }
@@ -142,15 +143,13 @@
   .phone { width: min(288px, 100%); }
 }
 
-/* CSS custom properties cannot be used in media-query conditions. These rem bounds
-   pair with the mobile cutoff above and the tested topbar wrap range. */
+/* المقاسات المتوسطة: الشريط يفضل سطر واحد (طلب المالك) — أزرار الدليل
+   والمصروف والتذكيرات أيقونة بس، واسم المحل يتقصّر، والشخص أقصى الشمال. */
 @media (min-width: 47.5625rem) and (max-width: 105rem) {
-  .topbar {
-    height: auto; min-height: var(--topbar-wrap-min-block-size); flex-wrap: wrap;
-    gap: var(--topbar-wrap-row-gap) var(--topbar-wrap-column-gap);
-    padding-block: var(--topbar-wrap-padding-block);
-  }
-  .topbar > .sp { display: none; }
-  /* اختيار الشخص أقصى الشمال حتى لما الشريط يلف سطرين. */
+  .topbar { flex-wrap: nowrap; gap: 8px; }
+  .topbar [data-open-system-guide] span, .topbar [data-open-drawer-expense] span,
+  .topbar .reminder-bell .hide-sm { display: none; }
+  .topbar [data-open-system-guide], .topbar [data-open-drawer-expense] { padding: 0 9px; }
+  .topbar .shop { max-width: 9rem; }
   .topbar .user-switch { margin-inline-start: auto; }
 }
