@@ -343,3 +343,6 @@ pub const BIOMETRIC_APPROVAL: &str = include_str!("0070_biometric_approval.sql")
 /// strong-biometric prompt), and every `0070` designation cleared so the
 /// owner re-designates with a registered key + PIN.
 pub const BIOMETRIC_APPROVER_KEY: &str = include_str!("0071_biometric_approver_key.sql");
+
+/// `0072`: paper-invoice OCR drafts in the companion inbox (`ADR-063`).
+pub const INVOICE_OCR_INTAKE: &str = include_str!("0072_invoice_ocr_intake.sql");
