@@ -4,11 +4,12 @@
 // and the digits; everything repaints at once and is stored in the shop
 // database. Rust asks for a fresh password for these (like every setting):
 // when it does, the password is asked here once and the change is retried.
-import { ref } from 'vue';
+import { onMounted, ref } from 'vue';
 
 import { describeError } from '../../api/errors';
 import * as lifecycle from '../../api/lifecycle';
 import { ACCENTS, appearance, FONTS, LOOKS, setAppearance } from '../../ui/appearance';
+import { ensureAllFonts } from '../../ui/fonts';
 import type { Appearance } from '../../ui/appearance';
 import { hexOf, onAccent, rgbOf } from '../../ui/color';
 import type { Rgb } from '../../ui/color';
@@ -22,6 +23,10 @@ const THEMES = [
   { id: 'dark', icon: 'moon', label: 'غامق' },
   { id: 'auto', icon: 'monitor', label: 'زي الجهاز' },
 ] as const;
+
+// The font cards preview each family in itself, so this card is the one
+// place every family is loaded (fonts.ts).
+onMounted(() => void ensureAllFonts());
 
 const pending = ref<Partial<Appearance> | null>(null);
 const password = ref('');

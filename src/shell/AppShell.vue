@@ -7,7 +7,7 @@
 // someone, and the menu becomes their PIN pad; their PIN signs them in and the
 // open invoices stay where they are. «قفل» on the rail and Ctrl+L lock the
 // screen (App.vue owns the lock).
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { restartApp } from '../api/app';
 import { databaseUnreachable } from '../ui/db-health';
 
@@ -27,17 +27,28 @@ import Icon from '../ui/Icon.vue';
 import PinPad from '../ui/PinPad.vue';
 import { toast } from '../ui/toast';
 import PosScreen from '../screens/pos/PosScreen.vue';
-import SalesScreen from '../screens/sales/SalesScreen.vue';
-import WalletsScreen from '../screens/wallets/WalletsScreen.vue';
-import RepairsScreen from '../screens/repairs/RepairsScreen.vue';
-import StoreScreen from '../screens/store/StoreScreen.vue';
-import PhonesScreen from '../screens/phones/PhonesScreen.vue';
-import ReportsScreen from '../screens/reports/ReportsScreen.vue';
-import ExpensesScreen from '../screens/expenses/ExpensesScreen.vue';
-import MobileCompanionScreen from '../screens/mobile/MobileCompanionScreen.vue';
-import PhoneCaptureScreen from '../screens/mobile/PhoneCaptureScreen.vue';
-import SettingsScreen from '../screens/settings/SettingsScreen.vue';
-import GuideScreen from '../screens/guide/GuideScreen.vue';
+import type SettingsScreenType from '../screens/settings/SettingsScreen.vue';
+
+// The till is the first screen and stays in the main bundle; every other
+// screen is its own chunk, fetched the first time it is opened. Reports,
+// repairs and settings alone were most of the old single bundle, parsed at
+// every start whether the shop opened them or not.
+const SalesScreen = defineAsyncComponent(() => import('../screens/sales/SalesScreen.vue'));
+const WalletsScreen = defineAsyncComponent(() => import('../screens/wallets/WalletsScreen.vue'));
+const RepairsScreen = defineAsyncComponent(() => import('../screens/repairs/RepairsScreen.vue'));
+const StoreScreen = defineAsyncComponent(() => import('../screens/store/StoreScreen.vue'));
+const PhonesScreen = defineAsyncComponent(() => import('../screens/phones/PhonesScreen.vue'));
+const ReportsScreen = defineAsyncComponent(() => import('../screens/reports/ReportsScreen.vue'));
+const ExpensesScreen = defineAsyncComponent(() => import('../screens/expenses/ExpensesScreen.vue'));
+const MobileCompanionScreen = defineAsyncComponent(
+  () => import('../screens/mobile/MobileCompanionScreen.vue')
+);
+const PhoneCaptureScreen = defineAsyncComponent(
+  () => import('../screens/mobile/PhoneCaptureScreen.vue')
+);
+const loadSettingsScreen = () => import('../screens/settings/SettingsScreen.vue');
+const SettingsScreen = defineAsyncComponent(loadSettingsScreen);
+const GuideScreen = defineAsyncComponent(() => import('../screens/guide/GuideScreen.vue'));
 import DrawerExpenseModal from './DrawerExpenseModal.vue';
 import RemindersModal from './RemindersModal.vue';
 import { dismissOwnerBanner, openModeHint, openMode, ownerBannerDismissed } from './open-mode';
@@ -71,10 +82,13 @@ function hideOwnerBanner(): void {
   ownerBannerHidden.value = true;
   dismissOwnerBanner();
 }
-const settingsScreen = ref<InstanceType<typeof SettingsScreen> | null>(null);
+const settingsScreen = ref<InstanceType<typeof SettingsScreenType> | null>(null);
 
 /** الإعدادات ← المستخدمين والصلاحيات, where the owner account is made. */
 async function openOwnerAccountForm(): Promise<void> {
+  // Settings is a lazy chunk now: wait for it before asking it for a tab,
+  // or the ref is still empty on the first open.
+  await loadSettingsScreen();
   screen.value = 'settings';
   await nextTick();
   settingsScreen.value?.openTab('users');
@@ -177,6 +191,7 @@ function onOpenPosRequest(): void {
 
 async function onOpenSettingsRequest(event: Event): Promise<void> {
   const detail = (event as CustomEvent<{ tab?: string }>).detail;
+  await loadSettingsScreen();
   screen.value = 'settings';
   await nextTick();
   const tab = detail?.tab;

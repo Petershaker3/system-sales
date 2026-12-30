@@ -14,6 +14,7 @@ import { shortagesOverview } from '../../api/shortages';
 import CatalogPanel from '../../components/CatalogPanel.vue';
 import { fmtDate, fmtTime, money, moneyInputValue, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
+import { hiddenCount, LIST_PAGE, windowOf } from '../../ui/list-window';
 import { toast } from '../../ui/toast';
 import { describeError } from '../../api/errors';
 import NewItemKindModal from './NewItemKindModal.vue';
@@ -195,11 +196,17 @@ const deviceRows = computed(() =>
  * one thing this tab is for, and scrolling to find them is not a way to work.
  */
 const deviceFilter = ref<'all' | 'no-price'>('all');
-const shownDeviceRows = computed(() =>
+const filteredDeviceRows = computed(() =>
   deviceFilter.value === 'no-price'
     ? deviceRows.value.filter((row) => row.salePriceMinor === null)
     : deviceRows.value
 );
+/** Every model stays in the filter/counts; only rendered rows are capped. */
+const deviceLimit = ref(LIST_PAGE);
+watch(deviceFilter, () => {
+  deviceLimit.value = LIST_PAGE;
+});
+const shownDeviceRows = computed(() => windowOf(filteredDeviceRows.value, deviceLimit.value));
 const deviceModels = computed(() => deviceProducts.value.filter(isDeviceProduct).length);
 /** Pieces on the phone shelf: the sum of quantities, IMEI or no IMEI. */
 const devicePieces = computed(() =>
@@ -851,7 +858,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
           </button>
         </div>
 
-        <div v-if="shownDeviceRows.length === 0" class="muted" data-store-devices-empty>
+        <div v-if="filteredDeviceRows.length === 0" class="muted" data-store-devices-empty>
           {{
             deviceFilter === 'no-price'
               ? 'كل موديلات الموبايل عندها سعر بيع — تمام.'
@@ -915,6 +922,15 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
             </tbody>
           </table>
         </div>
+        <button
+          v-if="filteredDeviceRows.length > shownDeviceRows.length"
+          type="button"
+          class="btn ghost sv-more"
+          data-store-devices-more
+          @click="deviceLimit += LIST_PAGE"
+        >
+          اعرض {{ num(Math.min(LIST_PAGE, hiddenCount(filteredDeviceRows.length, shownDeviceRows.length))) }} موديل كمان (فاضل {{ num(hiddenCount(filteredDeviceRows.length, shownDeviceRows.length)) }})
+        </button>
       </section>
     </template>
 

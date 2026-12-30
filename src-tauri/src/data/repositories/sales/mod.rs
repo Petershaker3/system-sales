@@ -516,11 +516,9 @@ pub async fn list_sale_payments(
 ) -> Result<Vec<SalePaymentRecord>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT p.id, p.sale_id, p.payment_no, p.method,
-                CASE WHEN s.kind='sale' AND p.method IN ('vf','instapay')
-                  THEN COALESCE(e.wallet_id,p.wallet_id) ELSE p.wallet_id END AS wallet_id,
+                p.effective_wallet_id AS wallet_id,
                 p.amount_minor, p.reference, p.occurred_at
-         FROM sale_payments p JOIN sales s ON s.id=p.sale_id
-         LEFT JOIN sale_effective_wallet_attribution e ON e.payment_id=p.id
+         FROM sale_payments p
          WHERE p.sale_id = ?1
          ORDER BY p.payment_no",
     )
@@ -1155,6 +1153,103 @@ pub async fn list_sales_history(
     .fetch_all(&mut *conn)
     .await?;
 
+    // Batched detail reads (speed review #2): lines and payments for the
+    // whole page in two queries keyed by the same sale-set subquery,
+    // instead of two queries per invoice (10,001 at the 5,000 limit).
+    // Grouping in memory preserves line/payment order per invoice.
+    let line_rows = sqlx::query(
+        "SELECT sl.sale_id AS sale_id,
+                sl.id AS line_id,
+                sl.line_no AS line_no,
+                sl.product_id AS product_id,
+                sl.product_name AS product_name,
+                COALESCE(sl.department_id, p.department_id) AS category_id,
+                d.name AS category_name,
+                d.parent_id AS parent_category_id,
+                sl.quantity AS quantity,
+                sl.unit_selling_price_minor AS unit_selling_price_minor,
+                sl.discount_minor AS discount_minor,
+                sl.line_total_minor AS line_total_minor,
+                sl.unit_cost_minor AS unit_cost_minor,
+                sl.line_cost_minor AS line_cost_minor,
+                sl.warranty_start AS warranty_start,
+                sl.warranty_end AS warranty_end,
+                sl.unit_id AS unit_id,
+                u.imei AS imei
+         FROM sale_lines sl
+         LEFT JOIN products p ON p.id = sl.product_id
+         LEFT JOIN departments d ON d.id = COALESCE(sl.department_id, p.department_id)
+         LEFT JOIN units u ON u.id = sl.unit_id
+         WHERE sl.sale_id IN (SELECT s.id FROM sales s
+                               WHERE s.kind = 'sale'
+                                 AND (?1 IS NULL OR s.sold_by = ?1)
+                               ORDER BY s.occurred_at ASC, s.id ASC
+                               LIMIT ?2)
+         ORDER BY sl.sale_id ASC, sl.line_no ASC",
+    )
+    .bind(only_seller_id)
+    .bind(i64::from(limit))
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut lines_by_sale: std::collections::HashMap<String, Vec<SaleHistoryLineRow>> =
+        std::collections::HashMap::new();
+    let mut subtotal_by_sale: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::new();
+    for lrow in line_rows {
+        let sale_id: String = lrow.get("sale_id");
+        let line_total_minor: i64 = lrow.get("line_total_minor");
+        let line_cost_minor: i64 = lrow.get("line_cost_minor");
+        let subtotal = subtotal_by_sale.entry(sale_id.clone()).or_insert(0);
+        *subtotal = subtotal.saturating_add(line_total_minor);
+        lines_by_sale.entry(sale_id).or_default().push(SaleHistoryLineRow {
+            line_id: lrow.get("line_id"),
+            line_no: lrow.get("line_no"),
+            product_id: lrow.get("product_id"),
+            product_name: lrow.get("product_name"),
+            category_id: lrow.get("category_id"),
+            category_name: lrow.get("category_name"),
+            parent_category_id: lrow.get("parent_category_id"),
+            quantity: lrow.get("quantity"),
+            unit_selling_price_minor: lrow.get("unit_selling_price_minor"),
+            discount_minor: lrow.get("discount_minor"),
+            line_total_minor,
+            unit_cost_minor: lrow.get("unit_cost_minor"),
+            line_cost_minor: Some(line_cost_minor),
+            line_profit_minor: Some(line_total_minor - line_cost_minor),
+            warranty_start: lrow.get("warranty_start"),
+            warranty_end: lrow.get("warranty_end"),
+            unit_id: lrow.get("unit_id"),
+            imei: lrow.get("imei"),
+        });
+    }
+    let payment_rows = sqlx::query(
+        "SELECT p.sale_id AS sale_id, p.method AS method,
+                p.effective_wallet_id AS wallet_id,
+                p.amount_minor AS amount_minor, p.reference AS reference
+         FROM sale_payments p
+         WHERE p.sale_id IN (SELECT s.id FROM sales s
+                              WHERE s.kind = 'sale'
+                                AND (?1 IS NULL OR s.sold_by = ?1)
+                              ORDER BY s.occurred_at ASC, s.id ASC
+                              LIMIT ?2)
+         ORDER BY p.sale_id ASC, p.payment_no ASC",
+    )
+    .bind(only_seller_id)
+    .bind(i64::from(limit))
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut payments_by_sale: std::collections::HashMap<String, Vec<SaleHistoryPaymentRow>> =
+        std::collections::HashMap::new();
+    for prow in payment_rows {
+        let sale_id: String = prow.get("sale_id");
+        payments_by_sale.entry(sale_id).or_default().push(SaleHistoryPaymentRow {
+            method: prow.get("method"),
+            wallet_id: prow.get("wallet_id"),
+            amount_minor: prow.get("amount_minor"),
+            reference: prow.get("reference"),
+        });
+    }
+
     let mut out = Vec::with_capacity(sale_rows.len());
     for srow in sale_rows {
         let sale_id: String = srow.get("sale_id");
@@ -1164,82 +1259,16 @@ pub async fn list_sales_history(
         let raw_refunded: i64 = srow.get("already_refunded_minor");
         let is_cancelled_raw: i64 = srow.get("is_cancelled");
         let is_cancelled = is_cancelled_raw != 0;
-
-        let line_rows = sqlx::query(
-            "SELECT sl.id AS line_id,
-                    sl.line_no AS line_no,
-                    sl.product_id AS product_id,
-                    sl.product_name AS product_name,
-                    COALESCE(sl.department_id, p.department_id) AS category_id,
-                    d.name AS category_name,
-                    d.parent_id AS parent_category_id,
-                    sl.quantity AS quantity,
-                    sl.unit_selling_price_minor AS unit_selling_price_minor,
-                    sl.discount_minor AS discount_minor,
-                    sl.line_total_minor AS line_total_minor,
-                    sl.unit_cost_minor AS unit_cost_minor,
-                    sl.line_cost_minor AS line_cost_minor,
-                    sl.warranty_start AS warranty_start,
-                    sl.warranty_end AS warranty_end,
-                    sl.unit_id AS unit_id,
-                    u.imei AS imei
-             FROM sale_lines sl
-             LEFT JOIN products p ON p.id = sl.product_id
-             LEFT JOIN departments d ON d.id = COALESCE(sl.department_id, p.department_id)
-             LEFT JOIN units u ON u.id = sl.unit_id
-             WHERE sl.sale_id = ?1
-             ORDER BY sl.line_no ASC",
-        )
-        .bind(&sale_id)
-        .fetch_all(&mut *conn)
-        .await?;
-
-        let mut lines = Vec::with_capacity(line_rows.len());
-        let mut lines_subtotal_minor = 0i64;
-        for lrow in line_rows {
-            let line_total_minor: i64 = lrow.get("line_total_minor");
-            let line_cost_minor: i64 = lrow.get("line_cost_minor");
-            lines_subtotal_minor = lines_subtotal_minor.saturating_add(line_total_minor);
-            lines.push(SaleHistoryLineRow {
-                line_id: lrow.get("line_id"),
-                line_no: lrow.get("line_no"),
-                product_id: lrow.get("product_id"),
-                product_name: lrow.get("product_name"),
-                category_id: lrow.get("category_id"),
-                category_name: lrow.get("category_name"),
-                parent_category_id: lrow.get("parent_category_id"),
-                quantity: lrow.get("quantity"),
-                unit_selling_price_minor: lrow.get("unit_selling_price_minor"),
-                discount_minor: lrow.get("discount_minor"),
-                line_total_minor,
-                unit_cost_minor: lrow.get("unit_cost_minor"),
-                line_cost_minor: Some(line_cost_minor),
-                line_profit_minor: Some(line_total_minor - line_cost_minor),
-                warranty_start: lrow.get("warranty_start"),
-                warranty_end: lrow.get("warranty_end"),
-                unit_id: lrow.get("unit_id"),
-                imei: lrow.get("imei"),
-            });
-        }
-
-        let raw_payments = list_sale_payments(&mut *conn, &sale_id).await?;
-        let payments = if raw_payments.is_empty() {
-            vec![SaleHistoryPaymentRow {
+        let lines = lines_by_sale.remove(&sale_id).unwrap_or_default();
+        let lines_subtotal_minor = subtotal_by_sale.remove(&sale_id).unwrap_or(0);
+        let payments = match payments_by_sale.remove(&sale_id) {
+            Some(payments) if !payments.is_empty() => payments,
+            _ => vec![SaleHistoryPaymentRow {
                 method: "cash".to_owned(),
                 wallet_id: None,
                 amount_minor: total_minor,
                 reference: None,
-            }]
-        } else {
-            raw_payments
-                .into_iter()
-                .map(|p| SaleHistoryPaymentRow {
-                    method: p.method,
-                    wallet_id: p.wallet_id,
-                    amount_minor: p.amount_minor,
-                    reference: p.reference,
-                })
-                .collect()
+            }],
         };
 
         let already_refunded_minor = if is_cancelled {

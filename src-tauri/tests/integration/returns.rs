@@ -762,7 +762,8 @@ async fn reviewed_missing_historical_wallet_can_be_cancelled_without_rewriting_s
     sqlx::query("DELETE FROM sale_wallet_provenance").execute(&pool).await.expect("fixture");
     sqlx::query("DROP TRIGGER sale_payments_no_update").execute(&pool).await.expect("fixture");
     sqlx::query("UPDATE sale_payments SET wallet_id=NULL WHERE sale_id=?1").bind(&sale.sale_id).execute(&pool).await.expect("fixture");
-    sqlx::query("CREATE TRIGGER sale_payments_no_update BEFORE UPDATE ON sale_payments BEGIN SELECT RAISE(ABORT, 'sale_payments is append-only'); END;").execute(&pool).await.expect("restore trigger");
+    // Restore the 0069 guard: recorded columns immutable, effective wallet may move.
+    sqlx::query("CREATE TRIGGER sale_payments_no_update BEFORE UPDATE ON sale_payments WHEN NEW.id IS NOT OLD.id OR NEW.sale_id IS NOT OLD.sale_id OR NEW.payment_no IS NOT OLD.payment_no OR NEW.method IS NOT OLD.method OR NEW.amount_minor IS NOT OLD.amount_minor OR NEW.reference IS NOT OLD.reference OR NEW.occurred_at IS NOT OLD.occurred_at OR NEW.wallet_id IS NOT OLD.wallet_id BEGIN SELECT RAISE(ABORT, 'sale_payments is append-only'); END;").execute(&pool).await.expect("restore trigger");
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager");
     let cases = sales::wallet_review_cases(&pool, tokens.as_ref(), &sale.sale_id).await.expect("cases");
     assert!(cases[0].recorded_wallet_id.is_none());

@@ -25,6 +25,7 @@ import { readAppearance } from '../../api/appearance';
 import { whoami, type Session } from '../../api/identity';
 import { posCatalog, type PosCatalog, type PosProduct } from '../../api/pos';
 import { money, num, pcsText } from '../../ui/format';
+import { hiddenCount, LIST_PAGE, windowOf } from '../../ui/list-window';
 import ImeiCheckModal from '../store/ImeiCheckModal.vue';
 import NewUsedPhoneModal from '../store/NewUsedPhoneModal.vue';
 import type { RegisteredUsedPhone } from '../../api/brands';
@@ -304,17 +305,23 @@ function matchesFilters(card: {
   return true;
 }
 
+/**
+ * Rendered cards per shelf, capped like the sales list; search and filters
+ * still run over every card, and «اعرض … كمان» widens the window.
+ */
+const shelfLimits = ref<Record<'new' | 'used', number>>({ new: LIST_PAGE, used: LIST_PAGE });
+watch([query, brandFilter, typeFilter, categoryFilter, sortMode], () => {
+  shelfLimits.value = { new: LIST_PAGE, used: LIST_PAGE };
+});
+
 const shelves = computed(() =>
   (
     [
       { kind: 'new', label: 'جديد', icon: 'sparkles', cards: newCards.value, totals: newTotals.value },
       { kind: 'used', label: 'مستعمل', icon: 'recycle', cards: usedCards.value, totals: usedTotals.value },
     ] as const
-  ).map((shelf) => ({
-    ...shelf,
-    companies: companyCounts(shelf.cards),
-    warranty: warrantyText(shelf.kind === 'new' ? warrantyMonths.value.new : warrantyMonths.value.used),
-    cards: sortShelfCards(
+  ).map((shelf) => {
+    const allCards = sortShelfCards(
       shelf.cards.filter(matchesFilters).flatMap((card) => {
         const view = searchShelfCard(card, query.value);
         if (view === null) return [];
@@ -322,7 +329,11 @@ const shelves = computed(() =>
         return [
           {
             ...card,
-            handsets: view.handsets,
+            // One model can hold thousands of handsets; the expanded rows
+            // are capped too. IMEI search narrows before this, so a searched
+            // device is never the one cut off.
+            handsets: windowOf(view.handsets, LIST_PAGE),
+            handsetsHidden: hiddenCount(view.handsets.length, Math.min(view.handsets.length, LIST_PAGE)),
             view,
             key,
             expanded: isCardExpanded(key, expansion.value, view.autoExpand),
@@ -333,8 +344,16 @@ const shelves = computed(() =>
         ];
       }),
       sortMode.value,
-    ),
-  })),
+    );
+    return {
+      ...shelf,
+      companies: companyCounts(shelf.cards),
+      warranty: warrantyText(shelf.kind === 'new' ? warrantyMonths.value.new : warrantyMonths.value.used),
+      totalCards: allCards.length,
+      allKeys: allCards.map((c) => c.key),
+      cards: windowOf(allCards, shelfLimits.value[shelf.kind]),
+    };
+  }),
 );
 
 /** Table width, for the full-width rows under a model. */
@@ -636,10 +655,10 @@ function receiveMore(productId: string): void {
         </div>
         <div class="shelf-tools">
           <span class="muted">{{ num(shelf.totals.models) }} موديل · مرتبة: {{ PHONE_SORT_LABELS[sortMode] }}</span>
-          <button type="button" class="btn ghost sm" :data-expand-all="shelf.kind" @click="setAllDetails(shelf.cards.map((c) => c.key), true)">
+          <button type="button" class="btn ghost sm" :data-expand-all="shelf.kind" @click="setAllDetails(shelf.allKeys, true)">
             افتح الكل
           </button>
-          <button type="button" class="btn ghost sm" :data-collapse-all="shelf.kind" @click="setAllDetails(shelf.cards.map((c) => c.key), false)">
+          <button type="button" class="btn ghost sm" :data-collapse-all="shelf.kind" @click="setAllDetails(shelf.allKeys, false)">
             اقفل الكل
           </button>
         </div>
@@ -782,6 +801,12 @@ function receiveMore(productId: string): void {
                 </td>
               </tr>
 
+              <tr v-if="card.handsetsHidden > 0" :key="`${card.productId}-more`" class="gap-row">
+                <td :colspan="colCount">
+                  <Icon name="info" />
+                  وفي {{ num(card.handsetsHidden) }} جهاز كمان من الموديل ده مش معروضين هنا — ابحث برقم الـIMEI عشان توصله على طول.
+                </td>
+              </tr>
               <tr v-if="card.unregistered > 0" :key="`${card.productId}-gap`" class="gap-row">
                 <td :colspan="colCount">
                   <Icon name="info" />
@@ -794,7 +819,17 @@ function receiveMore(productId: string): void {
         </tbody>
       </table>
 
-      <p v-else class="note">
+      <button
+        v-if="shelf.totalCards > shelf.cards.length"
+        type="button"
+        class="btn ghost sv-more"
+        :data-phone-shelf-more="shelf.kind"
+        @click="shelfLimits[shelf.kind] += LIST_PAGE"
+      >
+        اعرض {{ num(Math.min(LIST_PAGE, hiddenCount(shelf.totalCards, shelf.cards.length))) }} موديل كمان (فاضل {{ num(hiddenCount(shelf.totalCards, shelf.cards.length)) }})
+      </button>
+
+      <p v-if="shelf.cards.length === 0" class="note">
         <Icon name="info" />
         <span v-if="query">
           مفيش {{ shelf.label }} بالبحث ده — جرّب اسم الموديل أو آخر أرقام الـIMEI.

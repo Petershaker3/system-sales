@@ -3521,8 +3521,9 @@ fn wallet_groups_and_payment_attribution_migration_backfills_without_losing_the_
     for required in [
         "pub async fn list_payment_wallets",
         "pub async fn primary_payment_wallet",
-        "sale_effective_wallet_attribution",
-        "COALESCE(e.wallet_id,sp.wallet_id)",
+        // 0069: attribution is materialised on the payment row; the view
+        // remains only for validation triggers.
+        "sp.effective_wallet_id = ?1",
     ] {
         assert!(
             repo.contains(required),
@@ -3608,7 +3609,7 @@ fn every_money_flow_names_its_wallet_number() {
     // order and no method match that could count the same money for two numbers.
     let repo = code_only(WALLET_REPOSITORY);
     for required in [
-        "sale_effective_wallet_attribution",
+        "sp.effective_wallet_id = ?1",
         "WHERE kind = 'payment' AND wallet_id = ?1",
         "WHERE pay_wallet_id = ?1",
         "cancellation_refund_wallet_id = ?1",

@@ -9,6 +9,8 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
+import { createImageCache } from './images-cache.ts';
+
 export interface ProductImage {
   readonly productId: string;
   readonly file: string;
@@ -18,19 +20,40 @@ export interface ProductImage {
   readonly dataUrl: string;
 }
 
+/**
+ * The product images, read once and kept.
+ *
+ * Every read is every image file base64-encoded in one IPC answer, and the
+ * till, the catalogue and the settings card each asked for the whole set on
+ * every visit. The set only changes through the two calls below, so it is
+ * cached here and patched in place when one of them succeeds; concurrent
+ * readers share the one in-flight read. A failed read is not cached. The
+ * cache still expires after a minute: a companion phone can store an image
+ * through the LAN service without this frontend ever seeing the write.
+ */
+const IMAGES_TTL_MS = 60_000;
+const imageCache = createImageCache<ProductImage>(
+  () => invoke<ProductImage[]>('list_product_images'),
+  IMAGES_TTL_MS,
+);
+
 /** List all stored product images for the store, sales screen, and settings. */
-export async function listProductImages(): Promise<ProductImage[]> {
-  return invoke<ProductImage[]>('list_product_images');
+export function listProductImages(): Promise<ProductImage[]> {
+  return imageCache.list();
 }
 
 /** Store or replace a product's 192×192 JPEG thumbnail. */
-export async function setProductImage(productId: string, dataUrl: string): Promise<ProductImage> {
-  return invoke<ProductImage>('set_product_image', { productId, dataUrl });
+export function setProductImage(productId: string, dataUrl: string): Promise<ProductImage> {
+  return imageCache.set(productId, () =>
+    invoke<ProductImage>('set_product_image', { productId, dataUrl }),
+  );
 }
 
 /** Remove a product's stored 192×192 JPEG thumbnail. */
-export async function removeProductImage(productId: string): Promise<void> {
-  return invoke<void>('remove_product_image', { productId });
+export function removeProductImage(productId: string): Promise<void> {
+  return imageCache.remove(productId, () =>
+    invoke<void>('remove_product_image', { productId }),
+  );
 }
 
 /** Read the optional 192×192 JPEG shop logo data URL, or `null` if none is stored (`ADR-022` §2.2). */
