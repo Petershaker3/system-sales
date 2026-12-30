@@ -13,7 +13,7 @@ test('fifteen digits is an IMEI, wherever the scan happened', () => {
 });
 
 test('a pairing line keeps its own kind, so the link screen can take it', () => {
-  const reading = classifyScan('MSHOP-PAIR|v1|محل النور|192.168.1.20:8787|PAIR-8787');
+  const reading = classifyScan('MSHOP-PAIR|v1|محل النور|192.168.1.20:8787|PAIR-7K2Q-9M4X-3T8P');
   assert.equal(reading.kind, 'pair');
   assert.equal(reading.digits, '', 'a pairing payload is not a number field');
 });

@@ -92,8 +92,11 @@ export interface CompanionIntakeApplied {
 export interface CompanionStatus {
   readonly hostIp: string;
   readonly port: number;
+  /** Owner-only: a seller's DTO carries empty codes and payloads (`0067`). */
   readonly pairCode: string;
   readonly pairPayload: string;
+  /** When the single-use pairing window closes; `null` for a seller view. */
+  readonly pairCodeExpiresAt: number | null;
   /** The responder reports its own bind; a port someone else took is not "running". */
   readonly running: boolean;
   readonly pairedDevices: readonly PairedDevice[];
@@ -102,7 +105,7 @@ export interface CompanionStatus {
   readonly pendingIntakes: readonly CompanionIntakeDraft[];
   /** This device's own queue: on the handset, what is waiting to be sent. */
   readonly outbox: readonly CompanionIntakeDraft[];
-  /** Pushes turned away for the wrong pair code, so a knock is visible (`ADR-042`). */
+  /** Pushes turned away for failed authentication, so a knock is visible. */
   readonly rejectedPushes: number;
   readonly remoteEnabled: boolean;
   readonly remoteCode: string;

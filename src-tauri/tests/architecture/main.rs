@@ -3713,6 +3713,13 @@ fn the_companion_link_reports_the_wire_and_never_invents_state() {
         "LAN_SERVER_RUNNING",
         "running: true",
         "last_remote_sync_at",
+        // `0067`: no shipped default codes, no in-memory staging, no open CORS.
+        "Access-Control-Allow-Origin: *",
+        "fn flush_lan_state",
+        "LAN_STAGED",
+        "LAN_HELLOS",
+        "stage_lan_effect",
+        "set_lan_credentials",
     ] {
         assert!(
             !service.contains(gone),
@@ -3727,10 +3734,14 @@ fn the_companion_link_reports_the_wire_and_never_invents_state() {
         "\"/api/companion/hello\"",
         "\"/api/companion/intake\"",
         "MAX_INTAKE_BODY_BYTES",
-        "Access-Control-Allow-Origin: *",
         "fn read_lan_request",
-        "note_lan_response(&response, effect)",
-        "fn flush_lan_state",
+        // `0067` durability + per-device credentials.
+        "insert_intake_if_absent",
+        "record_nonce_if_absent",
+        "revoke_device",
+        "record_shop_expense_for_intake",
+        "is_legacy_default_code",
+        "allowed_cors_origin",
         "fn lan_introduce",
         "fn push_pending",
         "fn accept_intake",
@@ -3748,8 +3759,8 @@ fn the_companion_link_reports_the_wire_and_never_invents_state() {
     // remember comes out. A method that reached for the globals could not be
     // tested without racing every other test in the binary.
     assert!(
-        service.contains("pub fn handle_lan_request(req: &LanRequest, state: &LanState)"),
-        "the responder's routing must take its state as an argument (`ADR-042`)"
+        service.contains("pub async fn handle_lan_request(pool: &SqlitePool, req: &LanRequest)"),
+        "the responder answers against the durable store, committing before the 202 (`0067`)"
     );
 
     for required in [

@@ -321,6 +321,7 @@ pub fn run() {
             // same page (`ADR-042`).
             #[cfg(not(any(target_os = "android", target_os = "ios")))]
             services::companion::spawn_lan_companion_listener(
+                pool.clone(),
                 domain::companion::DEFAULT_COMPANION_PORT,
             );
 

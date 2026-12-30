@@ -57,7 +57,7 @@ function decodeMatrix(modules: readonly (readonly boolean[])[]): string | null {
 }
 
 test('the pairing QR the computer shows is readable, and reads back exactly what it printed', async () => {
-  const payload = 'MSHOP-PAIR|v1|سنتر بيتر للموبايلات|192.168.1.10:8787|PAIR-8787';
+  const payload = 'MSHOP-PAIR|v1|سنتر بيتر لل|192.168.1.10:8787|PAIR-7K2Q-9M4X-3T8P';
   const qr = await buildPairQr(payload);
 
   assert.equal(qr.payload, payload);
@@ -72,40 +72,43 @@ test('the pairing QR the computer shows is readable, and reads back exactly what
 test('an Arabic shop name survives the round trip', async () => {
   // UTF-8 is declared in the code; without it a decoder guesses and the name
   // arrives as question marks.
-  const payload = 'MSHOP-PAIR|v1|محل النور للموبايلات|192.168.1.7:8787|PAIR-1234';
+  const payload = 'MSHOP-PAIR|v1|محل النور لل|192.168.1.7:8787|PAIR-7K2Q-9M4X-3T8P';
   const qr = await buildPairQr(payload);
   const read = decodeMatrix(qr.modules);
   assert.equal(read, payload);
-  assert.ok(read?.includes('محل النور للموبايلات'), 'the shop reads its own name on the phone');
+  assert.ok(read?.includes('محل النور لل'), 'the shop reads its own name on the phone');
 });
 
-test('a long name still fits, and still decodes', async () => {
+test('the longest payload the desktop prints still fits, and still decodes', async () => {
+  // The desktop truncates the shop name to 12 chars inside the payload
+  // (`0067`): with the long CSPRNG code, that is what keeps the QR at a
+  // density a phone camera reads in shop light.
   const payload =
     'MSHOP-PAIR|v1|' +
-    'محل الموبايلات الطاحونة فرع وسط البلد'.repeat(2) +
-    '|192.168.100.200:8787|PAIR-8787';
+    'محل الموبايلات الطاحو'.slice(0, 12) +
+    '|192.168.100.200:8787|PAIR-7K2Q-9M4X-3T8P';
   const qr = await buildPairQr(payload);
-  assert.ok(qr.size > 45, 'a longer line makes a bigger code, not a truncated one');
+  assert.ok(qr.size <= 49, 'the printed payload stays scannable');
   assert.equal(decodeMatrix(qr.modules), payload);
 });
 
 test('what the QR carries is what the phone will act on', async () => {
   // The two halves have to agree: an encoder that produced a beautiful code the
   // app cannot parse would be the same bug wearing a new hat.
-  const payload = 'MSHOP-PAIR|v1|سنتر بيتر للموبايلات|192.168.1.10:8787|PAIR-8787';
+  const payload = 'MSHOP-PAIR|v1|سنتر بيتر لل|192.168.1.10:8787|PAIR-7K2Q-9M4X-3T8P';
   const read = decodeMatrix((await buildPairQr(payload)).modules);
   assert.ok(read !== null);
   assert.deepEqual(parsePairPayload(read), {
-    shopName: 'سنتر بيتر للموبايلات',
+    shopName: 'سنتر بيتر لل',
     host: '192.168.1.10',
     port: 8787,
-    pairCode: 'PAIR-8787',
+    pairCode: 'PAIR-7K2Q-9M4X-3T8P',
   });
   assert.equal(looksLikePairPayload(read), true);
 });
 
 test('the owner’s follow-up code is a real code too', async () => {
-  const payload = 'MSHOP-REMOTE|v1|محل النور للموبايلات|RMT-9042';
+  const payload = 'MSHOP-REMOTE|v1|محل النور لل|RMT-7K2Q-9M4X-3T8P';
   const qr = await buildPairQr(payload);
   assert.equal(decodeMatrix(qr.modules), payload);
   // …and the pairing parser does not swallow it (ADR-042).
@@ -122,7 +125,7 @@ test('an empty payload is refused instead of drawn', async () => {
 });
 
 test('the matrix has the marks every QR code has, and a quiet zone', async () => {
-  const qr = await buildPairQr('MSHOP-PAIR|v1|متجر|192.168.1.20:8787|PAIR-8787');
+  const qr = await buildPairQr('MSHOP-PAIR|v1|متجر|192.168.1.20:8787|PAIR-7K2Q-9M4X-3T8P');
   assert.equal(hasQrShape(qr.modules), true);
   assert.equal(QUIET_ZONE, 4);
 

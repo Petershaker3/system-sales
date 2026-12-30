@@ -76,7 +76,7 @@ async function onPairNewDevice(): Promise<void> {
     companion.value = await pairCompanionDevice(name, model);
     newDeviceName.value = '';
     newDeviceModel.value = '';
-    toast(`اتربط «${name}» على شبكة المحل بنجاح`, 'ok');
+    toast(`اتسجّل «${name}» — الربط الفعلي بمسح باركود الربط من الموبايل`, 'ok');
   } catch (err) {
     toast(describeError(err), 'err');
   }
@@ -85,7 +85,7 @@ async function onPairNewDevice(): Promise<void> {
 async function onUnpairDevice(id: string, name: string): Promise<void> {
   try {
     companion.value = await unpairCompanionDevice(id);
-    toast(`اتفصل «${name}» من الكمبيوتر`, 'info');
+    toast(`اتفصل «${name}» ومفتاحه اتلغى — مش هيرجع غير بباركود ربط جديد`, 'info');
   } catch (err) {
     toast(describeError(err), 'err');
   }
@@ -328,7 +328,7 @@ onMounted(() => {
           :width="140"
         />
         <div class="stack" style="gap: 4px">
-          <b>كود متابعة المالك من برّه المحل: <bdi dir="ltr" class="mono">{{ companion?.remoteCode ?? 'RMT-9042' }}</bdi></b>
+          <b>كود متابعة المالك من برّه المحل: <bdi dir="ltr" class="mono">{{ companion?.remoteCode ?? '' }}</bdi></b>
           <span class="muted">
             مشفّر، وللقراءة فقط للمالك — البيع والماسح والاستلام يفضلوا من داخل المحل بس.
           </span>

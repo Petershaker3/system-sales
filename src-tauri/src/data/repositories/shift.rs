@@ -146,9 +146,32 @@ pub async fn insert_expense(
     conn: &mut SqliteConnection,
     expense: &ExpenseRecord,
 ) -> Result<(), sqlx::Error> {
+    insert_expense_with_request(conn, expense, None).await
+}
+
+/// The expense a companion intake already recorded, if any (`0067`): the
+/// idempotency identity that makes accepting the same phone draft twice
+/// record the money once.
+pub async fn find_expense_id_by_companion_request(
+    conn: &mut SqliteConnection,
+    request_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT id FROM expenses WHERE companion_request_id = ?1",
+    )
+    .bind(request_id)
+    .fetch_optional(&mut *conn)
+    .await
+}
+
+pub async fn insert_expense_with_request(
+    conn: &mut SqliteConnection,
+    expense: &ExpenseRecord,
+    companion_request_id: Option<&str>,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
-        "INSERT INTO expenses (id, shift_id, paid_from, category, amount_minor, note, created_by, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        "INSERT INTO expenses (id, shift_id, paid_from, category, amount_minor, note, created_by, created_at, companion_request_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
     )
     .bind(expense.id.as_str())
     // A genuine NULL for money that never left the drawer (`ADR-043`); the table's
@@ -160,6 +183,7 @@ pub async fn insert_expense(
     .bind(expense.note.as_ref().map(|n| n.as_str()))
     .bind(expense.created_by.as_str())
     .bind(expense.created_at.as_millis())
+    .bind(companion_request_id)
     .execute(&mut *conn)
     .await?;
     Ok(())
