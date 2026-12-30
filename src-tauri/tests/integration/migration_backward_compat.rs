@@ -671,7 +671,7 @@ const ALL_MIGRATIONS: [(i64, &str, &str); 69] = [
     (66, "whatsapp open log", mobile_shop_system_lib::data::migrations::WHATSAPP_OPEN_LOG),
     (67, "companion security durability", mobile_shop_system_lib::data::migrations::COMPANION_SECURITY_DURABILITY),
     (68, "approval operation binding", mobile_shop_system_lib::data::migrations::APPROVAL_OPERATION_BINDING),
-    (69, "effective wallet materialised", mobile_shop_system_lib::data::migrations::EFFECTIVE_WALLET_MATERIALIZED),
+    (69, "effective wallet materialized", mobile_shop_system_lib::data::migrations::EFFECTIVE_WALLET_MATERIALIZED),
 ];
 
 async fn at_real_migration_version(dir: &std::path::Path, max_version: i64) -> SqlitePool {
@@ -1081,7 +1081,7 @@ async fn sqlx_ledger_metadata_matches_migration_source_and_accepts_reconstructed
     .fetch_all(&fresh_pool)
     .await
     .expect("read _sqlx_migrations from db::open");
-    assert_eq!(rows.len(), 68);
+    assert_eq!(rows.len(), 69);
 
     for (idx, (version, description, success, checksum)) in rows.iter().enumerate() {
         let (expected_v, expected_desc, expected_sql) = ALL_MIGRATIONS[idx];
