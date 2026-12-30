@@ -20,7 +20,7 @@
 .pin-dots i { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--border-strong); }
 .pin-dots i.on { background: var(--accent-fill); border-color: var(--accent-fill); }
 .numpad { display: grid; grid-template-columns: repeat(3, 76px); gap: 10px; justify-content: center; direction: ltr; margin-top: 12px; }
-.numpad button { height: 58px; border-radius: var(--r-m); border: 1px solid var(--border); background: var(--surface-2); font-size: 1.35rem; font-weight: 600; display: grid; place-items: center; }
+.numpad button { height: 58px; border-radius: var(--r-m); border: 1px solid var(--border-strong); background: var(--surface-2); font-size: 1.35rem; font-weight: 600; display: grid; place-items: center; }
 .numpad button:hover { background: var(--surface-3); }
 .demo-hint { margin-top: 16px; font-size: .8rem; color: var(--muted); background: var(--surface-2); border: 1px dashed var(--border-strong); border-radius: var(--r-s); padding: 6px 10px; }
 .shake { animation: shake .38s; }

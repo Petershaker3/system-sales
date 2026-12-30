@@ -632,12 +632,12 @@ await sleep(300);
 const handoff2 = await page.evaluate(() => ({
   modal: document.querySelector('.overlay .modal')?.textContent ?? '',
   activeValue: document.activeElement?.value ?? null,
-  activeTag: document.activeElement?.tagName ?? '',
+  activeIsWizQty: document.activeElement?.hasAttribute('data-wiz-qty') ?? false,
 }));
 check(
-  'a saved item arrives already chosen in the purchase-invoice receiving, cursor in quantity',
-  handoff2.modal.includes('جراب سيليكون شفاف') && handoff2.activeTag === 'INPUT' && handoff2.activeValue === '',
-  JSON.stringify({ activeTag: handoff2.activeTag, activeValue: handoff2.activeValue }),
+  'a saved item arrives already chosen in the purchase-invoice receiving, cursor in the quantity field [data-wiz-qty]',
+  handoff2.modal.includes('جراب سيليكون شفاف') && handoff2.activeIsWizQty && handoff2.activeValue === '',
+  JSON.stringify(handoff2),
 );
 await page.keyboard.press('Escape');
 await sleep(300);
@@ -691,16 +691,16 @@ await sleep(300);
   await open.keyboard.press('Enter');
   await open.waitForSelector('#ni-name', { hidden: true, timeout: 4000 });
   await open
-    .waitForFunction(() => document.activeElement?.tagName === 'INPUT' && document.activeElement?.value === '', { timeout: 3000 })
+    .waitForFunction(() => document.activeElement?.hasAttribute('data-wiz-qty') && document.activeElement?.value === '', { timeout: 3000 })
     .catch(() => {});
   const landed = await open.evaluate(() => ({
-    active: document.activeElement?.tagName ?? '',
+    activeIsWizQty: document.activeElement?.hasAttribute('data-wiz-qty') ?? false,
     qty: document.activeElement?.value ?? null,
     modal: document.querySelector('.overlay .modal')?.textContent ?? '',
   }));
   check(
-    'an open shop walks the new item straight into the quantity box, with no password in the way',
-    landed.active === 'INPUT' && landed.qty === '' && landed.modal.includes('جراب من غير حساب'),
+    'an open shop walks the new item straight into the quantity field [data-wiz-qty], with no password in the way',
+    landed.activeIsWizQty && landed.qty === '' && landed.modal.includes('جراب من غير حساب'),
     JSON.stringify(landed),
   );
   await open.screenshot({ path: path.join(OUT, '66-handoff-open-shop.png') });

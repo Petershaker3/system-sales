@@ -431,7 +431,7 @@ onBeforeUnmount(() => {
 }
 .drop-zone-on {
   border-color: var(--accent);
-  background: rgba(10, 124, 90, 0.06);
+  background: var(--ok-soft);
 }
 .row-actions {
   display: flex;

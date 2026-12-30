@@ -1461,11 +1461,11 @@ const startedLabel = computed(() =>
   color: var(--ok);
 }
 .sc-fb-warn {
-  background: var(--warn-soft, rgba(217, 119, 6, 0.12));
+  background: var(--warn-soft);
   color: var(--warn);
 }
 .sc-fb-err {
-  background: var(--err-soft, rgba(220, 38, 38, 0.12));
+  background: var(--err-soft);
   color: var(--err);
 }
 .sc-filter-row {
@@ -1587,7 +1587,7 @@ const startedLabel = computed(() =>
 }
 .sc-unit-chip.missing {
   border-color: var(--err);
-  background: var(--err-soft, rgba(220, 38, 38, 0.1));
+  background: var(--err-soft);
   color: var(--err);
 }
 .chip-status {

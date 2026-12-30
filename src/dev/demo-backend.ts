@@ -603,22 +603,52 @@ function demoLuhn(imei: string): boolean {
   }
   return sum % 10 === 0;
 }
-let approvedOnce = false;
-let approvedOperation: { kind: string; target: string | null; amountMinor: number | null } | null = null;
+interface DemoApprovalOperation { kind: string; target: string | null; amountMinor: number | null }
+let approvedOperation: DemoApprovalOperation | null = null;
+let approvedSessionUserId: string | null = null;
 let approvedUntil = 0;
+/** Nested calls an already-approved exchange makes (its inner return/discount). */
+let approvalBypassDepth = 0;
 
 /**
- * Whether a sensitive command may run without a fresh owner PIN.
- *
- * `ADR-039`: in the open-shop demo the operator is the owner, and Rust mints the
- * approval for the open session itself, so nothing here waits for a PIN no account
- * has. Everywhere else the shipped rule stands: one approval, spent once.
+ * Owner-PIN approval in the demo, mirroring Rust (`ADR-017` §3, `0068`): the
+ * approval is bound to the session that asked and to the exact operation —
+ * kind, target and amount, absence included — and is spent once. A mismatch
+ * refuses and leaves the approval unspent, exactly like the real backend.
+ * `ADR-039`: with no account yet the first sensitive operation asks for the
+ * claim; it never approves itself.
  */
-const ownerApprovalHolds = () => {
-  // No account yet: the first sensitive operation asks for the claim, it
-  // does not approve itself.
+const requireOwnerApproval = (expected: DemoApprovalOperation): void => {
   if (!claimed) fail('OWNER_ACCOUNT_SETUP_REQUIRED');
-  return approvedOnce && approvedOperation !== null && now() <= approvedUntil;
+  if (approvalBypassDepth > 0) return;
+  const held = approvedOperation;
+  if (
+    held === null ||
+    approvedSessionUserId === null ||
+    approvedSessionUserId !== current?.id ||
+    now() > approvedUntil ||
+    held.kind !== expected.kind ||
+    held.target !== expected.target ||
+    held.amountMinor !== expected.amountMinor
+  ) {
+    fail('OWNER_APPROVAL_REQUIRED');
+  }
+};
+/** Spend the approval for exactly this operation (re-checked, then cleared). */
+const spendOwnerApproval = (expected: DemoApprovalOperation): void => {
+  requireOwnerApproval(expected);
+  if (approvalBypassDepth > 0) return;
+  approvedOperation = null;
+  approvedSessionUserId = null;
+  approvedUntil = 0;
+};
+const op = (kind: string, target: string | null = null, amountMinor: number | null = null): DemoApprovalOperation =>
+  ({ kind, target, amountMinor });
+/** A new session never inherits the last one's approval. */
+const clearOwnerApproval = (): void => {
+  approvedOperation = null;
+  approvedSessionUserId = null;
+  approvedUntil = 0;
 };
 interface DemoProductImage {
   productId: string;
@@ -2707,6 +2737,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const user = users.find((u) => u.id === str(args, 'userId') && !u.disabled);
     if (user === undefined || user.password !== str(args, 'password')) fail('INVALID_CREDENTIALS');
     current = user ?? null;
+    clearOwnerApproval();
     freshUntil = 0;
     return session();
   },
@@ -2716,6 +2747,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (user.pin === null) fail('PIN_NOT_SET');
     if (user.pin !== str(args, 'pin')) fail('INVALID_CREDENTIALS');
     current = user;
+    clearOwnerApproval();
     freshUntil = 0;
     return session();
   },
@@ -2739,8 +2771,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     target.pin = pin;
   },
   // The owner's PIN approval (ADR-017 §3): any session may ask, only an active
-  // manager's PIN answers. No demo command is sensitive yet, so nothing spends
-  // the approval; the prompt can still be seen working.
+  // manager's PIN answers, bound to this session and the exact operation.
   approve_with_owner_pin: (args) => {
     requireUser();
     const approver = users.find((u) => u.id === str(args, 'approverId')) ?? fail('INVALID_CREDENTIALS');
@@ -2748,16 +2779,16 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (approver.disabled) fail('ACCOUNT_DISABLED');
     if (approver.pin === null) fail('PIN_NOT_SET');
     if (approver.pin !== str(args, 'pin')) fail('INVALID_CREDENTIALS');
-    const op = (args?.['operation'] ?? {}) as Record<string, unknown>;
-    const kind = typeof op['kind'] === 'string' ? op['kind'] : '';
+    const operation = (args?.['operation'] ?? {}) as Record<string, unknown>;
+    const kind = typeof operation['kind'] === 'string' ? operation['kind'] : '';
     if (!kind) fail('OWNER_APPROVAL_REQUIRED');
     approvedOperation = {
       kind,
-      target: typeof op['target'] === 'string' ? op['target'] : null,
-      amountMinor: typeof op['amountMinor'] === 'number' ? op['amountMinor'] : null,
+      target: typeof operation['target'] === 'string' ? operation['target'] : null,
+      amountMinor: typeof operation['amountMinor'] === 'number' ? operation['amountMinor'] : null,
     };
+    approvedSessionUserId = requireUser().id;
     approvedUntil = now() + 2 * 60_000;
-    approvedOnce = true;
   },
   // The recovery code (ADR-017 §4): the same rules as Rust, minus the lockout.
   recover_password_with_code: (args) => {
@@ -2787,6 +2818,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   logout: () => {
     current = null;
+    clearOwnerApproval();
     freshUntil = 0;
   },
   password_change_required: () => false,
@@ -3106,8 +3138,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
 
     const limitPct = Number(appearance.discountLimitPct ?? '5');
     if (totalDiscount > 0 && totalDiscount * 100 > grossSubtotal * limitPct) {
-      if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-      approvedOnce = false;
+      spendOwnerApproval(op('sale_discount', null, totalDiscount));
     }
 
     const rawCustomerId = str(args, 'customerId').trim() || null;
@@ -3303,10 +3334,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   cancel_sale: (args) => {
     const user = requireManager(false);
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    approvedOnce = false;
-
     const saleId = str(args, 'saleId').trim();
+    spendOwnerApproval(op('sale_cancel', saleId));
     const reason = str(args, 'reason').trim();
     if (!reason) fail('SALE_REVERSAL_REASON_REQUIRED');
     const orig =
@@ -3743,9 +3772,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
       correctionSales().find((s) => s.id === saleId && s.kind === 'sale') ??
       fail('SALE_NOT_FOUND');
     requireInvoiceOwnership(user, orig);
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    approvedOnce = false;
     if (orig.isCancelled) fail('SALE_ALREADY_CANCELLED');
+    spendOwnerApproval(op('sale_return', saleId));
 
     const reason = str(args, 'reason').trim();
     if (!reason || reason.length > 240) fail('SALE_RETURN_REASON_REQUIRED');
@@ -4065,14 +4093,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
         (s) => s.id === str(args, 'originalSaleId').trim() && s.kind === 'sale'
       ) ?? fail('SALE_NOT_FOUND');
     requireInvoiceOwnership(user, orig);
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    // Keep approvedOnce = true for the inner record_sale_return call, and also allow any discount in the new sale
-    const returnOutcome = handlers['record_sale_return']!({
-      saleId: args?.['originalSaleId'],
-      lines: args?.['returnLines'],
-      reason: args?.['reason'],
-      refundPayments: args?.['refundPayments'],
-    }) as {
+    spendOwnerApproval(op('sale_exchange', orig.id));
+    // The one approval covers the exchange whole: its inner return and any
+    // discount on the new sale ride inside it, like Rust's single gate.
+    approvalBypassDepth += 1;
+    let returnOutcome: {
       returnId: string;
       reversalSaleId: string;
       returnReference: string;
@@ -4082,21 +4107,30 @@ const handlers: Record<string, (args: Args) => unknown> = {
       damagedCostMinor?: number;
       exchangeSaleId: string | null;
     };
-
-    approvedOnce = true;
-    const saleOutcome = handlers['record_sale']!({
-      lines: args?.['newLines'],
-      invoiceDiscountMinor: args?.['newInvoiceDiscountMinor'] ?? 0,
-      surchargeMinor: args?.['newSurchargeMinor'] ?? 0,
-      payments: args?.['newPayments'],
-      customerId: args?.['customerId'],
-    }) as {
+    let saleOutcome: {
       saleId: string;
       reference: string;
       totalMinor: number;
       costTotalMinor?: number;
     };
-    approvedOnce = false;
+    try {
+    returnOutcome = handlers['record_sale_return']!({
+      saleId: args?.['originalSaleId'],
+      lines: args?.['returnLines'],
+      reason: args?.['reason'],
+      refundPayments: args?.['refundPayments'],
+    }) as typeof returnOutcome;
+
+    saleOutcome = handlers['record_sale']!({
+      lines: args?.['newLines'],
+      invoiceDiscountMinor: args?.['newInvoiceDiscountMinor'] ?? 0,
+      surchargeMinor: args?.['newSurchargeMinor'] ?? 0,
+      payments: args?.['newPayments'],
+      customerId: args?.['customerId'],
+    }) as typeof saleOutcome;
+    } finally {
+      approvalBypassDepth -= 1;
+    }
 
     const retRow = demoSaleReturns.find((r) => r.id === returnOutcome.returnId);
     if (retRow) {
@@ -4525,7 +4559,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   owner_edit_stock: (args) => {
     requireManager();
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    requireOwnerApproval(op('stock_owner_edit', str(args, 'productId')));
     const x = findProduct(str(args, 'productId'));
     const edit = ((args ?? {})['edit'] ?? {}) as Record<string, unknown>;
     const reason = typeof edit['reason'] === 'string' ? edit['reason'].trim() : '';
@@ -4544,7 +4578,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (supplierId !== null && !suppliers.some((supplier) => supplier.id === supplierId)) {
       fail('SUPPLIER_NOT_FOUND');
     }
-    approvedOnce = false;
+    spendOwnerApproval(op('stock_owner_edit', x.id));
     const oldQuantity = x.onHand;
     const newQuantity = quantity ?? oldQuantity;
     if (unitCostMinor !== null) {
@@ -4622,7 +4656,6 @@ const handlers: Record<string, (args: Args) => unknown> = {
       return receivingRequests.get(requestId);
     }
     const kind = str(args, 'receiptKind') === 'opening' ? 'opening' : 'supplier';
-    if (kind === 'opening' && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
 
     const supplierId = str(args, 'supplierId').trim() || null;
     const supplier =
@@ -4691,6 +4724,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
 
     const totalMinor = lines.reduce((sum, line) => sum + line.quantity * line.unitCostMinor, 0);
     if (paidMinor !== null && paidMinor > totalMinor) fail('PURCHASE_PAID_INVALID');
+    if (kind === 'opening') requireOwnerApproval(op('stock_opening_receive', null, totalMinor));
 
     const actor = requireUser();
     const snapshot = {
@@ -4794,7 +4828,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       purchaseInvoices.splice(0, purchaseInvoices.length, ...snapshot.invoices);
       throw err;
     }
-    if (kind === 'opening') approvedOnce = false;
+    if (kind === 'opening') spendOwnerApproval(op('stock_opening_receive', null, totalMinor));
     const invoice =
       kind === 'supplier' ? purchaseInvoices[purchaseInvoices.length - 1] : undefined;
     const result = {
@@ -4888,8 +4922,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   receive_opening_stock: (args) => {
     requireManager();
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    approvedOnce = false;
+    spendOwnerApproval(op('stock_opening_receive', null, numArg(args, 'quantity') * numArg(args, 'unitCostMinor')));
     return handlers['receive_stock']!({ ...args, receiptKind: 'opening' });
   },
   list_product_units: (args) => {
@@ -4940,9 +4973,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   reconcile_stock_count: (args) => {
     requireManager();
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
     const rawItems = Array.isArray(args?.['items']) ? (args['items'] as Record<string, unknown>[]) : [];
     const sessionId = typeof args?.['sessionId'] === 'string' ? args['sessionId'] : null;
+    requireOwnerApproval(op('stock_count_reconcile', sessionId));
     // Sale/receipt during counting (mirrors Rust): every frozen expectation
     // is checked BEFORE the approval is spent or anything is mutated, so a
     // changed balance refuses the whole count and names what to recount —
@@ -4985,7 +5018,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (changedNames.length > 0) {
       throw { code: 'STOCK_COUNT_CHANGED_DURING_COUNT', detail: changedNames.join('، ') };
     }
-    approvedOnce = false;
+    spendOwnerApproval(op('stock_count_reconcile', sessionId));
     let adjustedProducts = 0;
     let retiredUnits = 0;
     let netQuantityDelta = 0;
@@ -5208,11 +5241,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const u = requireUser();
     const isOpeningStock = Boolean(args?.['isOpeningStock']);
     const payoutFromDrawer = Boolean(args?.['payoutFromDrawer']);
-    if (isOpeningStock) {
-      requireManager();
-      if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-      approvedOnce = false;
-    }
+    if (isOpeningStock) requireManager();
     const category =
       categories.find((c) => c.id === str(args, 'categoryId')) ?? fail('PRODUCT_CATEGORY_NOT_FOUND');
     if (category.kind !== 'used' && category.kind !== 'phone') fail('PHONE_CATEGORY_NOT_PHONE');
@@ -5256,6 +5285,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (sellerNatIdRaw && !/^\d{14}$/.test(sellerNatIdRaw)) fail('UNIT_NATIONAL_ID_INVALID');
 
     const costMinor = Math.max(0, numArg(args, 'costMinor'));
+    if (isOpeningStock) spendOwnerApproval(op('used_phone_opening', null, costMinor));
+    else if (payoutFromDrawer && u.role !== 'manager' && costMinor > 100_000) {
+      spendOwnerApproval(op('used_phone_payout', null, costMinor));
+    }
     // The expected sale price is optional (`0035`): `null` is «the owner decides at
     // the counter», which is not the same as zero. A sent zero is still refused.
     const salePriceMinor =
@@ -5610,8 +5643,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const amountMinor = numArg(args, 'amountMinor');
     if (!(amountMinor > 0)) fail('EXPENSE_AMOUNT_INVALID');
     if (user.role !== 'manager' && amountMinor > 100_000) {
-      if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-      approvedOnce = false;
+      spendOwnerApproval(op('drawer_expense', null, amountMinor));
     }
     const note = str(args, 'note').trim() || null;
     expenses.push({
@@ -5729,8 +5761,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const reason = str(args, 'reason').trim();
     if (!reason || reason.length > 200) fail('CASH_MOVEMENT_REASON_INVALID');
     if (kind === 'owner_draw' && user.role !== 'manager') {
-      if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-      approvedOnce = false;
+      spendOwnerApproval(op('owner_draw', null, amountMinor));
     }
     cashMovements.push({
       id: newId('cm'),
@@ -6133,8 +6164,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (nextOpening !== w.openingBalanceMinor && !openingReason) {
       fail('WALLET_OPENING_REASON_REQUIRED');
     }
-    if (nextOpening !== w.openingBalanceMinor && !ownerApprovalHolds()) {
-      fail('OWNER_APPROVAL_REQUIRED');
+    if (nextOpening !== w.openingBalanceMinor) {
+      spendOwnerApproval(op('wallet_opening_edit', w.id, nextOpening));
     }
     if (nextOpening !== w.openingBalanceMinor) {
       // Documented, zero-amount: the opening change itself moves the balance.
@@ -6331,9 +6362,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   restore_saved_backup: (args) => {
     requireManager(false);
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
-    approvedOnce = false;
     const backupId = str(args, 'backupId').trim();
+    spendOwnerApproval(op('backup_restore_saved', backupId));
     const found =
       demoSavedBackups.find((b) => b.id === backupId) ??
       fail('BACKUP_NOT_FOUND');
@@ -6518,8 +6548,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   record_manual_repair_cancellation_date: (args) => {
     const user = requireUser();
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
     const id = str(args, 'id');
+    requireOwnerApproval(op('repair_manual_cancellation_date', id));
     const selectedDateAt = typeof args?.['selectedDateAt'] === 'number' ? args['selectedDateAt'] : 0;
     const selectedLocalDate = str(args, 'selectedLocalDate');
     const fixture = demoUndatedCancellations.find((row) => row.id === id) ?? fail('REPAIR_NOT_FOUND');
@@ -6532,7 +6562,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
         localDate(selectedDateAt) !== selectedLocalDate || selectedLocalDate < localDate(fixture.createdAt) ||
         selectedLocalDate > localDate(Date.now())) fail('REPAIR_AMOUNT_INVALID');
     demoUndatedCancellations = demoUndatedCancellations.filter((row) => row.id !== fixture.id);
-    approvedOnce = false;
+    spendOwnerApproval(op('repair_manual_cancellation_date', id));
     return { recordedBy: user.id, selectedDateAt };
   },
   create_repair: (args) => {
@@ -6671,12 +6701,12 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   confirm_repair_part_lines: (args) => {
     requireUser();
-    if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
     const rep = demoRepairs.find((r) => r.id === str(args, 'repairId')) ?? fail('REPAIR_NOT_FOUND');
+    requireOwnerApproval(op('repair_part_lines_confirm', rep.id));
     const confs = Array.isArray(args?.['confirmations']) ? args['confirmations'] as any[] : [];
     for (const line of rep.partLines ?? []) { const c = confs.find((x) => x.lineId === line.id); if (c) line.state = c.state; }
     rep.partsCostMinor = (rep.partLines ?? []).filter((l) => l.state === 'used').reduce((a, l) => a + l.priceMinor, 0);
-    approvedOnce = false;
+    spendOwnerApproval(op('repair_part_lines_confirm', rep.id));
     return repairTicketDto(rep, true);
   },
   update_repair_status: (args) => {
@@ -6716,7 +6746,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       || kindChanged
       || (Array.isArray(args?.['partLines']) && (args?.['serviceKind'] ?? rep.serviceKind) !== 'software')
       || typeof args?.['deviceLock']==='string' || Boolean(args?.['clearDeviceLock']);
-    if (moneyChanged && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    if (moneyChanged) requireOwnerApproval(op('repair_update', rep.id));
     const setStr=(k:string,f:string)=>{ if(typeof args?.[k]==='string') (rep as any)[f]=args[k].trim(); };
     setStr('customerName','customerName'); setStr('customerPhone','customerPhone'); setStr('deviceName','deviceName');
     setStr('issue','issue'); setStr('accessories','accessories'); setStr('deviceCondition','deviceCondition'); setStr('note','note');
@@ -6746,7 +6776,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     }
     const approval=args?.['customerApproval'] as any;
     if(approval) rep.approvedPriceMinor=Math.trunc(approval.approvedPriceMinor??0);
-    if(moneyChanged) approvedOnce=false;
+    if(moneyChanged) spendOwnerApproval(op('repair_update', rep.id));
     return repairTicketDto(rep, u.role==='manager');
   },
   deliver_repair: (args) => {
@@ -6761,9 +6791,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const approval = args?.['customerApproval'] as any;
     if (finalMinor > threshold && !(approval && Math.trunc(approval.approvedPriceMinor ?? 0) >= finalMinor)) fail('REPAIR_CUSTOMER_APPROVAL_REQUIRED');
     const confs = rep.serviceKind === 'software' ? [] : Array.isArray(args?.['confirmPartLines']) ? args['confirmPartLines'] as any[] : [];
-    if (confs.length && !ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+    if (confs.length) requireOwnerApproval(op('repair_deliver', rep.id, finalMinor));
     for (const line of rep.partLines ?? []) { const c=confs.find((x)=>x.lineId===line.id); if(c) line.state=c.state; }
-    if (confs.length) { rep.partsCostMinor=(rep.partLines??[]).filter(l=>l.state==='used').reduce((a,l)=>a+l.priceMinor,0); approvedOnce=false; }
+    if (confs.length) { rep.partsCostMinor=(rep.partLines??[]).filter(l=>l.state==='used').reduce((a,l)=>a+l.priceMinor,0); spendOwnerApproval(op('repair_deliver', rep.id, finalMinor)); }
     if (approval) rep.approvedPriceMinor=Math.trunc(approval.approvedPriceMinor??0);
     rep.status = 'delivered';
     rep.finalPriceMinor = finalMinor;

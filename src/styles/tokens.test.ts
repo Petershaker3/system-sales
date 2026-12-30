@@ -73,3 +73,32 @@ test('semantic colour pairs keep WCAG AA contrast (text 4.5, UI borders 3)', () 
     assert.ok(contrast(fg, bg) >= 3, `${name}: ${contrast(fg, bg).toFixed(2)} < 3`);
   }
 });
+
+test('interactive borders use border-strong (3:1), not the decorative border', () => {
+  const cases: [string, string][] = [
+    ['controls.css', '.icon-btn {'],
+    ['controls.css', '.readout {'],
+    ['controls.css', '.chip {'],
+    ['lock.css', '.numpad button {'],
+    ['modal.css', '.wallet {'],
+  ];
+  for (const [file, selector] of cases) {
+    const css = readFileSync(join(srcDir, 'styles', file), 'utf8');
+    const start = css.indexOf(selector);
+    assert.ok(start >= 0, `${selector} missing in ${file}`);
+    const block = css.slice(start, css.indexOf('}', start));
+    assert.ok(block.includes('var(--border-strong)'), `${selector} in ${file} must use --border-strong: ${block}`);
+    assert.ok(!/var\(--border\)/.test(block), `${selector} in ${file} still uses decorative --border`);
+  }
+});
+
+test('no coloured var() fallbacks hide a missing token', () => {
+  const offenders: string[] = [];
+  for (const file of files(srcDir)) {
+    const text = readFileSync(file, 'utf8');
+    for (const m of text.matchAll(/var\(--[a-zA-Z0-9-]+\s*,\s*(rgba?\(|#[0-9a-fA-F])/g)) {
+      offenders.push(`${m[0]} in ${file.slice(srcDir.length)}`);
+    }
+  }
+  assert.deepEqual(offenders, []);
+});
