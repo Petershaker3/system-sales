@@ -42,6 +42,7 @@ import { dayStart, addDays } from '../sales/analytics';
 import PhoneCaptureScreen from './PhoneCaptureScreen.vue';
 import { imeiLuhn, normalizeImeiDigits } from '../pos/imei';
 import { isPhone } from '../../shell/device';
+import { openMode } from '../../shell/open-mode';
 import { shrinkImageFile } from '../store/image.ts';
 import CompanionPairQr from './CompanionPairQr.vue';
 import {
@@ -100,7 +101,9 @@ const recvImeis = ref<string[]>([]);
 const recvImeiDraft = ref('');
 const capturedPhotoBadge = ref<string | null>(null);
 
-const isOwner = computed(() => props.session.role === 'manager');
+// Open-shop carries the manager role but no owner account: pairing/QR/costs stay
+// hidden here exactly as the backend refuses them (security branch).
+const isOwner = computed(() => props.session.role === 'manager' && !openMode.value.active);
 
 const hostIp = computed(() => companion.value?.hostIp ?? '192.168.1.10');
 const port = computed(() => companion.value?.port ?? 8787);
@@ -219,7 +222,7 @@ const salesSnapshot = computed(() =>
     users: users.value,
     currentUserId: props.session.userId,
     currentDisplayName: props.session.displayName,
-    currentRole: props.session.role,
+    currentRole: isOwner.value ? 'manager' : 'sales',
   }),
 );
 

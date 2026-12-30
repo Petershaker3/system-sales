@@ -111,7 +111,7 @@
 .status.fresh-tag svg.i { color: var(--accent-text); }
 
 .reminder-bell { position: relative; }
-.bell-badge { position: absolute; top: -5px; inset-inline-end: -5px; min-width: 17px; padding: 0 4px; border-radius: 9px; background: var(--bad, #d33); color: #fff; font-size: .68rem; line-height: 17px; text-align: center; }
+.bell-badge { position: absolute; top: -5px; inset-inline-end: -5px; min-width: 17px; padding: 0 4px; border-radius: 9px; background: var(--danger); color: var(--on-danger); font-size: .68rem; line-height: 17px; text-align: center; }
 
 /* الشريط سطر واحد في كل عرض: اللي يضيق يختفي من الأقل أهمية الأول
    (وسم التجربة، الساعة، اسم المحل، دور الشخص) قبل ما أي عنصر يطلع برّه. */

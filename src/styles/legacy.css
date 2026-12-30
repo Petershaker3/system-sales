@@ -21,7 +21,7 @@
 }
 .legacy-panel button:not([class]):hover { background: var(--surface-3); }
 .legacy-panel button[type="submit"]:not([class]) { background: var(--accent-fill); border-color: var(--accent-text); color: var(--on-accent); }
-.legacy-panel button:disabled { opacity: .45; cursor: not-allowed; }
+.legacy-panel button:disabled { background: var(--disabled-bg) !important; border-color: var(--disabled-border) !important; color: var(--disabled-text) !important; cursor: not-allowed; }
 .legacy-panel .form, .legacy-panel .layers, .legacy-panel .item, .legacy-panel li { border-color: var(--border) !important; }
 .legacy-panel .modal { background: var(--surface) !important; color: var(--text); border-radius: var(--r-l); padding: 16px !important; box-shadow: var(--shadow); }
 .legacy-panel dl { margin: 0 0 10px; }

@@ -578,7 +578,7 @@ async function restartNow(): Promise<void> {
         class="open-note"
         role="alert"
         data-db-unreachable
-        style="border-color: var(--danger, #c0392b)"
+        style="border-color: var(--danger)"
       >
         <Icon name="database" />
         <span class="t">

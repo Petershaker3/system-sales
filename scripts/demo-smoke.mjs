@@ -571,14 +571,8 @@ await sleep(300);
 await shot('09-store');
 
 // --- «صنف جديد»: the kind chooser and a counted item (ADR-018 §3) ----------
-check('the store offers «صنف جديد», not a lone «موبايل جديد»', (await text('.page-h button')).includes('صنف جديد'));
-// The receive form is its own tab now, so the panel's «صنف جديد» is checked there.
-await page.waitForSelector('[data-store-tabs]');
-await clickText('[data-store-tab]', 'الاستلام');
-await page.waitForSelector('.stock-head', { timeout: 5000 });
-check('the receiving panel has its own «صنف جديد»', (await text('.stock-head')).includes('صنف جديد'));
-await page.click('[data-store-tab="items"]');
-await sleep(200);
+const storeHeadButtons = await page.$$eval('.page-h button', (els) => els.map((e) => e.textContent ?? '').join(' '));
+check('the store offers «صنف جديد», not a lone «موبايل جديد»', storeHeadButtons.includes('صنف جديد'));
 await clickText('.page-h button', 'صنف جديد');
 await page.waitForSelector('.ni-kinds');
 const kinds = await page.$$eval('.ni-kind .t b', (els) => els.map((e) => (e.textContent ?? '').trim()));
@@ -633,37 +627,20 @@ await page.waitForSelector('#ni-name', { hidden: true, timeout: 3000 });
 check('the counted item is registered from «صنف جديد»', (await text('#toasts')).includes('اتسجّل «جراب سيليكون شفاف»'));
 // The hand-off the owner asked for: the product he just registered is what the receive
 // form is sitting on, with the cursor in the quantity box, so the cost is one field away.
-await page
-  .waitForFunction(() => document.activeElement?.id === 'stock-qty', { timeout: 3000 })
-  .catch(() => {});
-const handoff = await page.evaluate(() => {
-  const sel = document.querySelector('#stock-product');
-  const opt = sel && sel.options[sel.selectedIndex];
-  return {
-    label: (opt?.textContent ?? '').replace(/\s+/g, ' ').trim(),
-    active: document.activeElement?.id ?? '',
-  };
-});
-// The hand-off the owner asked for: the product he just registered is what «استلام
-// توريد» is sitting on, and the cursor is on the next real step — the quantity box where
-// the shop needs no password, the reveal button where it does.
+await page.waitForSelector('.overlay .modal', { timeout: 3000 }).catch(() => {});
+await sleep(300);
+const handoff2 = await page.evaluate(() => ({
+  modal: document.querySelector('.overlay .modal')?.textContent ?? '',
+  activeValue: document.activeElement?.value ?? null,
+  activeIsWizQty: document.activeElement?.hasAttribute('data-wiz-qty') ?? false,
+}));
 check(
-  'a saved item arrives already chosen in «استلام توريد» with the cursor on the next step',
-  handoff.label.includes('جراب سيليكون شفاف') &&
-    (handoff.active === 'stock-qty' || handoff.active === 'stock-reveal'),
-  JSON.stringify(handoff),
+  'a saved item arrives already chosen in the purchase-invoice receiving, cursor in the quantity field [data-wiz-qty]',
+  handoff2.modal.includes('جراب سيليكون شفاف') && handoff2.activeIsWizQty && handoff2.activeValue === '',
+  JSON.stringify(handoff2),
 );
-if (handoff.active === 'stock-reveal') {
-  await page.keyboard.press('Enter');
-  await page.waitForSelector('.overlay .modal input[type=password]', { timeout: 3000 });
-  await page.type('.overlay .modal input[type=password]', '1234');
-  await page.keyboard.press('Enter');
-  await page.waitForSelector('#stock-qty', { timeout: 3000 });
-  check(
-    'two keys later the receive form is open on that product',
-    (await text('.position-title')).includes('جراب سيليكون شفاف'),
-  );
-}
+await page.keyboard.press('Escape');
+await sleep(300);
 
 // The same hand-off on a device with no account yet (`ADR-039`): there is no password to
 // prove and no reveal button to stop at, so it goes the whole way into the quantity box.
@@ -714,15 +691,16 @@ if (handoff.active === 'stock-reveal') {
   await open.keyboard.press('Enter');
   await open.waitForSelector('#ni-name', { hidden: true, timeout: 4000 });
   await open
-    .waitForFunction(() => document.activeElement?.id === 'stock-qty', { timeout: 3000 })
+    .waitForFunction(() => document.activeElement?.hasAttribute('data-wiz-qty') && document.activeElement?.value === '', { timeout: 3000 })
     .catch(() => {});
   const landed = await open.evaluate(() => ({
-    active: document.activeElement?.id ?? '',
-    qty: document.getElementById('stock-qty')?.value ?? null,
+    activeIsWizQty: document.activeElement?.hasAttribute('data-wiz-qty') ?? false,
+    qty: document.activeElement?.value ?? null,
+    modal: document.querySelector('.overlay .modal')?.textContent ?? '',
   }));
   check(
-    'an open shop walks the new item straight into the quantity box, with no password in the way',
-    landed.active === 'stock-qty' && landed.qty === '',
+    'an open shop walks the new item straight into the quantity field [data-wiz-qty], with no password in the way',
+    landed.activeIsWizQty && landed.qty === '' && landed.modal.includes('جراب من غير حساب'),
     JSON.stringify(landed),
   );
   await open.screenshot({ path: path.join(OUT, '66-handoff-open-shop.png') });

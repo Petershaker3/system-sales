@@ -425,13 +425,13 @@ onBeforeUnmount(() => {
   gap: 0.6rem;
   margin: 0.75rem 0;
   padding: 1rem;
-  border: 2px dashed var(--line, #c9c9c9);
+  border: 2px dashed var(--line);
   border-radius: 0.75rem;
   text-align: center;
 }
 .drop-zone-on {
-  border-color: var(--accent, #0a7c5a);
-  background: rgba(10, 124, 90, 0.06);
+  border-color: var(--accent);
+  background: var(--ok-soft);
 }
 .row-actions {
   display: flex;
@@ -441,7 +441,7 @@ onBeforeUnmount(() => {
 }
 .sep {
   border: none;
-  border-top: 1px solid var(--line, #e2e2e2);
+  border-top: 1px solid var(--line);
   margin: 1.25rem 0;
 }
 </style>

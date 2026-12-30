@@ -6,7 +6,9 @@
   --accent-fill: var(--accent); --on-accent: #ffffff;
   --accent-text: color-mix(in srgb, var(--accent) 85%, #000000);
   --accent-weak: color-mix(in srgb, var(--accent) 12%, var(--surface));
-  --ok: #17683f; --warn: #8a5000; --danger: #b42318;
+  --ok: #14663c; --warn: #7c4a00; --danger: #b42318; --info: #175cd3;
+  --on-danger: #ffffff;
+  --disabled-bg: #eef0f2; --disabled-text: #5f6b7a; --disabled-border: #c3cad3;
   --font-plate: 'Changa', 'Segoe UI', Tahoma, sans-serif;
   --font-box: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif;
   --mono: ui-monospace, 'Cascadia Mono', Consolas, 'Courier New', monospace;
@@ -26,7 +28,7 @@ html[data-look="plate"] {
   --surface-2: color-mix(in srgb, var(--accent) 3%, #f6f7f8);
   --surface-3: color-mix(in srgb, var(--accent) 7%, #edeff1);
   --border: color-mix(in srgb, var(--accent) 10%, #d8dce1);
-  --border-strong: color-mix(in srgb, var(--accent) 14%, #b8bfc7);
+  --border-strong: color-mix(in srgb, var(--accent) 14%, #9c9ea0);
   --text: color-mix(in srgb, var(--accent) 12%, #15181d);
   --text-2: color-mix(in srgb, var(--accent) 12%, #363c45);
   --muted: color-mix(in srgb, var(--accent) 10%, #545b65);
@@ -38,7 +40,7 @@ html[data-look="plate"][data-theme="dark"] {
   --surface-2: color-mix(in srgb, var(--accent) 8%, #1b1f25);
   --surface-3: color-mix(in srgb, var(--accent) 11%, #22272e);
   --border: color-mix(in srgb, var(--accent) 13%, #2b3138);
-  --border-strong: color-mix(in srgb, var(--accent) 15%, #3c434c);
+  --border-strong: color-mix(in srgb, var(--accent) 15%, #79787d);
   --text: color-mix(in srgb, var(--accent) 5%, #edf0f3);
   --text-2: color-mix(in srgb, var(--accent) 6%, #c8cfd7);
   --muted: color-mix(in srgb, var(--accent) 6%, #a6afb9);
@@ -50,19 +52,42 @@ html[data-look="plate"][data-theme="dark"] {
 html[data-look="box"] {
   --font-look: var(--font-box); --lh: 1.5;
   --bg: #eff0f1; --surface: #ffffff; --surface-2: #f7f7f8; --surface-3: #ebecee;
-  --border: #dadbde; --border-strong: #b3b6bb;
+  --border: #dadbde; --border-strong: #8b8e93;
   --text: #18191b; --text-2: #3a3c40; --muted: #5b5e64;
   --ink-line: #18191b; --sticker-bg: #ffffff; --sticker-ink: #18191b;
   --r-xs: 2px; --r-s: 4px; --r-m: 4px; --r-l: 8px;
 }
 html[data-look="box"][data-theme="dark"] {
   --bg: #151618; --surface: #1d1e20; --surface-2: #222426; --surface-3: #2a2c2f;
-  --border: #35373b; --border-strong: #4b4e53;
+  --border: #35373b; --border-strong: #6b7280;
   --text: #f0f0ef; --text-2: #cfd0d2; --muted: #abaeb3;
   --ink-line: #e9e9e6; --sticker-bg: #ecebe6; --sticker-ink: #18191b;
   --ok: #4cc38a; --warn: #f0b04a; --danger: #ff7b72;
   --shadow: 0 1px 2px rgba(0, 0, 0, .45), 0 18px 40px -12px rgba(0, 0, 0, .65);
   color-scheme: dark;
+}
+/* الغامق: درجات فاتحة للنص على سطح غامق، ونص غامق فوق زر الخطر الوردي */
+html[data-theme="dark"] {
+  --info: #84adff; --on-danger: #1d1e20;
+  --disabled-bg: #22262c; --disabled-text: #9aa3ad; --disabled-border: #3a4149;
+}
+/* أسماء دلالية كاملة + أسماء قديمة كتبتها شاشات أحدث: كلها تتحل هنا مرة واحدة،
+   فمفيش لون حالة يقع بصمت عشان التوكن مش معرّف */
+html {
+  --ok-soft: color-mix(in srgb, var(--ok) 12%, var(--surface));
+  --warn-soft: color-mix(in srgb, var(--warn) 12%, var(--surface));
+  --danger-soft: color-mix(in srgb, var(--danger) 12%, var(--surface));
+  --info-soft: color-mix(in srgb, var(--info) 12%, var(--surface));
+  --ok-text: var(--ok); --warn-text: var(--warn);
+  --danger-text: var(--danger); --info-text: var(--info);
+  --danger-border: color-mix(in srgb, var(--danger) 45%, var(--border));
+  --err: var(--danger); --err-soft: var(--danger-soft);
+  --err-bg: var(--danger-soft); --ok-bg: var(--ok-soft);
+  --line: var(--border); --ink: var(--text); --brand: var(--accent-text);
+  --bg-sub: var(--surface-2); --bg-subtle: var(--surface-2);
+  --text-muted: var(--muted); --bad: var(--danger);
+  --r: var(--r-m); --r-sm: var(--r-s); --fs-sm: .82rem;
+  --space-2: 8px; --space-3: 12px; --s-3: 12px;
 }
 /* سلسلة البيانات (تقسيم طرق الدفع في التقارير): 5 درجات من لون المحل بدل 5 ألوان مختلفة — والاسم والنسبة مكتوبين جنبها */
 html {

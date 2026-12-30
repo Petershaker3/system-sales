@@ -77,7 +77,7 @@
 .receipt .rc-foot { text-align: center; }
 .rc-foot .qr { display: block; margin: 6px auto 2px; }
 .wallets { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; }
-.wallet { display: flex; align-items: center; gap: 8px; border: 1px solid var(--border); border-radius: var(--r-m); padding: 8px 10px; background: var(--surface); text-align: start; min-width: 0; }
+.wallet { display: flex; align-items: center; gap: 8px; border: 1px solid var(--border-strong); border-radius: var(--r-m); padding: 8px 10px; background: var(--surface); text-align: start; min-width: 0; }
 .wallet.on { border-color: var(--accent-text); background: var(--accent-weak); }
 .wallet .t { min-width: 0; line-height: 1.25; }
 .wallet b { display: block; font-size: .88rem; }
