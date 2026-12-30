@@ -336,7 +336,7 @@ export function buildRemoteOwnerSnapshot(input: {
 }): RemoteOwnerSnapshot {
   return {
     shopName: input.shopName.trim() || 'موبايل ستور',
-    remoteCode: input.remoteCode.trim() || 'RMT-9042',
+    remoteCode: input.remoteCode.trim(),
     remoteEnabled: input.remoteEnabled,
     salesMinor: input.salesMinor,
     invoicesCount: input.invoicesCount,

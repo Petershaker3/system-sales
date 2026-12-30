@@ -141,14 +141,26 @@ pub async fn companion_connect_host(
     device_name: String,
     device_model: String,
 ) -> Result<CompanionLinkResult, CompanionCommandError> {
-    let status = use_cases::save_host(&ctx.pool, ctx.tokens.as_ref(), &host, &pair_code).await?;
-    let probe = tauri::async_runtime::spawn_blocking(move || {
+    use_cases::save_host(&ctx.pool, ctx.tokens.as_ref(), &host).await?;
+    let (probe, credential) = tauri::async_runtime::spawn_blocking(move || {
         use_cases::lan_introduce(&host, &pair_code, &device_name, &device_model)
     })
     .await
     .map_err(|_| CompanionCommandError {
         code: DomainError::StorageUnavailable.code(),
     })?;
+    // The device secret the pairing issued is stored on this phone only;
+    // the shared code that opened the exchange is stored nowhere (`0067`).
+    if let Some((device_id, device_secret)) = credential {
+        use_cases::save_device_credential(
+            &ctx.pool,
+            ctx.tokens.as_ref(),
+            &device_id,
+            &device_secret,
+        )
+        .await?;
+    }
+    let status = use_cases::overview(&ctx.pool, ctx.tokens.as_ref()).await?;
     Ok(CompanionLinkResult {
         ok: probe.ok,
         detail: probe.detail,

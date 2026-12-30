@@ -613,7 +613,7 @@ async function tryoutLink(): Promise<void> {
               type="text"
               dir="ltr"
               style="flex: 1; min-width: 0"
-              placeholder="MSHOP-PAIR|v1|اسم المحل|192.168.1.20:8787|PAIR-8787"
+              placeholder="MSHOP-PAIR|v1|اسم المحل|192.168.1.20:8787|PAIR-XXXX-XXXX-XXXX"
               data-capture-paste
             />
             <CameraScanButton :compact="true" data-capture-scan-pair @scan="onPairScan" />
@@ -643,7 +643,7 @@ async function tryoutLink(): Promise<void> {
               v-model="hostCode"
               type="text"
               dir="ltr"
-              placeholder="PAIR-8787"
+              placeholder="PAIR-XXXX-XXXX-XXXX"
               data-capture-code
             />
           </div>

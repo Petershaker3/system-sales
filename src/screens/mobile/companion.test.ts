@@ -164,7 +164,7 @@ describe('LAN Companion & Mobile Helper (Plan 3.2 / ADR-037)', () => {
   it('builds Phase 4 remote owner snapshot with separate repair/software money and canonical ETA e-Receipt v1.2 draft', () => {
     const remote = buildRemoteOwnerSnapshot({
       shopName: 'سنتر بيتر للموبايلات',
-      remoteCode: 'RMT-9042',
+      remoteCode: 'RMT-7K2Q-9M4X-3T8P',
       remoteEnabled: true,
       salesMinor: 1_925_900,
       invoicesCount: 9,
@@ -212,21 +212,21 @@ describe('the link reports the wire (ADR-042)', () => {
   });
 
   it('reads back the line printed under the QR, and nothing else', () => {
-    const target = parsePairPayload('MSHOP-PAIR|v1|موبايل ستور|192.168.1.20:8787|PAIR-8787');
+    const target = parsePairPayload('MSHOP-PAIR|v1|موبايل ستور|192.168.1.20:8787|PAIR-7K2Q-9M4X-3T8P');
     assert.deepEqual(target, {
       shopName: 'موبايل ستور',
       host: '192.168.1.20',
       port: 8787,
-      pairCode: 'PAIR-8787',
+      pairCode: 'PAIR-7K2Q-9M4X-3T8P',
     });
     assert.equal(formatHostAddress('192.168.1.20', 8787), '192.168.1.20:8787');
     // The owner-only follow-up line is a different contract, and must not be
     // swallowed by the pairing parser just because a phone scanned it.
-    assert.equal(parsePairPayload('MSHOP-REMOTE|v1|موبايل ستور|RMT-9042'), null);
-    assert.equal(parsePairPayload('MSHOP-PAIR|v1|متجر|192.168.1.20|PAIR-8787'), null);
-    assert.equal(parsePairPayload('MSHOP-PAIR|v2|متجر|192.168.1.20:8787|PAIR-8787'), null);
-    assert.equal(parsePairPayload('MSHOP-PAIR|v1||192.168.1.20:8787|PAIR-8787'), null);
-    assert.equal(parsePairPayload('MSHOP-PAIR|v1|متجر|192.168.1.20:99999|PAIR-8787'), null);
+    assert.equal(parsePairPayload('MSHOP-REMOTE|v1|موبايل ستور|RMT-7K2Q-9M4X-3T8P'), null);
+    assert.equal(parsePairPayload('MSHOP-PAIR|v1|متجر|192.168.1.20|PAIR-7K2Q-9M4X-3T8P'), null);
+    assert.equal(parsePairPayload('MSHOP-PAIR|v2|متجر|192.168.1.20:8787|PAIR-7K2Q-9M4X-3T8P'), null);
+    assert.equal(parsePairPayload('MSHOP-PAIR|v1||192.168.1.20:8787|PAIR-7K2Q-9M4X-3T8P'), null);
+    assert.equal(parsePairPayload('MSHOP-PAIR|v1|متجر|192.168.1.20:99999|PAIR-7K2Q-9M4X-3T8P'), null);
   });
 
   it('refuses a draft the computer would refuse, in the shop’s words', () => {

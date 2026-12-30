@@ -302,6 +302,7 @@ export const ErrorCode = {
 
   // الربط بين الموبايل والكمبيوتر (`ADR-042`)
   COMPANION_NO_HOST: 'COMPANION_NO_HOST',
+  COMPANION_NOT_PAIRED: 'COMPANION_NOT_PAIRED',
   COMPANION_INTAKE_REFUSED: 'COMPANION_INTAKE_REFUSED',
   COMPANION_INTAKE_GONE: 'COMPANION_INTAKE_GONE',
   COMPANION_INTAKE_NOT_RECEIVABLE: 'COMPANION_INTAKE_NOT_RECEIVABLE',
@@ -773,6 +774,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
   // الموبايل والكمبيوتر: أربع حالات تخص اللي ماسك الموبايل في إيده (`ADR-042`).
   [ErrorCode.COMPANION_NO_HOST]:
     'الموبايل لسه ما عرفش عنوان الكمبيوتر — امسح باركود الربط اللي على الكمبيوتر الأول.',
+  [ErrorCode.COMPANION_NOT_PAIRED]:
+    'الموبايل ده مش مربوط بالكمبيوتر بمفتاحه الخاص — امسح باركود ربط جديد من شاشة الكمبيوتر.',
   [ErrorCode.COMPANION_INTAKE_REFUSED]:
     'المسودة ما اتقبلتش: ناقصها اسم الصنف أو الكمية، أو كود الربط مش بتاع الكمبيوتر ده.',
   [ErrorCode.COMPANION_INTAKE_GONE]:

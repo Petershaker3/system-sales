@@ -1022,7 +1022,14 @@ let demoIntakes: DemoIntakeDraft[] = [];
 let demoOutbox: DemoIntakeDraft[] = [];
 let demoHostAddress = '';
 let demoHostCode = '';
-let demoPairCode = 'PAIR-8787';
+function demoRandomCode(prefix: string): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const group = () =>
+    Array.from({ length: 4 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+  return `${prefix}-${group()}-${group()}-${group()}`;
+}
+let demoPairCode = demoRandomCode('PAIR');
+let demoRemoteCode = demoRandomCode('RMT');
 let demoBlockedNames: string[] = [];
 let demoRejectedPushes = 0;
 let demoLastLinkAt: number | null = null;
@@ -1064,13 +1071,14 @@ function demoCompanionStatusDto() {
   const shopName = appearance.shopName || 'موبايل ستور';
   const hostIp = '192.168.1.10';
   const port = 8787;
-  const remoteCode = 'RMT-9042';
+  const remoteCode = demoRemoteCode;
   demoMarkLivePhoneTalking();
   return {
     hostIp,
     port,
     pairCode: demoPairCode,
-    pairPayload: `MSHOP-PAIR|v1|${shopName}|${hostIp}:${port}|${demoPairCode}`,
+    pairPayload: `MSHOP-PAIR|v1|${shopName.slice(0, 12)}|${hostIp}:${port}|${demoPairCode}`,
+    pairCodeExpiresAt: now() + 10 * 60 * 1000,
     running: true,
     pairedDevices: demoPairedDevices.map((d) => ({
       ...d,
@@ -7156,7 +7164,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   companion_rotate_pair_code: () => {
     requireManager();
-    demoPairCode = `PAIR-9${String(++demoSeq).padStart(3, '0')}`;
+    demoPairCode = demoRandomCode('PAIR');
     return demoCompanionStatusDto();
   },
 };

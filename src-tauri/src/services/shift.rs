@@ -253,6 +253,47 @@ pub async fn record_shop_expense(
     note: Option<&str>,
     paid_from: &str,
 ) -> Result<ExpenseRecord, ShiftServiceError> {
+    record_shop_expense_inner(pool, tokens, category, amount_minor, note, paid_from, None)
+        .await
+        .map(|(_, record)| record.expect("a fresh expense was recorded"))
+}
+
+/// Record a phone expense draft exactly once (`0067`): the intake id is the
+/// idempotency identity, so accepting the same draft twice — or again after
+/// a crash between the expense and the inbox decision — returns the expense
+/// already recorded instead of posting the money a second time. Returns the
+/// expense id either way.
+pub async fn record_shop_expense_for_intake(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    category: &str,
+    amount_minor: i64,
+    note: Option<&str>,
+    paid_from: &str,
+    intake_id: &str,
+) -> Result<String, ShiftServiceError> {
+    let (expense_id, _) = record_shop_expense_inner(
+        pool,
+        tokens,
+        category,
+        amount_minor,
+        note,
+        paid_from,
+        Some(intake_id),
+    )
+    .await?;
+    Ok(expense_id)
+}
+
+async fn record_shop_expense_inner(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    category: &str,
+    amount_minor: i64,
+    note: Option<&str>,
+    paid_from: &str,
+    companion_request_id: Option<&str>,
+) -> Result<(String, Option<ExpenseRecord>), ShiftServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
 
@@ -263,10 +304,22 @@ pub async fn record_shop_expense(
     let actor = session.user_id();
     let now = Timestamp::now();
 
+    // IMMEDIATE so the idempotency check and the insert cannot interleave
+    // with a second accept of the same draft.
     let mut tx = pool
-        .begin()
+        .begin_with("BEGIN IMMEDIATE")
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+
+    if let Some(request_id) = companion_request_id {
+        if let Some(existing) =
+            repo::find_expense_id_by_companion_request(&mut tx, request_id)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?
+        {
+            return Ok((existing, None));
+        }
+    }
 
     let shift_id = match paid_from {
         PaidFrom::Drawer => Some(
@@ -292,7 +345,7 @@ pub async fn record_shop_expense(
         created_at: now,
     };
 
-    repo::insert_expense(&mut tx, &expense)
+    repo::insert_expense_with_request(&mut tx, &expense, companion_request_id)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
@@ -320,7 +373,8 @@ pub async fn record_shop_expense(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    Ok(expense)
+    let expense_id = expense.id.as_str().to_string();
+    Ok((expense_id, Some(expense)))
 }
 
 /// The expenses section: one window, its rows, and the totals they add up to.
