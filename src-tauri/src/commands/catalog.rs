@@ -161,6 +161,21 @@ pub async fn create_product(
     Ok(to_dto(&created))
 }
 
+/// «قطعة / خدمة سريعة» من شاشة البيع: إنشاء أو إعادة استخدام منتج `one_off`
+/// بنفس الاسم والسعر. الصلاحية (`Sell`) قرار الخدمة، مش الباب ده.
+#[tauri::command]
+pub async fn create_quick_one_off(
+    ctx: Ctx<'_>,
+    name: String,
+    sale_price_minor: i64,
+) -> Result<ProductDto, CatalogCommandError> {
+    let session = require_session(&ctx)
+        .await
+        .map_err(|e| CatalogCommandError { code: e.code() })?;
+    let product = use_cases::create_quick_one_off(&ctx, &session, &name, sale_price_minor).await?;
+    Ok(to_dto(&product))
+}
+
 #[tauri::command]
 pub async fn get_product(
     ctx: Ctx<'_>,

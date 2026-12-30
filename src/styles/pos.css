@@ -8,7 +8,8 @@
 /* شريط البحث بعرض الشاشة كلها فوق العمودين: البحث أول حاجة العين بتقع عليها،
    ومساحته بتفرق في القراءة أكتر من مساحة كروت الأصناف اللي تحته. */
 .search-row {
-  display: flex; gap: 10px; align-items: stretch; flex: none;
+  display: grid; grid-template-columns: minmax(180px, 320px) minmax(0, 1fr);
+  gap: 10px; align-items: stretch; flex: none;
   padding: 12px 16px 11px; background: var(--surface); border-bottom: 1px solid var(--border);
 }
 .search { position: relative; flex: 1; min-width: 0; }
@@ -179,17 +180,22 @@ html[data-look="box"] .tile:hover { border-color: var(--ink-line); }
    the camera included: the icon-only camera button that used to sit flush with the
    box read as part of the field, and the taller «صيانة / سوفت وير» beside it read
    as a different kind of control. */
-.quick-row { display: flex; align-items: stretch; gap: 8px; flex: none; }
+.quick-row { display: flex; align-items: stretch; gap: 8px; flex: 1 1 auto; min-width: 0; }
 .quick-row .quick-btn,
 .quick-row .camera-scan > .btn {
-  height: 60px; padding: 0 14px; border-radius: var(--r-m); flex: none;
-  gap: 8px; font-size: .95rem; font-weight: 600; white-space: nowrap;
+  height: 60px; padding: 0 14px; border-radius: var(--r-m); flex: 1 1 0; min-width: 0;
+  gap: 8px; font-size: .95rem; font-weight: 600; white-space: nowrap; overflow: hidden;
 }
 /* The camera component draws a <span> wrapper around its button; in this row the
    wrapper must not add a box of its own. */
-.quick-row .camera-scan { flex: none; }
+.quick-row .camera-scan { flex: 1 1 0; min-width: 0; display: flex; }
+.quick-row .camera-scan > .btn { flex: 1 1 0; min-width: 0; }
 .quick-row .quick-btn svg.i { width: 20px; height: 20px; flex: none; }
 .quick-row .camera-btn span { white-space: nowrap; }
+@media (max-width: 1500px) {
+  .quick-row .quick-btn,
+  .quick-row .camera-scan > .btn { padding: 0 8px; font-size: .85rem; gap: 5px; }
+}
 @media (max-width: 1200px) {
   .quick-row .quick-btn,
   .quick-row .camera-scan > .btn { height: 44px; padding: 0 10px; font-size: .85rem; }

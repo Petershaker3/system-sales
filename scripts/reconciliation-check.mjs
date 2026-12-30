@@ -82,6 +82,7 @@ try {
       return original(cmd, args, ...rest);
     };
   });
+  await page.$eval('[data-reports-event-components]', (el) => { el.closest('details')?.setAttribute('open', ''); });
   await page.click('[data-reports-event-components] button');
   await page.waitForSelector('[data-day-net]');
   assert.equal(await page.$('[data-reports-incomplete]'), null);
@@ -108,6 +109,7 @@ try {
         cancellationCount: 1, cancelledTotalMinor: 10000, cancelledCostMinor: 6000, inconsistentCancellationCount: 0 });
     };
   });
+  await page.$eval('[data-reports-event-components]', (el) => { el.closest('details')?.setAttribute('open', ''); });
   await page.click('[data-reports-event-components] button');
   await page.waitForSelector('[data-reports-event-components] dl');
   assert.match(await page.$eval('[data-reports-event-components]', e => e.textContent), /معاينة غير مُراجَعة/);

@@ -45,6 +45,7 @@ import SurchargeModal from './SurchargeModal.vue';
 import { asIconName, tileIcon } from './icons';
 import { isSerialProduct, requiresImeiOnSale, searchUnitsByImei } from './imei';
 import ImeiPickerModal from './ImeiPickerModal.vue';
+import PartServiceModal from './PartServiceModal.vue';
 import PayModal from './PayModal.vue';
 import PriceModal from './PriceModal.vue';
 import QuickRepairModal from './QuickRepairModal.vue';
@@ -82,7 +83,7 @@ const query = ref('');
 const highlighted = ref(0);
 const chip = ref<string>('top');
 const modal = ref<
-  null | 'pay' | 'qty' | 'clear' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns'
+  null | 'pay' | 'qty' | 'clear' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns' | 'part-service'
 >(null);
 /** «إضافة صيانة / سوفت وير» من غير ما يسيب الفاتورة (2026-11-02). */
 const quickRepair = ref(false);
@@ -325,6 +326,8 @@ const cartSaleLines = computed<readonly SaleLine[]>(() => {
       quantity: line.quantity,
       imei: line.imei ?? null,
       discountMinor: line.discountMinor ?? 0,
+      unitPriceMinor: line.priceIsManual === true ? line.unitPriceMinor : null,
+      unitCostMinor: line.oneOff === true ? (line.unitCostMinor ?? 0) : null,
       ...warrantyDatesForMonths(months, now),
     };
   });
@@ -641,6 +644,15 @@ function selectedProduct(): PosProduct | undefined {
 
 function bump(at: number, delta: number): void {
   state.selected = at;
+  const line = invoice.value.lines[at];
+  if (line?.oneOff === true) {
+    cart.changeQuantity(
+      state,
+      { id: line.productId, name: line.name, priceMinor: line.unitPriceMinor, onHand: 0, oneOff: true },
+      delta,
+    );
+    return;
+  }
   const p = selectedProduct();
   if (p === undefined) return;
   const result = cart.changeQuantity(state, asSellable(p), delta);
@@ -654,8 +666,18 @@ function removeAt(at: number): void {
 }
 
 function applyQuantity(quantity: number): void {
-  const p = selectedProduct();
+  const line = invoice.value.lines[state.selected];
   modal.value = null;
+  if (line?.oneOff === true) {
+    cart.setQuantity(
+      state,
+      { id: line.productId, name: line.name, priceMinor: line.unitPriceMinor, onHand: 0, oneOff: true },
+      quantity,
+    );
+    focusSearch();
+    return;
+  }
+  const p = selectedProduct();
   if (p === undefined) return;
   const result = cart.setQuantity(state, asSellable(p), quantity);
   if (!result.ok) refuse(`المتاح من «${p.name}» ${num(result.available)} بس`);
@@ -697,6 +719,45 @@ function clearCart(): void {
   focusSearch();
 }
 
+/** «قطعة / خدمة سريعة»: المنتج بيتعمل/بيتعاد استخدامه في الباك إند، والسطر بيتحط بتكلفته. */
+async function addQuickPartService(input: {
+  name: string;
+  priceMinor: number;
+  costMinor: number;
+  quantity: number;
+}): Promise<void> {
+  try {
+    const product = await catalogApi.createQuickOneOff(input.name, input.priceMinor);
+    const result = cart.addProduct(
+      state,
+      {
+        id: product.id,
+        name: product.name,
+        priceMinor: product.salePriceMinor ?? input.priceMinor,
+        onHand: 0,
+        oneOff: true,
+        unitCostMinor: input.costMinor,
+      },
+      input.quantity,
+    );
+    if (!result.ok) {
+      refuse('مقدرناش نضيف القطعة/الخدمة للفاتورة');
+      return;
+    }
+    modal.value = null;
+    toast(`اتضافت «${product.name}» للفاتورة`, 'ok');
+    void scrollToSelected();
+    focusSearch();
+  } catch (err) {
+    refuse(describeError(err));
+  }
+}
+
+function pickStockPart(p: PosProduct): void {
+  modal.value = null;
+  pick(p);
+}
+
 function openPay(): void {
   if (empty.value) return;
   if (appearance.imeiMode === 'required') {
@@ -715,9 +776,9 @@ function openQty(at?: number): void {
   if (typeof at === 'number' && at >= 0 && at < invoice.value.lines.length) {
     state.selected = at;
   }
-  if (selectedProduct() === undefined) {
+  if (selectedProduct() === undefined && invoice.value.lines[state.selected]?.oneOff !== true) {
     if (!empty.value) state.selected = invoice.value.lines.length - 1;
-    if (selectedProduct() === undefined) return;
+    if (selectedProduct() === undefined && invoice.value.lines[state.selected]?.oneOff !== true) return;
   }
   modal.value = 'qty';
 }
@@ -848,6 +909,7 @@ async function payExactCash(): Promise<void> {
               imei: line.imei ?? null,
               discountMinor: line.discountMinor ?? 0,
               unitPriceMinor: line.priceIsManual === true ? line.unitPriceMinor : null,
+              unitCostMinor: line.oneOff === true ? (line.unitCostMinor ?? 0) : null,
               ...warrantyDatesForMonths(months, saleTimestamp),
             };
           }),
@@ -963,6 +1025,7 @@ function onKey(event: KeyboardEvent): void {
   if (key === 'F3') return openDiscount();
   if (key === 'F4') return openCustomerPicker();
   if (key === 'F6' && showQuickAction('repair')) { quickRepair.value = true; return; }
+  if (key === 'F7') { modal.value = 'part-service'; return; }
   if (key === 'F8') return hold();
   if (key === 'F9') {
     modal.value = 'services';
@@ -1127,6 +1190,7 @@ const KEYS: readonly [string, string][] = [
   ['F4', 'العميل'],
   ['F8', 'انتظار'],
   ['F6', 'صيانة / سوفت وير'],
+  ['F7', 'قطعة / خدمة'],
   ['F9', 'خدمات'],
   ['F10', 'تصحيح فاتورة'],
   ['F12', 'دفع'],
@@ -1261,6 +1325,15 @@ const KEYS: readonly [string, string][] = [
           @click="quickRepair = true"
         >
           <Icon name="wrench" /><span>إضافة صيانة / سوفت وير</span><kbd>F6</kbd>
+        </button>
+        <button
+          type="button"
+          class="btn sm soft quick-btn"
+          data-pos-part-service
+          title="ضيف قطعة من المخزون أو قطعة/خدمة سريعة للفاتورة"
+          @click="modal = 'part-service'"
+        >
+          <Icon name="package-plus" /><span>إضافة قطعة / خدمة</span><kbd>F7</kbd>
         </button>
         <button
           v-if="showQuickAction('imei')"
@@ -1487,6 +1560,7 @@ const KEYS: readonly [string, string][] = [
               <div class="ln"><bdi dir="rtl">{{ line.name }}</bdi></div>
               <div
                 v-if="
+                  line.oneOff === true ||
                   line.serial ||
                   line.priceIsManual === true ||
                   cart.lineDiscountMinor(line) > 0 ||
@@ -1494,6 +1568,12 @@ const KEYS: readonly [string, string][] = [
                 "
                 class="ls"
               >
+                <span v-if="line.oneOff === true" class="line-oneoff-tag" data-line-oneoff>
+                  <Icon name="package-plus" /> قطعة / خدمة
+                  <template v-if="isOwner && (line.unitCostMinor ?? 0) > 0">
+                    · تكلفة {{ money(line.unitCostMinor ?? 0) }}
+                  </template>
+                </span>
                 <button
                   v-if="line.priceIsManual === true"
                   type="button"
@@ -1684,6 +1764,15 @@ const KEYS: readonly [string, string][] = [
       <span><Icon name="banknote" /> {{ enabledMethodsSummary }}</span>
     </div>
 
+    <PartServiceModal
+      v-if="modal === 'part-service'"
+      :products="sellable"
+      :free-stock="freeStockMap"
+      :is-manager="isOwner"
+      @close="closeModal"
+      @pick-stock="pickStockPart"
+      @add-quick="addQuickPartService"
+    />
     <PayModal
       v-if="modal === 'pay'"
       :lines="invoice.lines"
@@ -1821,6 +1910,19 @@ const KEYS: readonly [string, string][] = [
 .btn-pay kbd,
 .cart-actions kbd {
   margin-inline-start: 2px;
+}
+.line-oneoff-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 3px;
+  margin-inline-end: 4px;
+  padding: 2px 8px;
+  font-size: 0.78rem;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--accent);
+  background: var(--accent-weak);
+  color: var(--ink);
 }
 .line-imei-btn,
 .line-warranty-btn,

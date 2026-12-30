@@ -28,7 +28,9 @@ use crate::data::repositories::wallet as wallet_repo;
 use crate::domain::catalog::{CatalogError, Disposition, ProductId, ProductStatus, SalePrice};
 use crate::domain::costing::CostError;
 use crate::domain::customer::{CustomerError, CustomerLedgerEntry, NewCustomer};
-use crate::domain::identity::{DomainError, Permission, Role, Sensitivity, Timestamp, UserId};
+use crate::domain::identity::{
+    DomainError, Permission, Role, Sensitivity, Session, Timestamp, UserId,
+};
 use crate::domain::organisation::CostMethod;
 use crate::domain::sales::{
     civil_ymd_from_millis, compute_partial_line_return,
@@ -57,6 +59,37 @@ fn ensure_invoice_ownership(
         Ok(())
     } else {
         Err(DomainError::PermissionDenied.into())
+    }
+}
+
+/// The most a typed quick part/service cost may be: 1,000,000 EGP, the same
+/// bound a surcharge carries. A typo that costs a million is refused, not saved.
+const MAX_LINE_COST_MINOR: i64 = 100_000_000;
+
+/// A cost typed on one sale line, validated.
+///
+/// Only a `one_off` line may carry one: a stocked line's cost is what the
+/// shelf actually held, and letting a caller name it would rewrite profit.
+/// A positive cost is a manager's figure (`ManageCatalog`) — a seller adding
+/// a service could otherwise inflate its cost and shrink the shop's profit —
+/// while a seller's service at zero cost is ordinary till work. `None` and
+/// `Some(0)` both mean the line costs nothing, said out loud.
+fn typed_line_cost_minor(
+    session: &Session,
+    disposition: Disposition,
+    typed: Option<i64>,
+) -> Result<Option<i64>, SaleServiceError> {
+    match typed {
+        None => Ok(None),
+        Some(cost) => {
+            if disposition != Disposition::OneOff || !(0..=MAX_LINE_COST_MINOR).contains(&cost) {
+                return Err(SaleError::LineCostInvalid.into());
+            }
+            if cost > 0 {
+                session.authorize(Permission::ManageCatalog)?;
+            }
+            Ok(Some(cost))
+        }
     }
 }
 
@@ -344,6 +377,7 @@ pub async fn record_sale_with_line_prices(
         line_discounts_minor,
         line_price_overrides_minor,
         0,
+        &[],
     )
     .await
 }
@@ -369,6 +403,7 @@ pub async fn record_sale_with_line_prices_and_surcharge(
     line_discounts_minor: &[i64],
     line_price_overrides_minor: &[Option<i64>],
     surcharge_minor: i64,
+    line_unit_costs_minor: &[Option<i64>],
 ) -> Result<SaleOutcome, SaleServiceError> {
     if lines.is_empty() {
         return Err(SaleError::Empty.into());
@@ -481,12 +516,17 @@ pub async fn record_sale_with_line_prices_and_surcharge(
         if product.status == ProductStatus::Archived {
             return Err(SaleError::ProductArchived.into());
         }
-        // V1 sells quantity-tracked products (including phones with optional or
-        // required IMEIs, ADR-019). Legacy `serialized` / `one_off` dispositions
-        // stay refused.
-        if product.disposition != Disposition::Quantity {
+        // Quantity-tracked products (including phones with optional or
+        // required IMEIs, ADR-019) and quick parts/services (`one_off`, no
+        // stock balance) sell here. Legacy `serialized` stays refused.
+        if product.disposition == Disposition::Serialized {
             return Err(SaleError::DispositionNotSupported.into());
         }
+        let typed_cost = typed_line_cost_minor(
+            &session,
+            product.disposition,
+            line_unit_costs_minor.get(line_idx).copied().flatten(),
+        )?;
 
         let tracking = unit_repo::product_tracking(&mut *tx, &line.product_id)
             .await
@@ -517,7 +557,25 @@ pub async fn record_sale_with_line_prices_and_surcharge(
             .filter(|s| !s.is_empty());
 
         let (method, cost_removed_minor, segments, unit_id, retired_unit_ids) =
-            if let Some(raw_imei) = raw_imei {
+            if product.disposition == Disposition::OneOff {
+                // A quick part/service holds no balance: nothing leaves stock,
+                // no IMEI names it, and its cost is the typed figure (zero
+                // when nobody typed one) snapshot on the line.
+                if raw_imei.is_some() {
+                    return Err(UnitError::ProductNotSerialTracked.into());
+                }
+                let unit_cost = typed_cost.unwrap_or(0);
+                let line_cost = unit_cost
+                    .checked_mul(line.quantity)
+                    .ok_or(CostError::Overflow)?;
+                (
+                    CostMethod::MovingAverage,
+                    line_cost,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+            } else if let Some(raw_imei) = raw_imei {
                 if line.quantity != 1 {
                     return Err(UnitError::ImeiCountExceedsQuantity.into());
                 }
@@ -561,9 +619,13 @@ pub async fn record_sale_with_line_prices_and_surcharge(
         // and `None` when a FIFO line spans layers of different cost, because
         // there is then no single honest unit figure. `line_cost_minor` is the
         // profit authority either way.
-        let unit_cost_minor = match segments.as_slice() {
-            [single] => Some(single.unit_cost_minor),
-            _ => None,
+        let unit_cost_minor = if product.disposition == Disposition::OneOff {
+            Some(typed_cost.unwrap_or(0))
+        } else {
+            match segments.as_slice() {
+                [single] => Some(single.unit_cost_minor),
+                _ => None,
+            }
         };
 
         gross_subtotal_minor = gross_subtotal_minor
@@ -1018,16 +1080,20 @@ pub async fn cancel_sale(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-        restore_line(
-            &mut tx,
-            &actor,
-            line,
-            &movements,
-            &reversal_id,
-            &reversal_line_id,
-            now,
-        )
-        .await?;
+        // A quick part/service never left stock, so cancelling it restores
+        // none: the reversal line above already mirrors its money and cost.
+        if line.disposition != Disposition::OneOff.as_str() {
+            restore_line(
+                &mut tx,
+                &actor,
+                line,
+                &movements,
+                &reversal_id,
+                &reversal_line_id,
+                now,
+            )
+            .await?;
+        }
     }
 
     sales_repo::insert_reversal(
@@ -1812,6 +1878,12 @@ async fn execute_return_core_in_tx(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
+        // A quick part/service return reverses money and (intact) cost on the
+        // documents, but nothing re-enters stock and no damaged-stock row is
+        // made: there was never a balance to restore.
+        if item.orig_line.disposition == Disposition::OneOff.as_str() {
+            continue;
+        }
         match item.condition {
             ReturnCondition::Intact => {
                 inventory::collapse_legacy_in_tx(
@@ -2094,6 +2166,7 @@ pub async fn record_sale_exchange(
         new_lines,
         new_line_discounts_minor,
         &[],
+        &[],
         new_invoice_discount_minor,
         0,
         new_payments,
@@ -2121,6 +2194,7 @@ pub async fn record_sale_exchange_with_extras(
     new_lines: &[SaleLineWithUnitInput],
     new_line_discounts_minor: &[i64],
     new_line_price_overrides_minor: &[Option<i64>],
+    new_line_unit_costs_minor: &[Option<i64>],
     new_invoice_discount_minor: i64,
     new_surcharge_minor: i64,
     new_payments: Option<&[SalePaymentInput]>,
@@ -2253,9 +2327,14 @@ pub async fn record_sale_exchange_with_extras(
         if product.status == ProductStatus::Archived {
             return Err(SaleError::ProductArchived.into());
         }
-        if product.disposition != Disposition::Quantity {
+        if product.disposition == Disposition::Serialized {
             return Err(SaleError::DispositionNotSupported.into());
         }
+        let typed_cost = typed_line_cost_minor(
+            &session,
+            product.disposition,
+            new_line_unit_costs_minor.get(line_idx).copied().flatten(),
+        )?;
 
         let tracking = unit_repo::product_tracking(&mut *tx, &line.product_id)
             .await
@@ -2289,7 +2368,22 @@ pub async fn record_sale_exchange_with_extras(
             .filter(|s| !s.is_empty());
 
         let (method, cost_removed_minor, segments, unit_id, retired_unit_ids) =
-            if let Some(raw_imei) = raw_imei {
+            if product.disposition == Disposition::OneOff {
+                if raw_imei.is_some() {
+                    return Err(UnitError::ProductNotSerialTracked.into());
+                }
+                let unit_cost = typed_cost.unwrap_or(0);
+                let line_cost = unit_cost
+                    .checked_mul(line.quantity)
+                    .ok_or(CostError::Overflow)?;
+                (
+                    CostMethod::MovingAverage,
+                    line_cost,
+                    Vec::new(),
+                    None,
+                    Vec::new(),
+                )
+            } else if let Some(raw_imei) = raw_imei {
                 if line.quantity != 1 {
                     return Err(UnitError::ImeiCountExceedsQuantity.into());
                 }
@@ -2329,9 +2423,13 @@ pub async fn record_sale_exchange_with_extras(
                 )
             };
 
-        let unit_cost_minor = match segments.as_slice() {
-            [single] => Some(single.unit_cost_minor),
-            _ => None,
+        let unit_cost_minor = if product.disposition == Disposition::OneOff {
+            Some(typed_cost.unwrap_or(0))
+        } else {
+            match segments.as_slice() {
+                [single] => Some(single.unit_cost_minor),
+                _ => None,
+            }
         };
 
         gross_subtotal_minor = gross_subtotal_minor

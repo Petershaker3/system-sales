@@ -848,6 +848,10 @@ mod open_mode;
 // never reprices an invoice already recorded.
 mod one_time_price;
 
+// «إضافة قطعة / خدمة» (F7): quick one-off parts/services sell with no stock
+// balance and a manager-typed cost; returns/cancels never restock.
+mod one_off_sale;
+
 // `0035`: untracked pieces becoming tracked ones. Registering an IMEI relabels a
 // piece already on the shelf — it never receives another one — and the file also
 // covers selling, cancelling and returning phones that never had a serial.

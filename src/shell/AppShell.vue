@@ -350,10 +350,6 @@ async function restartNow(): Promise<void> {
 <template>
   <div class="shell">
     <nav class="rail" aria-label="الأقسام">
-      <div class="logo" aria-hidden="true">
-        <img v-if="shopLogo" :src="shopLogo" alt="" />
-        <span v-else>{{ (appearance.shopName || 'م').trim().charAt(0) }}</span>
-      </div>
       <button
         v-for="item in items"
         :key="item.id"
@@ -404,8 +400,14 @@ async function restartNow(): Promise<void> {
 
     <main class="main">
       <header class="topbar">
+        <!-- اللوجو واسم المحل أقصى اليمين (أول الشريط في RTL)، واختيار الشخص
+             آخر عنصر في الشريط فبيقع أقصى الشمال (طلب المالك). -->
+        <div class="logo topbar-logo" aria-hidden="true">
+          <img v-if="shopLogo" :src="shopLogo" alt="" />
+          <span v-else>{{ (appearance.shopName || 'م').trim().charAt(0) }}</span>
+        </div>
+        <span class="shop" data-topbar-shop-name>{{ appearance.shopName }}</span>
         <h1>{{ TITLES[screen] }}</h1>
-        <span class="shop hide-sm" data-topbar-shop-name>{{ appearance.shopName }}</span>
         <span v-if="demo" class="status fresh-tag" title="نسخة للتجربة في المتصفح. البيانات وهمية ومش بتتحفظ">
           <Icon name="info" /> نسخة تجربة: بيانات وهمية
         </span>

@@ -1,0 +1,356 @@
+//! «إضافة قطعة / خدمة» (F7): a quick part/service (`one_off`) sells from the
+//! till with no stock balance, an optional manager-typed cost snapshot on the
+//! line, and returns/cancels that reverse money and cost without ever
+//! restocking. A seller may create and sell one at zero cost; naming a cost
+//! is the manager's authority, because cost is profit's other half.
+
+use std::sync::Arc;
+
+use super::{fresh, PASSWORD};
+use mobile_shop_system_lib::domain::catalog::Disposition;
+use mobile_shop_system_lib::domain::identity::{DomainError, Role, Sensitivity, UserId};
+use mobile_shop_system_lib::domain::sales::{SaleError, SaleReturnLineInput};
+use mobile_shop_system_lib::services::catalog::product::{self as catalog, NewProduct};
+use mobile_shop_system_lib::services::catalog::CatalogContext;
+use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
+use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session, users};
+use mobile_shop_system_lib::services::inventory::stock as inventory;
+use mobile_shop_system_lib::services::sales::{
+    self as sales, SaleLineWithUnitInput, SaleServiceError,
+};
+use sqlx::SqlitePool;
+
+const OWNER_PIN: &str = "2580";
+
+struct Shop {
+    pool: SqlitePool,
+    tokens: Arc<InMemoryTokenStore>,
+    manager: UserId,
+    seller: UserId,
+}
+
+async fn shop() -> Shop {
+    let (pool, tokens) = fresh().await;
+    let created = bootstrap::create_first_manager(&pool, "Peter", PASSWORD)
+        .await
+        .expect("bootstrap manager");
+    let manager = created.user_id;
+    auth::login(&pool, tokens.as_ref(), manager, PASSWORD)
+        .await
+        .expect("manager login");
+    session::reauthenticate(&pool, tokens.as_ref(), PASSWORD)
+        .await
+        .expect("reauthenticate");
+    let manager_session = session::resolve(&pool, tokens.as_ref())
+        .await
+        .expect("manager session");
+    pin::set_own_pin(&pool, &manager_session, None, OWNER_PIN)
+        .await
+        .expect("set owner pin");
+    let seller = users::create_user(
+        &pool,
+        &manager_session,
+        "Youssef",
+        "youssef",
+        Role::Sales,
+        PASSWORD,
+    )
+    .await
+    .expect("create seller");
+    Shop {
+        pool,
+        tokens,
+        manager,
+        seller,
+    }
+}
+
+async fn login(shop: &Shop, user: UserId) {
+    auth::login(&shop.pool, shop.tokens.as_ref(), user, PASSWORD)
+        .await
+        .expect("login");
+}
+
+async fn quick(shop: &Shop, name: &str, price_minor: i64) -> String {
+    let ctx = CatalogContext::new(shop.pool.clone(), shop.tokens.clone());
+    let current = session::resolve(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("session");
+    catalog::create_quick_one_off(&ctx, &current, name, price_minor)
+        .await
+        .expect("create quick one-off")
+        .id
+        .as_str()
+        .to_string()
+}
+
+fn line(product_id: &str, quantity: i64) -> SaleLineWithUnitInput {
+    SaleLineWithUnitInput {
+        product_id: product_id.to_string(),
+        quantity,
+        warranty_start: None,
+        warranty_end: None,
+        imei: None,
+    }
+}
+
+async fn sell(
+    shop: &Shop,
+    lines: &[SaleLineWithUnitInput],
+    costs: &[Option<i64>],
+) -> Result<sales::SaleOutcome, SaleServiceError> {
+    sales::record_sale_with_line_prices_and_surcharge(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        lines,
+        None,
+        None,
+        None,
+        0,
+        &[],
+        &[],
+        0,
+        costs,
+    )
+    .await
+}
+
+async fn count(pool: &SqlitePool, sql: &'static str, bind: &str) -> i64 {
+    sqlx::query_scalar(sql)
+        .bind(bind)
+        .fetch_one(pool)
+        .await
+        .expect("count")
+}
+
+#[tokio::test]
+async fn quick_service_sells_with_typed_cost_and_returns_without_restocking() {
+    let shop = shop().await;
+    login(&shop, shop.manager).await;
+
+    // Same name + same price reuses; a different price is a different row.
+    let service = quick(&shop, "تركيب سكرينة", 15_000).await;
+    assert_eq!(quick(&shop, "تركيب سكرينة", 15_000).await, service);
+    assert_ne!(quick(&shop, "تركيب سكرينة", 20_000).await, service);
+
+    let outcome = sell(&shop, &[line(&service, 2)], &[Some(5_000)])
+        .await
+        .expect("manager sells the service with a typed cost");
+    assert_eq!(outcome.total_minor, 30_000);
+    assert_eq!(outcome.cost_total_minor, 10_000);
+
+    // No stock balance and no movement were ever written for it.
+    assert_eq!(
+        count(
+            &shop.pool,
+            "SELECT COUNT(*) FROM stock_levels WHERE product_id = ?1",
+            &service
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &shop.pool,
+            "SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1",
+            &service
+        )
+        .await,
+        0
+    );
+
+    let info = sales::inspect_sale_for_return(&shop.pool, shop.tokens.as_ref(), &outcome.sale_id)
+        .await
+        .expect("inspect");
+    let line_id = info.lines[0].line_id.clone();
+
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN)
+        .await
+        .expect("owner approves return");
+    let returned = sales::record_sale_return(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &outcome.sale_id,
+        &[SaleReturnLineInput {
+            sale_line_id: line_id,
+            quantity: 1,
+            condition: "intact".to_string(),
+        }],
+        "العميل غيّر رأيه",
+        None,
+    )
+    .await
+    .expect("intact return of a service");
+    assert_eq!(returned.refund_minor, 15_000);
+    // The cost reverses on the documents even though nothing restocks.
+    assert_eq!(returned.cost_returned_minor, 5_000);
+    assert_eq!(returned.damaged_cost_minor, 0);
+    assert_eq!(
+        count(
+            &shop.pool,
+            "SELECT COUNT(*) FROM stock_levels WHERE product_id = ?1",
+            &service
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &shop.pool,
+            "SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1",
+            &service
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        count(
+            &shop.pool,
+            "SELECT COUNT(*) FROM damaged_stock WHERE product_id = ?1",
+            &service
+        )
+        .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn seller_sells_a_service_at_zero_cost_but_cannot_name_a_cost() {
+    let shop = shop().await;
+    login(&shop, shop.seller).await;
+
+    // Creating the quick service itself is till work (Sell), not cataloguing.
+    let service = quick(&shop, "نقل بيانات", 10_000).await;
+    let outcome = sell(&shop, &[line(&service, 1)], &[Some(0)])
+        .await
+        .expect("seller sells at zero cost");
+    assert_eq!(outcome.total_minor, 10_000);
+    assert_eq!(outcome.cost_total_minor, 0);
+
+    let refused = sell(&shop, &[line(&service, 1)], &[Some(4_000)])
+        .await
+        .expect_err("a seller naming a cost must be refused");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::PermissionDenied)
+    ));
+
+    // A typed cost on a stocked line is refused whoever types it: that cost
+    // is what the shelf held, not a number from the counter.
+    login(&shop, shop.manager).await;
+    let ctx = CatalogContext::new(shop.pool.clone(), shop.tokens.clone());
+    let manager_session = session::resolve(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("manager session");
+    let cable = catalog::create(
+        &ctx,
+        &manager_session,
+        NewProduct {
+            name: "وصلة".to_string(),
+            disposition: Disposition::Quantity,
+            barcode: None,
+            sale_price_minor: Some(20_000),
+            category: None,
+        },
+    )
+    .await
+    .expect("create cable");
+    let cable_id = cable.id.as_str().to_string();
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &cable_id,
+        3,
+        12_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive cables");
+    let refused = sell(&shop, &[line(&cable_id, 1)], &[Some(1_000)])
+        .await
+        .expect_err("typed cost on a stocked line must be refused");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Sale(SaleError::LineCostInvalid)
+    ));
+}
+
+#[tokio::test]
+async fn cancelling_and_exchanging_a_service_never_touch_stock() {
+    let shop = shop().await;
+    login(&shop, shop.manager).await;
+    let service = quick(&shop, "سوفت وير سريع", 25_000).await;
+
+    let outcome = sell(&shop, &[line(&service, 1)], &[Some(8_000)])
+        .await
+        .expect("sell service");
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN)
+        .await
+        .expect("owner approves cancel");
+    let cancelled = sales::cancel_sale(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &outcome.sale_id,
+        "اتكتبت غلط",
+    )
+    .await
+    .expect("cancel a service sale");
+    assert_eq!(cancelled.total_minor, 25_000);
+    assert_eq!(cancelled.cost_total_minor, 8_000);
+    assert_eq!(
+        count(
+            &shop.pool,
+            "SELECT COUNT(*) FROM stock_movements WHERE product_id = ?1",
+            &service
+        )
+        .await,
+        0
+    );
+
+    // Exchange: the replacement may itself be a quick service with a cost.
+    let second = sell(&shop, &[line(&service, 1)], &[Some(8_000)])
+        .await
+        .expect("sell again");
+    let info = sales::inspect_sale_for_return(&shop.pool, shop.tokens.as_ref(), &second.sale_id)
+        .await
+        .expect("inspect");
+    let replacement = quick(&shop, "تركيب جراب", 5_000).await;
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN)
+        .await
+        .expect("owner approves exchange");
+    let exchanged = sales::record_sale_exchange_with_extras(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &second.sale_id,
+        &[SaleReturnLineInput {
+            sale_line_id: info.lines[0].line_id.clone(),
+            quantity: 1,
+            condition: "intact".to_string(),
+        }],
+        "استبدال خدمة",
+        None,
+        &[line(&replacement, 1)],
+        &[],
+        &[],
+        &[Some(1_500)],
+        0,
+        0,
+        None,
+        None,
+    )
+    .await
+    .expect("exchange into a quick service");
+    assert_eq!(exchanged.sale_outcome.total_minor, 5_000);
+    assert_eq!(exchanged.sale_outcome.cost_total_minor, 1_500);
+    assert_eq!(exchanged.return_outcome.cost_returned_minor, 8_000);
+    assert_eq!(
+        count(
+            &shop.pool,
+            "SELECT COUNT(*) FROM stock_levels WHERE product_id IN (?1)",
+            &replacement
+        )
+        .await,
+        0
+    );
+}

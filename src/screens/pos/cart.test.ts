@@ -300,3 +300,34 @@ test('a line with no stock is named before the payment, not after it', () => {
   assert.match(stockShortfallText(short[0]!), /المخزن فيه 0/);
   assert.match(stockShortfallText(short[0]!), /الاستلام/);
 });
+
+test('a quick part/service line needs no stock and keeps its typed cost', () => {
+  const state = newCart();
+  const service = {
+    id: '11111111-1111-4111-8111-111111111111',
+    name: 'تركيب سكرينة',
+    priceMinor: 15_000,
+    onHand: 0,
+    oneOff: true,
+    unitCostMinor: 5_000,
+  };
+  assert.equal(addProduct(state, service, 2).ok, true);
+  const line = current(state).lines[0]!;
+  assert.equal(line.oneOff, true);
+  assert.equal(line.unitCostMinor, 5_000);
+  assert.equal(line.quantity, 2);
+  // No stock shortfall even though the shelf holds none of it.
+  assert.equal(stockShortfalls(current(state).lines, () => 0).length, 0);
+  // Quantity editing is not capped by stock either.
+  state.selected = 0;
+  assert.equal(changeQuantity(state, service, 3).ok, true);
+  assert.equal(current(state).lines[0]!.quantity, 5);
+  // Same service at the same price/cost merges; a different cost is its own line.
+  assert.equal(addProduct(state, service, 1).ok, true);
+  assert.equal(current(state).lines.length, 1);
+  assert.equal(addProduct(state, { ...service, unitCostMinor: 0 }, 1).ok, true);
+  assert.equal(current(state).lines.length, 2);
+  // A catalogue reload (which never lists one_off products) keeps the lines.
+  assert.deepEqual(reprice(state, []), []);
+  assert.equal(current(state).lines.length, 2);
+});

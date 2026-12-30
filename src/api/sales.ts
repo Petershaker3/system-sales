@@ -52,6 +52,12 @@ export interface SaleLine {
    * `ManageCatalog`, the same authority that may change a model's price.
    */
   readonly unitPriceMinor?: number | null;
+  /**
+   * تكلفة قطعة/خدمة سريعة (`one_off`) اتكتبت وقت البيع بالقرش. Rust بيقبلها
+   * على سطور الـ one_off بس، وبصلاحية المدير لو أكبر من صفر؛ غيابها يعني
+   * التكلفة صفر.
+   */
+  readonly unitCostMinor?: number | null;
 }
 
 /**
@@ -127,6 +133,7 @@ export async function recordSale(
       imei: line.imei ?? null,
       discountMinor: line.discountMinor ?? 0,
       unitPriceMinor: line.unitPriceMinor ?? null,
+      unitCostMinor: line.unitCostMinor ?? null,
     })),
     confirmedTotalMinor: confirmedTotalMinor ?? null,
     payments:
@@ -405,6 +412,7 @@ export async function recordSaleExchange(
       imei: line.imei ?? null,
       discountMinor: line.discountMinor ?? 0,
       unitPriceMinor: line.unitPriceMinor ?? null,
+      unitCostMinor: line.unitCostMinor ?? null,
     })),
     newInvoiceDiscountMinor: newInvoiceDiscountMinor ?? 0,
     newSurchargeMinor: newSurchargeMinor ?? 0,

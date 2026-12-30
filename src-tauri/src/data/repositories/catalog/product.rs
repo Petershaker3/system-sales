@@ -119,6 +119,35 @@ pub async fn list(
     Ok(products)
 }
 
+/// The live quick part/service (`one_off`) with exactly this name and price,
+/// if the shop already made one. Reuse is by name **and** price: the same
+/// service at a new price is a new row, never a silent reprice of the old one.
+pub async fn find_quick_one_off(
+    conn: &mut SqliteConnection,
+    name: &str,
+    sale_price_minor: i64,
+) -> Result<Option<Product>, sqlx::Error> {
+    let row = sqlx::query(
+        "SELECT id, name, disposition, barcode, sale_price_minor,
+                department_id, default_cost_minor, vat_rate_bp, status,
+                created_by, updated_by, created_at, updated_at
+         FROM products
+         WHERE disposition = 'one_off' AND status = 'active'
+           AND name = ?1 AND sale_price_minor = ?2
+         ORDER BY created_at ASC
+         LIMIT 1",
+    )
+    .bind(name)
+    .bind(sale_price_minor)
+    .fetch_optional(&mut *conn)
+    .await?;
+
+    match row {
+        Some(row) => row_to_product(row).map(Some),
+        None => Ok(None),
+    }
+}
+
 /// Every barcode that has the shape of one of the shop's own codes: 13 ASCII
 /// digits starting with 2.
 ///

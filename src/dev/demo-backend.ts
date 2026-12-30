@@ -3005,6 +3005,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
              * model's price» — the only case that can be refused for having no price.
              */
             unitPriceMinor?: number | null;
+            /** تكلفة قطعة/خدمة سريعة مكتوبة وقت البيع؛ للمدير لو أكبر من صفر. */
+            unitCostMinor?: number | null;
           }[]
         | undefined) ?? [];
     if (lines.length === 0) fail('SALE_EMPTY');
@@ -3013,7 +3015,14 @@ const handlers: Record<string, (args: Args) => unknown> = {
     for (const line of lines) {
       const x = findProduct(line.productId);
       if (x.status !== 'active') fail('SALE_PRODUCT_ARCHIVED');
-      if (x.disposition !== 'quantity') fail('SALE_DISPOSITION_NOT_SUPPORTED');
+      if (x.disposition === 'serialized') fail('SALE_DISPOSITION_NOT_SUPPORTED');
+      const typedCost = line.unitCostMinor;
+      if (typeof typedCost === 'number') {
+        if (x.disposition !== 'one_off' || !Number.isInteger(typedCost) || typedCost < 0 || typedCost > 100_000_000) {
+          fail('SALE_LINE_COST_INVALID');
+        }
+        if (typedCost > 0) requireManager();
+      }
       // The price the line is sold at: the one typed for it now, or the model's own.
       // A model with no price can still be sold at a price the operator typed —
       // that is the whole point of «هذه البيعة بس» (`0035`).
@@ -3026,10 +3035,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
           : x.salePriceMinor;
       if (priceForLine === null) fail('SALE_PRICE_NOT_SET');
       if (!(line.quantity > 0)) fail('SALE_INVALID_QUANTITY');
-      if (line.quantity > x.onHand) fail('COST_INSUFFICIENT_STOCK');
+      if (x.disposition !== 'one_off' && line.quantity > x.onHand) fail('COST_INSUFFICIENT_STOCK');
       const tracking = x.tracking ?? (x.brandId !== null ? 'serial_optional' : 'none');
       const rawImei = typeof line.imei === 'string' && line.imei.trim() !== '' ? demoNormalizeImei(line.imei) : null;
-      if (rawImei === null && tracking !== 'none' && (tracking === 'serial_required' || appearance.imeiMode === 'required')) {
+      if (x.disposition === 'one_off' && rawImei !== null) fail('IMEI_PRODUCT_NOT_SERIAL_TRACKED');
+      if (x.disposition !== 'one_off' && rawImei === null && tracking !== 'none' && (tracking === 'serial_required' || appearance.imeiMode === 'required')) {
         fail('IMEI_REQUIRED_FOR_ALL_UNITS');
       }
       if (rawImei !== null) {
@@ -3143,7 +3153,12 @@ const handlers: Record<string, (args: Args) => unknown> = {
 
       let lineCostTotal = 0;
       let linkedUnitId: string | null = null;
-      if (rawImei !== null) {
+      if (x.disposition === 'one_off') {
+        // قطعة/خدمة سريعة: مفيش رصيد ينقص، والتكلفة هي المكتوبة (أو صفر).
+        lineCostTotal = (typeof line.unitCostMinor === 'number' ? line.unitCostMinor : 0) * line.quantity;
+        cost += lineCostTotal;
+        x.soldRecently += line.quantity;
+      } else if (rawImei !== null) {
         const existing = productUnits.find((u) => u.imei === rawImei || u.imei2 === rawImei);
         if (existing) {
           if (existing.productId !== x.id || existing.status !== 'in_stock') fail('IMEI_UNIT_NOT_AVAILABLE');
@@ -3278,7 +3293,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     orig.isCancelled = true;
     for (const l of orig.lines) {
       const prod = products.find((p) => p.id === l.productId);
-      if (prod) {
+      if (prod && prod.disposition !== 'one_off') {
         prod.onHand += l.quantity;
         prod.totalCostMinor += l.lineCostTotalMinor;
       }
@@ -3865,16 +3880,18 @@ const handlers: Record<string, (args: Args) => unknown> = {
       const plan = plans[idx]!;
       const prod = findProduct(plan.origLine.productId);
       if (plan.condition === 'intact') {
-        prod.onHand += plan.returnQty;
-        prod.totalCostMinor += plan.lineCostTotalMinor;
-        if (plan.origLine.unitId) {
-          const u = productUnits.find((x) => x.id === plan.origLine.unitId);
-          if (u) u.status = 'in_stock';
+        if (prod.disposition !== 'one_off') {
+          prod.onHand += plan.returnQty;
+          prod.totalCostMinor += plan.lineCostTotalMinor;
+          if (plan.origLine.unitId) {
+            const u = productUnits.find((x) => x.id === plan.origLine.unitId);
+            if (u) u.status = 'in_stock';
+          }
         }
         costReversedMinor += plan.lineCostTotalMinor;
       } else {
         damagedCostMinor += plan.lineCostTotalMinor;
-        if (plan.origLine.unitId) {
+        if (prod.disposition !== 'one_off' && plan.origLine.unitId) {
           const u = productUnits.find((x) => x.id === plan.origLine.unitId);
           if (u) u.status = 'retired';
         }
@@ -3963,7 +3980,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     });
 
     for (const plan of plans) {
-      if (plan.condition === 'damaged') {
+      if (plan.condition === 'damaged' && findProduct(plan.origLine.productId).disposition !== 'one_off') {
         demoDamagedStock.unshift({
           id: newId('dmg'),
           saleReturnId: returnId,
@@ -4105,6 +4122,37 @@ const handlers: Record<string, (args: Args) => unknown> = {
     return products.filter((x) => x.status === status).map(productDto);
   },
   get_product: (args) => productDto(findProduct(str(args, 'id'))),
+  create_quick_one_off: (args) => {
+    requireUser();
+    const name = str(args, 'name').trim();
+    if (name === '') fail('PRODUCT_NAME_REQUIRED');
+    const price = args?.['salePriceMinor'];
+    if (typeof price !== 'number' || !Number.isInteger(price) || price <= 0) fail('PRICE_NEGATIVE');
+    const priceMinor = price as number;
+    const existing = products.find(
+      (x) => x.disposition === 'one_off' && x.status === 'active' && x.name === name && x.salePriceMinor === priceMinor,
+    );
+    if (existing) return productDto(existing);
+    const x: DemoProduct = {
+      id: newProductId(),
+      name,
+      disposition: 'one_off',
+      barcode: null,
+      salePriceMinor: priceMinor,
+      categoryId: null,
+      brandId: null,
+      model: null,
+      deviceType: null,
+      storageGb: null,
+      ramGb: null,
+      onHand: 0,
+      totalCostMinor: 0,
+      soldRecently: 0,
+      status: 'active',
+    };
+    products.push(x);
+    return productDto(x);
+  },
   create_product: (args) => {
     requireManager();
     const name = str(args, 'name').trim();

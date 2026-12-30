@@ -151,4 +151,6 @@
     padding-block: var(--topbar-wrap-padding-block);
   }
   .topbar > .sp { display: none; }
+  /* اختيار الشخص أقصى الشمال حتى لما الشريط يلف سطرين. */
+  .topbar .user-switch { margin-inline-start: auto; }
 }

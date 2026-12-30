@@ -34,6 +34,7 @@ import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
 import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, recordedDayNet, repairNetProfitBlockers, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportSource, reportWindowHasReversals, salesEventProfit, sourceErrorParts, walletFeesInWindow, type ReportAvailabilityInput, type ReportAvailabilityIssue, type ReportWindow, type SourceState } from './report-availability';
 import { salesEventBreakdown } from './sales-event-breakdown';
+import { reportsSummaryItems } from './reports-summary';
 import { toast } from '../../ui/toast';
 import {
   addDays,
@@ -731,6 +732,29 @@ const monthNetMinor = computed(() => {
   ]);
 });
 
+// ملخص الأرباح العام أول الشاشة: نفس قيم الكروت التفصيلية تحت، والقيمة اللي
+// مصدرها مش جاهز بتفضل null وتتعرض «غير متاح» — مش صفر.
+const reportsSummary = computed(() =>
+  reportsSummaryItems(
+    activeTab.value,
+    activeTab.value === 'today'
+      ? {
+          salesMinor: baseState.value === 'ready' ? todayData.value.salesMinor : null,
+          invoices: baseState.value === 'ready' ? todayData.value.invoices : null,
+          profitMinor: salesCostsComplete.value ? todayData.value.profitMinor : null,
+          netProfitMinor: todayLegacyNetReady.value
+            ? todayNetProfitMinor.value
+            : (dayEventRating.value?.netMinor ?? null),
+        }
+      : {
+          salesMinor: baseState.value === 'ready' ? monthRep.value.T.salesMinor : null,
+          invoices: baseState.value === 'ready' ? monthRep.value.T.invoices : null,
+          profitMinor: salesCostsComplete.value ? monthRep.value.T.profitMinor : null,
+          netProfitMinor: monthNetMinor.value,
+        },
+  ),
+);
+
 const smartAlerts = computed(() =>
   buildSmartAlertsBundle({
     shortages: shortagesData.value,
@@ -1410,6 +1434,24 @@ onBeforeUnmount(() => {
       </button>
     </div>
 
+    <!-- ملخص الأرباح العام: أول حاجة في الشاشة (طلب المالك)، والتفاصيل تحت مطوية. -->
+    <section class="card reports-summary" data-reports-summary aria-label="ملخص الأرباح العام">
+      <h3>{{ activeTab === 'today' ? 'ملخص أرباح اليوم' : 'ملخص أرباح الشهر' }}</h3>
+      <div class="cards no-chip">
+        <div
+          v-for="item in reportsSummary"
+          :key="item.key"
+          class="card kpi"
+          :data-reports-summary-item="item.key"
+        >
+          <div class="label">{{ item.label }}</div>
+          <div class="value num" :class="{ 'danger-t': item.key === 'net-profit' && item.value !== null && item.value < 0 }">
+            {{ item.value === null ? 'غير متاح' : item.kind === 'count' ? num(item.value) : money(item.value) }}
+          </div>
+        </div>
+      </div>
+    </section>
+
     <div v-if="activeAvailability !== 'ready'" class="card" role="alert" data-reports-incomplete>
       <p v-if="activeAvailability === 'loading'">بيتحمّل التقرير…</p>
       <template v-else>
@@ -1455,7 +1497,9 @@ onBeforeUnmount(() => {
         مراجعة تواريخ الإلغاء
       </button>
     </section>
-    <section v-if="eventTotals && eventProfit" class="card" data-reports-event-profit>
+        <details v-if="eventTotals && eventProfit" class="reports-collapse" data-reports-collapse>
+      <summary>ملخص المبيعات حسب تاريخ الحركة — بالتفصيل</summary>
+    <section class="card" data-reports-event-profit>
       <h3>ملخص المبيعات حسب تاريخ الحركة</h3>
       <div class="cards no-chip" data-reports-event-summary-kpis>
         <div class="card kpi" data-reports-event-kpi="sales">
@@ -1529,6 +1573,7 @@ onBeforeUnmount(() => {
       </section>
       <p>الجدول يعرض البضاعة والصيانة والسوفت وير وعمولات المحافظ والمصروفات كل قسم على حدة. الأرقام لا تثبت مطابقة النقدية أو المخزون. تفاصيل المنتجات والرسوم البيانية القديمة تعرض سجل الفواتير، وقد تختلف عن صافي الحركات المؤرخة عند وجود مرتجع أو إلغاء.</p>
     </section>
+    </details>
     <p v-else-if="eventState === 'ready'" role="alert" data-reports-event-profit-error>
       لا يمكن حساب مجمل ربح حركة البضاعة بأمان من هذه البيانات؛ راجع قيم الحركات والتكاليف.
     </p>
@@ -1581,7 +1626,9 @@ onBeforeUnmount(() => {
       </div>
       <pre class="muted" style="margin:0;white-space:pre-wrap;font-family:inherit">{{ dailyWhatsAppSummaryText }}</pre>
     </section>
-    <section class="card" data-reports-event-components aria-label="حركات المبيعات حسب التاريخ">
+    <details class="reports-collapse" data-reports-collapse>
+      <summary>حركات المبيعات حسب تاريخها وسجل الحركات</summary>
+<section class="card" data-reports-event-components aria-label="حركات المبيعات حسب التاريخ">
       <h3>حركات المبيعات حسب تاريخها — معاينة غير مُراجَعة</h3>
       <p>الفترة يوم أو شهر عمل كامل وفق ساعة بداية اليوم وإعدادات التوقيت المحلية. المبيعات الأصلية تُسجّل في تاريخها، والمرتجعات والإلغاءات في تاريخ حركتها. يظهر مجمل ربح تقديري للبضاعة من هذه الحركات، وليس ربحاً مالياً معتمداً؛ لم تتم مطابقة مصادر الدفع والمخزون بعد.</p>
       <p v-if="eventState === 'loading'">بيتحمّل ملخص الحركات…</p>
@@ -1600,7 +1647,7 @@ onBeforeUnmount(() => {
         تعذّر تحميل تفاصيل الحركات أو لم تطابق إجمالي الفترة. لم نعرض سجلًا قديمًا مكانها.
         <button type="button" class="btn" @click="retryActiveEvents">حاول تاني</button>
       </p>
-      <details v-else-if="activeEventDetailsState === 'ready' && activeEventDetails" class="event-ledger" open data-reports-event-ledger>
+      <details v-else-if="activeEventDetailsState === 'ready' && activeEventDetails" class="event-ledger" data-reports-event-ledger>
         <summary>عرض سجل الحركات التفصيلي ({{ num(activeEventDetails.length) }} صف)</summary>
         <p class="muted">كل مستند وبند ودفعة يظهر في صف مستقل. صفوف الإجمالي والتفاصيل أدلة مختلفة، فلا تجمع مبالغها معًا. لو قيمة غير موجودة هتظهر فارغة، مش صفر.</p>
         <div class="table-wrap">
@@ -1630,6 +1677,7 @@ onBeforeUnmount(() => {
         </div>
       </details>
     </section>
+    </details>
     <template v-if="activeAvailability !== 'loading'">
     <!-- معاينة رسالة ملخص اليوم واتساب للمالك -->
     <div
@@ -1707,7 +1755,9 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- كل اللي حصل النهارده: كل قسم وفلوسه، والمصاريف اللي خرجت، والصافي -->
-      <section class="card today-frame" data-reports-day-sections data-reports-day-frame>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>كل اللي حصل النهارده — بالتفصيل</summary>
+<section class="card today-frame" data-reports-day-sections data-reports-day-frame>
         <div class="card-h">
           <h3><Icon name="receipt" /> كل اللي حصل النهارده</h3>
           <span class="muted small">{{ isDayToday ? 'من أول اليوم لحد دلوقتي' : 'اليوم كله' }}</span>
@@ -1766,7 +1816,10 @@ onBeforeUnmount(() => {
         </div>
       </section>
 
-      <div class="cards today-frame no-chip" data-reports-today-kpis data-reports-today-frame>
+            </details>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>مؤشرات اليوم بالتفصيل</summary>
+<div class="cards today-frame no-chip" data-reports-today-kpis data-reports-today-frame>
         <div class="card kpi" data-reports-today-kpi="sales">
           <div class="label">مبيعات النهارده</div>
           <div class="value num">{{ money(todayData.salesMinor) }}</div>
@@ -1841,8 +1894,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      </details>
       <!-- التنبيهات الذكية (Plan item 3.1 / ADR-036: نواقص، وصيانة متأخرة فعلاً، وأصناف راكدة) -->
-      <div class="cards" data-reports-smart-alerts>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>التنبيهات الذكية: نواقص وصيانة متأخرة وأصناف راكدة</summary>
+<div class="cards" data-reports-smart-alerts>
         <!-- 1. النواقص والعملاء المنتظرين -->
         <div class="card" data-smart-alert-shortages>
           <div class="card-h">
@@ -1984,7 +2040,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="dash-grid">
+            </details>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>المبيعات آخر 7 أيام وطرق الدفع</summary>
+<div class="dash-grid">
         <div class="card">
           <h3>المبيعات آخر 7 أيام</h3>
           <div class="bars">
@@ -2031,7 +2090,10 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
-      <div class="dash-grid">
+            </details>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>آخر الفواتير والأكثر مبيعًا وملخص الشهر لحد النهارده</summary>
+<div class="dash-grid">
         <div class="card">
           <h3>آخر الفواتير</h3>
           <div class="table-wrap" style="border: 0">
@@ -2145,6 +2207,7 @@ onBeforeUnmount(() => {
           </div>
         </div>
       </div>
+      </details>
     </template>
 
     <!-- ======================= تبويب الشهر ======================= -->
@@ -2208,7 +2271,9 @@ onBeforeUnmount(() => {
         </button>
       </div>
 
-      <div class="cards" data-reports-month-kpis>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>مؤشرات الشهر بالتفصيل</summary>
+<div class="cards" data-reports-month-kpis>
         <div class="card kpi" data-reports-kpi="sales">
           <div class="label">المبيعات</div>
           <div class="value num">{{ money(monthRep.T.salesMinor) }}</div>
@@ -2319,8 +2384,11 @@ onBeforeUnmount(() => {
         </div>
       </div>
 
+      </details>
       <!-- التقييم + التصنيفات والبيّاعين -->
-      <div class="dash-grid">
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>التقييم والتصنيفات والبيّاعين</summary>
+<div class="dash-grid">
         <div class="card ev" data-reports-evaluation>
           <h3>التقييم</h3>
           <div
@@ -2481,7 +2549,10 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- يوم بيوم -->
-      <div class="card" data-reports-daily>
+            </details>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>المبيعات يوم بيوم في الشهر</summary>
+<div class="card" data-reports-daily>
         <h3>
           يوم بيوم
           <span class="sp"></span>
@@ -2523,7 +2594,10 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- الأصناف الأكتر مبيعًا + طرق الدفع -->
-      <div class="dash-grid">
+            </details>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>الأصناف الأكتر مبيعًا وطرق الدفع في الشهر</summary>
+<div class="dash-grid">
         <div class="card" data-reports-products>
           <h3>الأصناف الأكتر مبيعًا</h3>
           <div class="table-wrap" style="border: 0">
@@ -2622,7 +2696,10 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- إيراد الصيانة لوحده والسوفت وير لوحده والخدمات في الشهر -->
-      <div class="card" data-reports-repairs-summary>
+            </details>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>الصيانة والسوفت وير وعمولات المحافظ والمصاريف في الشهر</summary>
+<div class="card" data-reports-repairs-summary>
         <h3>الصيانة والسوفت وير وعمولات المحافظ في الشهر</h3>
         <div class="cards">
           <div class="card kpi" data-reports-month-hardware>
@@ -2679,7 +2756,10 @@ onBeforeUnmount(() => {
       </div>
 
       <!-- آخر N شهور -->
-      <div class="card" data-reports-months-history>
+            </details>
+    <details class="reports-collapse" data-reports-collapse>
+        <summary>مقارنة الشهور اللي فاتت</summary>
+<div class="card" data-reports-months-history>
         <h3>آخر {{ nMonthsLabel(monthRep.months.length) }}</h3>
         <div class="bars months">
           <button
@@ -2799,9 +2879,12 @@ onBeforeUnmount(() => {
           </table>
         </div>
       </div>
+      </details>
     </template>
     </template>
-    <section v-if="activeAvailability !== 'ready' && activeDetailsAvailability === 'ready'" class="card" data-reports-reversal-ledger>
+    <details class="reports-collapse" data-reports-collapse>
+      <summary>سجل فواتير البيع للفترة</summary>
+<section v-if="activeAvailability !== 'ready' && activeDetailsAvailability === 'ready'" class="card" data-reports-reversal-ledger>
       <h3>سجل فواتير البيع للفترة</h3>
       <p class="muted">هذه فواتيرها الأصلية، وليست صافي المبيعات بعد المرتجعات والإلغاءات. التفاصيل المتاحة ظاهرة للمراجعة، وأي نقص موضح في التحذير أعلى التقرير.</p>
       <div class="table-wrap">
@@ -2821,6 +2904,7 @@ onBeforeUnmount(() => {
         </table>
       </div>
     </section>
+    </details>
   </div>
 </template>
 
@@ -2916,5 +3000,30 @@ onBeforeUnmount(() => {
   justify-content: space-between;
   gap: var(--space-3);
   flex-wrap: wrap;
+}
+
+/* ملخص الأرباح العام أول الشاشة، والأقسام الطويلة مطوية تحته (طلب المالك). */
+.reports-summary { margin-bottom: 14px; }
+.reports-summary h3 { margin: 0 0 10px; }
+.reports-collapse { margin-bottom: 14px; }
+.reports-collapse > summary {
+  cursor: pointer;
+  font-weight: 700;
+  font-size: 1.02rem;
+  padding: 12px 14px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: var(--r-l);
+  list-style-position: inside;
+}
+.reports-collapse > summary:hover { border-color: var(--accent-text); }
+.reports-collapse[open] > summary { margin-bottom: 12px; }
+.event-ledger > summary { cursor: pointer; font-weight: 600; padding: 8px 0; }
+/* الطباعة بتطبع التقرير كله: المطوي بيظهر في الورق حتى لو مقفول على الشاشة. */
+@media print {
+  .reports-collapse:not([open]) > *:not(summary),
+  .event-ledger:not([open]) > *:not(summary) { display: block !important; }
+  .reports-collapse > summary, .event-ledger > summary { border: 0; padding-inline: 0; }
+  .reports-collapse::details-content, .event-ledger::details-content { content-visibility: visible; }
 }
 </style>
