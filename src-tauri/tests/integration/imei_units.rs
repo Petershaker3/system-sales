@@ -1891,7 +1891,7 @@ async fn stock_count_session_refuses_a_sale_during_counting_and_links_movements_
         .await
         .expect("sale during counting");
 
-    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE).with_target("SC-20261229-AB12")).await;
     let stale = vec![inventory::StockCountSessionItem {
         expected_quantity: Some(5),
         expected_movement_count: None,
@@ -2017,7 +2017,7 @@ async fn stock_count_conflict_refuses_instead_of_clamping_and_aba_movements_refu
         .collect();
     assert_eq!(missing_ids.len(), 5);
 
-    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE).with_target("SC-20261229-CD34")).await;
     // Counted 9 by hand, none of the 5 registered scanned: conflict.
     // The old settlement clamped to 5 and recorded shortage 5 while the
     // summary showed shortage 1.
