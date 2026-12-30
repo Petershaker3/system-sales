@@ -182,6 +182,10 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true));
           البيع شغال من غير حساب عادي، بس العملية دي للمالك. اعمل حسابك والـ PIN
           مرة واحدة، وبعدها العملية هتكمّل على طول.
         </p>
+        <div class="note warn" role="alert" data-owner-setup-warning>
+          الخطوة دي للمالك بس: اللي يعمل الحساب هنا بيبقى هو صاحب السيستم. لو إنت
+          مش المالك، ارجع وما تكمّلش.
+        </div>
         <div class="field">
           <label for="setup-name">اسم صاحب المحل</label>
           <input id="setup-name" v-model="setupName" class="in" data-autofocus />

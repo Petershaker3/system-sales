@@ -308,7 +308,7 @@ async fn expected_part_costs_nothing_until_confirmed_used() {
         state: "removed".into(),
     }]);
     // Confirming inside delivery needs the owner's PIN, like standalone.
-    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(&ticket2.id)).await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(&ticket2.id).with_amount(400_00)).await;
     let delivered2 = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), delivery)
         .await
         .expect("deliver with removed line");
@@ -932,7 +932,7 @@ async fn part_confirmation_via_delivery_needs_owner_pin() {
     assert_ne!(stored.status, "delivered", "refusal delivered nothing");
     assert_eq!(stored.part_lines[0].state, "expected", "refusal confirmed nothing");
 
-    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(&ticket.id)).await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(&ticket.id).with_amount(1000_00)).await;
     let delivered = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), delivery)
         .await
         .expect("owner-approved confirmation via delivery");

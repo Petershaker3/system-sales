@@ -89,10 +89,16 @@ impl ApprovalOperation {
     pub fn amount_minor(&self) -> Option<i64> { self.amount_minor }
 
     /// Whether this granted operation may spend on `expected`.
+    ///
+    /// Exact, fail-closed (external review P1): kind, target and amount must
+    /// all be identical, including absence. An incomplete descriptor — one
+    /// side naming a target/amount the other does not — never matches
+    /// loosely, so an approval granted for one invoice/amount cannot spend
+    /// on a service that forgot to declare its own, and vice versa.
     pub fn matches(&self, expected: &ApprovalOperation) -> bool {
         self.kind == expected.kind
-            && expected.amount_minor.map_or(true, |amount| self.amount_minor == Some(amount))
-            && expected.target.as_deref().map_or(true, |target| self.target.as_deref() == Some(target))
+            && self.target == expected.target
+            && self.amount_minor == expected.amount_minor
     }
 }
 

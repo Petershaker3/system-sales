@@ -66,7 +66,7 @@ use crate::domain::companion::{
     COMPANION_REMOTE_CODE_EXPIRES_KEY, COMPANION_REMOTE_CODE_KEY, COMPANION_REMOTE_ENABLED_KEY,
     COMPANION_SCANS_KEY, DEFAULT_COMPANION_PORT, LAN_REQUEST_TIMEOUT_MS, MAX_INTAKE_QUEUE,
 };
-use crate::domain::identity::{DomainError, Permission, Role, Session, Timestamp};
+use crate::domain::identity::{DomainError, Permission, Session, Timestamp};
 use crate::domain::unit::{ReceiptKind, TrackingMode};
 use crate::services::catalog::images as image_use_cases;
 use crate::services::catalog::product::{self as catalog_product, NewProduct};
@@ -105,6 +105,13 @@ fn auth_failures() -> MutexGuard<'static, HashMap<String, Vec<i64>>> {
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Timestamp inside the signed-request window, overflow-proof: a hostile
+/// `i64::MIN`/`MAX` stamp must be refused, not wrap (release) or panic
+/// (debug) in the subtraction (external review P2).
+fn timestamp_within_window(now_ms: i64, timestamp_ms: i64) -> bool {
+    (now_ms as i128 - timestamp_ms as i128).abs() <= SIGNED_REQUEST_WINDOW_MS as i128
 }
 
 fn rate_limited(peer_ip: &str, now_ms: i64) -> bool {
@@ -498,7 +505,7 @@ async fn authenticate_device(
     if req.device_id.trim().is_empty()
         || req.nonce.trim().is_empty()
         || req.signature.trim().is_empty()
-        || (now_ms - req.timestamp_ms).abs() > SIGNED_REQUEST_WINDOW_MS
+        || !timestamp_within_window(now_ms, req.timestamp_ms)
     {
         return Err(refused());
     }
@@ -630,7 +637,7 @@ async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> La
     // The pairing exchange: proof of the current, unexpired, unconsumed code.
     if hello.proof.trim().is_empty()
         || hello.nonce.trim().is_empty()
-        || (now_ms - hello.timestamp_ms).abs() > SIGNED_REQUEST_WINDOW_MS
+        || !timestamp_within_window(now_ms, hello.timestamp_ms)
     {
         note_auth_failure(&req.peer_ip, now_ms);
         return lan_error(401, "bad pair code");
@@ -763,8 +770,19 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
     };
     // The pending cap applies to new drafts only; a resend of a known id is
     // answered as the same draft even when the inbox is full.
+    // A known id is a resend only from the device that first sent it. The
+    // same id from another paired phone is a collision or a probe: refuse
+    // it instead of acknowledging a draft that phone never owned, which
+    // would make it drop its own copy (external review P2).
     let known = match companion_repo::get_intake(&mut tx, &draft.id).await {
-        Ok(row) => row.is_some(),
+        Ok(Some(row)) => {
+            if row.device_id.as_deref() != Some(device.id.as_str()) {
+                note_auth_failure(&req.peer_ip, now_ms);
+                return lan_error(409, "draft id belongs to another device");
+            }
+            true
+        }
+        Ok(None) => false,
         Err(error) => return lan_storage_error(error),
     };
     if !known {
@@ -1198,8 +1216,20 @@ async fn build_status(
     })
 }
 
+/// Owner view means a claimed manager account. The open till wears the
+/// manager role for routine selling, but pairing/remote codes, QR payloads
+/// and pending drafts (which name costs) are the owner's, so open mode
+/// reads the same codeless DTO a seller does (external review P1).
 fn is_manager(session: &Session) -> bool {
-    session.role() == Role::Manager
+    session.is_manager_account()
+}
+
+/// Admin operations on the link — pair/unpair/remote/rotate and deciding
+/// pending drafts — need the claimed owner, not merely ManageCatalog,
+/// which the open till also holds.
+fn require_companion_admin(session: &Session) -> Result<(), DomainError> {
+    session.authorize(Permission::ManageCatalog)?;
+    session.require_manager_account()
 }
 
 /// Read the LAN companion overview. Sellers get the codeless DTO.
@@ -1233,7 +1263,7 @@ pub async fn pair_device(
     model: &str,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -1275,7 +1305,7 @@ pub async fn unpair_device(
     device_id: &str,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -1400,7 +1430,7 @@ pub async fn set_remote_follow_up(
     enabled: bool,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -1448,7 +1478,7 @@ pub async fn rotate_pair_code(
     tokens: &dyn SecureTokenStore,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -2210,7 +2240,7 @@ pub async fn accept_intake(
     intake_id: &str,
 ) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let actor = session.user_id().as_str();
 
@@ -2347,7 +2377,7 @@ async fn accept_expense_intake(
     intake_id: &str,
 ) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let actor = session.user_id().as_str();
     let now_ms = Timestamp::now().as_millis();
     let note = draft.expense_note.trim();
@@ -2400,7 +2430,7 @@ pub async fn reject_intake(
     intake_id: &str,
 ) -> Result<CompanionStatus, CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let actor = session.user_id().as_str();
     let mut conn = pool

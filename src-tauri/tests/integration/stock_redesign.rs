@@ -390,7 +390,7 @@ async fn paid_must_fit_the_invoice_and_opening_stock_is_not_a_purchase() {
     .expect_err("opening stock names no merchant");
     assert_eq!(opening_merchant.code(), "RECEIPT_OPENING_HAS_SUPPLIER");
 
-    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE)).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE).with_amount(2_400)).await;
     let opening = inventory::receive_document(
         &shop.pool,
         shop.tokens.as_ref(),

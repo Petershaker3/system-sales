@@ -948,6 +948,7 @@ async function submitDeliver(): Promise<void> {
       ? await withOwnerApproval(save, 'تأكيد قطع مستخدمة عند تسليم صيانة', {
           kind: 'repair_deliver',
           target: deliverTarget.value!.id,
+          amountMinor: finalMinor,
         })
       : { status: 'done' as const, value: await save() };
     if ((outcome as any).status === 'cancelled') return;

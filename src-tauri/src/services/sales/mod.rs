@@ -29,7 +29,7 @@ use crate::domain::catalog::{CatalogError, Disposition, ProductId, ProductStatus
 use crate::domain::costing::CostError;
 use crate::domain::customer::{CustomerError, CustomerLedgerEntry, NewCustomer};
 use crate::domain::identity::{
-    approval_kind, ApprovalOperation, DomainError, Permission, Role, Sensitivity, Session,
+    approval_kind, ApprovalOperation, DomainError, Permission, Sensitivity, Session,
     Timestamp, UserId,
 };
 use crate::domain::organisation::CostMethod;
@@ -926,7 +926,7 @@ pub async fn cancel_sale(
     if original.kind != "sale" {
         return Err(SaleError::ReversalInconsistent.into());
     }
-    ensure_invoice_ownership(session.role() == Role::Manager, &actor, &original.sold_by)?;
+    ensure_invoice_ownership(session.is_manager_account(), &actor, &original.sold_by)?;
     if sales_repo::find_reversal_sale_id(&mut *tx, sale_id)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
@@ -2082,7 +2082,7 @@ pub async fn record_sale_return(
     let prepared = execute_return_core_in_tx(
         &mut tx,
         &actor,
-        session.role() == Role::Manager,
+        session.is_manager_account(),
         &approved_by,
         original_sale_id,
         return_lines,
@@ -2262,7 +2262,7 @@ pub async fn record_sale_exchange_with_extras(
     let prepared = execute_return_core_in_tx(
         &mut tx,
         &actor,
-        session.role() == Role::Manager,
+        session.is_manager_account(),
         &approved_by,
         original_sale_id,
         return_lines,
@@ -2748,7 +2748,7 @@ pub async fn inspect_sale_for_return(
         .map_err(|_| DomainError::StorageUnavailable)?
         .ok_or(SaleError::NotFound)?;
     ensure_invoice_ownership(
-        session.role() == Role::Manager,
+        session.is_manager_account(),
         &session.user_id(),
         &sale.sold_by,
     )?;
@@ -2894,7 +2894,7 @@ pub async fn list_recent_sales_for_return(
     let bounded_offset = offset.unwrap_or(0).min(1_000_000);
     // A seller's correction list holds only their own invoices; a manager's
     // holds the whole shop's (same boundary as `list_sales_history`).
-    let only_seller = if session.role() == Role::Manager {
+    let only_seller = if session.is_manager_account() {
         None
     } else {
         Some(session.user_id().as_str().to_owned())

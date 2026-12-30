@@ -678,7 +678,7 @@ async function receiveLines(lines: readonly PendingReceipt[]): Promise<string[]>
     const approved = await withOwnerApproval(
       () => inventory.receiveDocument('opening', paperwork, inputs),
       'تسجيل بضاعة أول المدة',
-      { kind: 'stock_opening_receive' }
+      { kind: 'stock_opening_receive', amountMinor: inputs.reduce((sum, line) => sum + line.quantity * line.unitCostMinor, 0) }
     );
     if (approved.status === 'cancelled') return [];
     saved = approved.value;

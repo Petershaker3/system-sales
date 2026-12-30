@@ -159,6 +159,10 @@ async function afterShown(): Promise<void> {
 
   <Modal v-if="asking" title="اعمل حساب المالك" sub="السيستم هيفضل شغال على حاله" size="sm" @close="close">
     <form class="stack" @submit.prevent="claim">
+      <div class="note warn" role="alert" data-owner-setup-warning>
+        الخطوة دي للمالك بس: اللي يعمل الحساب هنا بيبقى هو صاحب السيستم. لو إنت
+        مش المالك، اقفل وما تكمّلش.
+      </div>
       <div class="field">
         <label for="oa-name">اسم صاحب المحل</label>
         <input id="oa-name" v-model="name" autocomplete="off" data-autofocus />

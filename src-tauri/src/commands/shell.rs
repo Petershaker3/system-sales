@@ -53,7 +53,7 @@ pub fn is_chat_link(url: &str) -> bool {
     // all, and this refusal is the second wall, not the only one.
     if url
         .chars()
-        .any(|c| c.is_control() || c == ' ' || matches!(c, '&' | '|' | '^' | '<' | '>' | '"' | '\'' | '`'))
+        .any(|c| c.is_control() || c == ' ' || matches!(c, '&' | '|' | '^' | '<' | '>' | '"' | '\'' | '`' | '$' | ';' | '\\' | '(' | ')' | '{' | '}'))
     {
         return false;
     }
@@ -77,15 +77,21 @@ pub fn is_chat_link(url: &str) -> bool {
         .split(['/', '?', '#'])
         .next()
         .unwrap_or_default();
-    let host = authority
-        .rsplit_once('@')
-        .map(|(_, after_at)| after_at)
-        .unwrap_or(authority)
-        .split(':')
-        .next()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    CHAT_HOSTS.contains(&host.as_str())
+    // No userinfo, and a port only if it is a real port: `wa.me@evil.com`
+    // and `wa.me:calc` are not chat links however they read.
+    if authority.contains('@') {
+        return false;
+    }
+    let (host, port) = match authority.split_once(':') {
+        Some((host, port)) => (host, Some(port)),
+        None => (authority, None),
+    };
+    if let Some(port) = port {
+        if port.is_empty() || !port.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+    }
+    CHAT_HOSTS.contains(&host.to_ascii_lowercase().as_str())
 }
 
 /// Open a WhatsApp chat in the machine's own browser (`ADR-022` §2.3).

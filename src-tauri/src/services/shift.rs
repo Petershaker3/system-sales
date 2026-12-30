@@ -10,7 +10,7 @@ use crate::data::repositories::identity::audit;
 use crate::data::repositories::settings::app_settings as settings_repo;
 use crate::data::repositories::shift as repo;
 use crate::domain::identity::{
-    approval_kind, ApprovalOperation, DomainError, Permission, Role, Session, Timestamp,
+    approval_kind, ApprovalOperation, DomainError, Permission, Session, Timestamp,
 };
 use crate::domain::shift::{
     validate_cash_movement_amount, validate_counted_cash, validate_expense_amount,
@@ -721,7 +721,12 @@ pub async fn close_shift(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    if session.role() != Role::Manager {
+    if session.is_open_mode() {
+        // Closing is owner work; the remedy is the one-time claim, named
+        // as such instead of the seller setting nobody chose yet.
+        return Err(DomainError::OwnerAccountSetupRequired.into());
+    }
+    if !session.is_manager_account() {
         let appearance = settings_repo::load_appearance(&mut tx)
             .await
             .map_err(|_| DomainError::StorageUnavailable)?;

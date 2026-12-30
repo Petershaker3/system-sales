@@ -249,18 +249,28 @@ async fn seller_shift_payload_has_no_cost_profit_or_owner_draw() {
     let seller_json =
         serde_json::to_value(CurrentShiftStateDto::from(seller_state)).expect("serialize");
     let totals = &seller_json["openShift"]["totals"];
+    // Every owner financial field, named one by one so a new field cannot
+    // slip into the seller payload unclassified (external review P2).
     for field in [
         "salesCostMinor",
         "grossProfitMinor",
         "netProfitMinor",
         "servicesFeeMinor",
+        "servicesCashInMinor",
+        "servicesCashOutMinor",
         "walletDrawerNetMinor",
+        "drawerTransferNetMinor",
         "ownerDrawMinor",
         "expectedCashMinor",
     ] {
         assert_eq!(totals[field], 0, "seller payload must not carry {field}");
     }
+    // Operational fields the seller works with stay, by decision.
     assert_eq!(totals["salesTotalMinor"], 200_00, "the sale itself is theirs to see");
+    assert_eq!(totals["cashSalesMinor"], 200_00);
+    assert_eq!(totals["salesCount"], 1);
+    assert_eq!(totals["expensesMinor"], 10_00, "their own expense stays visible");
+    assert_eq!(totals["openingCashMinor"], 1_000_00, "the drawer they counted");
     let movements = seller_json["openShift"]["cashMovements"]
         .as_array()
         .expect("movements");
@@ -268,11 +278,15 @@ async fn seller_shift_payload_has_no_cost_profit_or_owner_draw() {
         movements.iter().all(|m| m["kind"] != "owner_draw"),
         "owner draws are not listed for the seller to sum: {movements:?}"
     );
-    let closed = &seller_json["lastClosedShift"];
-    assert_eq!(closed["countedCashMinor"], serde_json::Value::Null);
-    assert_eq!(closed["expectedCashMinor"], serde_json::Value::Null);
-    assert_eq!(closed["differenceMinor"], serde_json::Value::Null);
-    assert_eq!(closed["closeNote"], serde_json::Value::Null);
+    for closed in [
+        &seller_json["lastClosedShift"],
+        &seller_json["recentClosedShifts"][0],
+    ] {
+        assert_eq!(closed["countedCashMinor"], serde_json::Value::Null);
+        assert_eq!(closed["expectedCashMinor"], serde_json::Value::Null);
+        assert_eq!(closed["differenceMinor"], serde_json::Value::Null);
+        assert_eq!(closed["closeNote"], serde_json::Value::Null);
+    }
     let _ = manager_uid;
 }
 
@@ -478,4 +492,79 @@ async fn used_phone_payout_needs_seller_identity_and_bound_approval_above_cap() 
     .await
     .expect("drawer payout recorded");
     assert_eq!(drawn, SELLER_CASH_OUT_CAP_MINOR + 100_000);
+}
+
+
+#[tokio::test]
+async fn an_incomplete_approval_description_never_matches_loosely() {
+    // External review P1: exact matching, fail closed. A grant missing the
+    // amount the service declares, or carrying a target it does not, is a
+    // different operation — not a close enough one.
+    let (pool, tokens, manager_uid, seller_uid, _product_id) = setup_shop().await;
+    shift_service::open_shift(&pool, tokens.as_ref(), 5_000_00)
+        .await
+        .expect("open shift");
+    auth::login(&pool, tokens.as_ref(), seller_uid, PASSWORD)
+        .await
+        .expect("seller login");
+
+    // Kind only, no amount: the owner draw declares its amount.
+    approval::approve_with_owner_pin(
+        &pool,
+        tokens.as_ref(),
+        manager_uid,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::OWNER_DRAW),
+    )
+    .await
+    .expect("grant kind-only approval");
+    assert_eq!(
+        shift_service::record_cash_movement(&pool, tokens.as_ref(), "owner_draw", 50_00, "سحب")
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some("OWNER_APPROVAL_REQUIRED"),
+        "a grant without the amount does not spend on a declared amount"
+    );
+
+    // Amount plus an extra target the expense does not declare.
+    approval::approve_with_owner_pin(
+        &pool,
+        tokens.as_ref(),
+        manager_uid,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::DRAWER_EXPENSE)
+            .with_amount(SELLER_CASH_OUT_CAP_MINOR + 1)
+            .with_target("somewhere-else"),
+    )
+    .await
+    .expect("grant over-described approval");
+    assert_eq!(
+        shift_service::record_expense(
+            &pool,
+            tokens.as_ref(),
+            "مصروف كبير",
+            SELLER_CASH_OUT_CAP_MINOR + 1,
+            None,
+        )
+        .await
+        .err()
+        .map(|e| e.code()),
+        Some("OWNER_APPROVAL_REQUIRED"),
+        "a grant carrying an undeclared target does not spend either"
+    );
+
+    // The exact descriptor still spends, once.
+    approval::approve_with_owner_pin(
+        &pool,
+        tokens.as_ref(),
+        manager_uid,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::OWNER_DRAW).with_amount(50_00),
+    )
+    .await
+    .expect("grant exact approval");
+    shift_service::record_cash_movement(&pool, tokens.as_ref(), "owner_draw", 50_00, "سحب")
+        .await
+        .expect("exact approval spends");
 }

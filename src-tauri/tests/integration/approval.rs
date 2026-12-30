@@ -127,7 +127,7 @@ async fn approve(shop: &Shop, approver: UserId, entered: &str) -> Result<(), Dom
         shop,
         approver,
         entered,
-        ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE),
+        ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE).with_amount(1000),
     )
     .await
 }
@@ -381,7 +381,7 @@ async fn a_wrong_pin_counts_against_the_approver_and_is_audited() {
     );
     assert_eq!(
         latest_detail(&shop, "owner_approval_granted").await,
-        Some(format!(r#"{{"approver":"{0}","for":"{0}","operation_amount_minor":null,"operation_kind":"stock_opening_receive","operation_target":null}}"#, shop.owner))
+        Some(format!(r#"{{"approver":"{0}","for":"{0}","operation_amount_minor":1000,"operation_kind":"stock_opening_receive","operation_target":null}}"#, shop.owner))
     );
 }
 

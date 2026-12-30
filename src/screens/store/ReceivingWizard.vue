@@ -395,7 +395,7 @@ async function saveInvoice(): Promise<void> {
     const save = () => receiveDocument(draft.value.mode, paperwork, lines);
     const saved =
       draft.value.mode === 'opening'
-        ? await withOwnerApproval(save, 'تسجيل بضاعة أول المدة', { kind: 'stock_opening_receive' })
+        ? await withOwnerApproval(save, 'تسجيل بضاعة أول المدة', { kind: 'stock_opening_receive', amountMinor: lines.reduce((sum, line) => sum + line.quantity * line.unitCostMinor, 0) })
         : { status: 'done' as const, value: await save() };
     if (saved.status === 'cancelled') return;
     const result = saved.value;
@@ -479,7 +479,7 @@ async function saveAdjust(): Promise<void> {
           { productId: adjustPicked.value!.id, countedQuantity: counted, unitCostMinor },
         ]),
       `اعتماد تسوية «${adjustPicked.value.name}» (${reason})`,
-      { kind: 'stock_count_reconcile', target: adjustPicked.value.id }
+      { kind: 'stock_count_reconcile' }
     );
     if (outcome.status === 'cancelled') return;
     toast(

@@ -387,11 +387,12 @@ async fn authorize(
 
 /// The approval a receipt needs: opening stock is sensitive and binds to
 /// `stock_opening_receive`; a supplier delivery is routine.
-fn receipt_operation(sensitivity: Sensitivity) -> Option<ApprovalOperation> {
+fn receipt_operation(sensitivity: Sensitivity, amount_minor: i64) -> Option<ApprovalOperation> {
     match sensitivity {
-        Sensitivity::Sensitive => {
-            Some(ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE))
-        }
+        Sensitivity::Sensitive => Some(
+            ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE)
+                .with_amount(amount_minor),
+        ),
         Sensitivity::Routine => None,
     }
 }
@@ -1017,7 +1018,11 @@ pub async fn receive_with_paperwork(
     let parsed_imeis = Imei::parse_batch(imeis)?;
     let paperwork = paperwork.trimmed();
 
-    let (session, approval) = authorize(pool, tokens, receipt_operation(sensitivity)).await?;
+    let amount_minor = quantity
+        .checked_mul(unit_cost_minor)
+        .ok_or(CostError::Overflow)?;
+    let (session, approval) =
+        authorize(pool, tokens, receipt_operation(sensitivity, amount_minor)).await?;
     let now = Timestamp::now();
 
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
@@ -1262,7 +1267,7 @@ pub async fn receive_document(
         ReceiptKind::Opening => Sensitivity::Sensitive,
         ReceiptKind::Supplier => Sensitivity::Routine,
     };
-    let (session, approval) = authorize(pool, tokens, receipt_operation(sensitivity)).await?;
+    let (session, approval) = authorize(pool, tokens, receipt_operation(sensitivity, total_minor)).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
 
@@ -2498,12 +2503,15 @@ pub async fn reconcile_stock_count_session(
     note: Option<&str>,
     session_items: &[StockCountSessionItem],
 ) -> Result<StockCountReconcileOutcome, StockServiceError> {
-    let (session, approval) = authorize(
-        pool,
-        tokens,
-        Some(ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)),
-    )
-    .await?;
+    // Bound to the count session when there is one (the UI's main path);
+    // a session-less single adjustment binds kind only, exactly.
+    let count_operation = match session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE).with_target(id)
+        }
+        None => ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE),
+    };
+    let (session, approval) = authorize(pool, tokens, Some(count_operation)).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
 

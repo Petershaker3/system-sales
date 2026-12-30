@@ -433,7 +433,7 @@ async function submit(keepOpen: boolean): Promise<void> {
         ? 'تسجيل موبايل مستعمل من رصيد بداية المدة'
         : 'صرف تمن موبايل مستعمل من الدرج',
       isOpeningStock.value
-        ? { kind: 'used_phone_opening' }
+        ? { kind: 'used_phone_opening', amountMinor: parsedCost }
         : { kind: 'used_phone_payout', amountMinor: parsedCost }
     );
     if (outcome.status === 'cancelled') {

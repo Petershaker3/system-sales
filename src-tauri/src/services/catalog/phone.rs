@@ -229,7 +229,7 @@ pub async fn create_used_phone(
     let mut approval = if input.is_opening_stock {
         session.authorize(Permission::ManageInventory)?;
         session.require_sensitivity_for(
-            &ApprovalOperation::new(approval_kind::USED_PHONE_OPENING),
+            &ApprovalOperation::new(approval_kind::USED_PHONE_OPENING).with_amount(input.cost_minor),
             now,
         )?
     } else {

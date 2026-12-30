@@ -66,7 +66,7 @@ export function openModeHint(state: OpenModeState = openMode.value): string {
   // The sentence ends on an Arabic word on purpose: `PIN` is LTR inside RTL
   // prose, and at 400px a line that closes with `…ولا PIN.` puts the token and
   // its full stop alone on the last line, which reads like a glitch.
-  return `السيستم شغال من غير حساب باسم «${who}». البيع شغال عادي، والعمليات الحساسة هتطلب تعمل حساب المالك والـ PIN مرة واحدة.`;
+  return `تنبيه: السيستم شغال من غير حساب مالك باسم «${who}». البيع شغال عادي، بس أي حد واقف على الجهاز يقدر يعمل حساب المالك لنفسه — اعمله إنت الأول من هنا، والعمليات الحساسة مقفولة لحد ما يتعمل.`;
 }
 
 /**
@@ -79,4 +79,43 @@ export function openModeHint(state: OpenModeState = openMode.value): string {
  */
 export function skipsPasswordReauth(_state: OpenModeState = openMode.value): boolean {
   return false;
+}
+
+/** Session-scoped dismissal of the owner-setup banner. */
+export const OWNER_BANNER_DISMISS_KEY = 'mshop.ownerBannerDismissed';
+
+/**
+ * The banner may be hidden for this app session only — never permanently:
+ * session storage dies with the window, so the next start warns again
+ * until the owner account exists. Residual risk, stated plainly: until
+ * the claim, whoever is physically at the till could claim the account;
+ * the banner and the setup-form warning are mitigation, not a lock.
+ */
+export function ownerBannerDismissed(
+  storage: Pick<Storage, 'getItem'> | null = defaultSessionStorage()
+): boolean {
+  try {
+    return storage?.getItem(OWNER_BANNER_DISMISS_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function dismissOwnerBanner(
+  storage: Pick<Storage, 'setItem'> | null = defaultSessionStorage()
+): void {
+  try {
+    storage?.setItem(OWNER_BANNER_DISMISS_KEY, '1');
+  } catch {
+    // A storage that refuses still leaves the banner dismissible in memory
+    // by the shell's own ref; failing to persist must not trap the till.
+  }
+}
+
+function defaultSessionStorage(): Storage | null {
+  try {
+    return typeof sessionStorage === 'undefined' ? null : sessionStorage;
+  } catch {
+    return null;
+  }
 }

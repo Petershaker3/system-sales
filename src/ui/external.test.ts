@@ -27,6 +27,18 @@ test('only a WhatsApp chat link is handed to the system', () => {
   assert.equal(isChatUrl('https://wa.me/2010 && calc'), false);
   assert.equal(isChatUrl('https://wa.me/2010\ncalc'), false);
   assert.equal(isChatUrl(''), false);
+  // Shell metacharacters and fake authorities, mirroring Rust.
+  for (const bad of [
+    'https://wa.me/1?x=1&calc.exe',
+    'https://wa.me/1?x=$(calc)',
+    'https://wa.me/1?x=1;calc',
+    'https://wa.me/1?x=%PATH%',
+    'https://wa.me:calc/2010',
+    'https://user@wa.me/2010',
+  ]) {
+    assert.equal(isChatUrl(bad), false, bad);
+  }
+  assert.equal(isChatUrl('https://wa.me:443/201012345678'), true);
 });
 
 test('the desktop shell is the packaged app, never the browser demo', () => {

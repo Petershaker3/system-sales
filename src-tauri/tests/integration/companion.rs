@@ -14,7 +14,7 @@ use mobile_shop_system_lib::domain::identity::{Role, Timestamp};
 use mobile_shop_system_lib::services::catalog::CatalogContext;
 use mobile_shop_system_lib::services::companion::{self, LanRequest, LanResponse};
 use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
-use mobile_shop_system_lib::services::identity::{auth, bootstrap, session, users};
+use mobile_shop_system_lib::services::identity::{auth, bootstrap, open_mode, session, users};
 use mobile_shop_system_lib::services::inventory::stock as inventory;
 use mobile_shop_system_lib::services::settings;
 use sqlx::SqlitePool;
@@ -810,4 +810,150 @@ async fn a_phone_expense_is_refused_without_a_source_and_applied_once_as_money()
         .expect("still one expense");
     assert_eq!(unchanged.count, 1);
     assert_eq!(unchanged.drawer_minor, 0);
+}
+
+
+#[tokio::test]
+async fn open_shop_reads_no_codes_and_cannot_administer_the_link() {
+    // External review P1: the open till wears the manager role, but codes,
+    // QR payloads, pending drafts and every admin action are the claimed
+    // owner's. Routine selling is untouched by this gate.
+    let pool = db::open_in_memory().await.expect("in-memory database");
+    let tokens = Arc::new(InMemoryTokenStore::new());
+    open_mode::ensure_open_account(&pool)
+        .await
+        .expect("open row")
+        .expect("a fresh shop opens");
+
+    let view = companion::overview(&pool, tokens.as_ref())
+        .await
+        .expect("open overview");
+    assert_eq!(view.pair_code, "", "open till never reads the pair code");
+    assert_eq!(view.pair_payload, "", "no QR for the open till");
+    assert_eq!(view.pair_code_expires_at, None);
+    assert_eq!(view.remote_code, "", "open till never reads the remote code");
+    assert_eq!(view.remote_payload, "");
+    assert!(view.pending_intakes.is_empty(), "pending drafts name costs");
+
+    let catalog = CatalogContext::new(pool.clone(), tokens.clone());
+    let data_dir = tempfile::tempdir().expect("temp dir");
+    for refused in [
+        companion::pair_device(&pool, tokens.as_ref(), "موبايل خارجي", "Pixel")
+            .await
+            .err()
+            .map(|e| e.code()),
+        companion::unpair_device(&pool, tokens.as_ref(), "any-device")
+            .await
+            .err()
+            .map(|e| e.code()),
+        companion::set_remote_follow_up(&pool, tokens.as_ref(), true)
+            .await
+            .err()
+            .map(|e| e.code()),
+        companion::rotate_pair_code(&pool, tokens.as_ref())
+            .await
+            .err()
+            .map(|e| e.code()),
+        companion::reject_intake(&pool, tokens.as_ref(), "any-draft")
+            .await
+            .err()
+            .map(|e| e.code()),
+        companion::accept_intake(
+            &pool,
+            tokens.as_ref(),
+            &catalog,
+            data_dir.path(),
+            "any-draft",
+        )
+        .await
+        .err()
+        .map(|e| e.code()),
+    ] {
+        assert_eq!(refused, Some("OWNER_ACCOUNT_SETUP_REQUIRED"));
+    }
+}
+
+#[tokio::test]
+async fn a_draft_id_from_another_device_is_refused_not_acknowledged() {
+    // External review P2: device B reusing device A's draft id must not get
+    // a duplicate ACK for a draft it never owned.
+    let (pool, tokens) = signed_in_manager().await;
+    let status = companion::overview(&pool, tokens.as_ref())
+        .await
+        .expect("overview");
+    let (device_a, secret_a) = pair_phone(&pool, &status.pair_code, "موبايل أ", "192.168.1.60").await;
+    let status = companion::overview(&pool, tokens.as_ref())
+        .await
+        .expect("fresh code for second phone");
+    let (device_b, secret_b) = pair_phone(&pool, &status.pair_code, "موبايل ب", "192.168.1.61").await;
+
+    let draft = serde_json::json!({
+        "id": "shared-id-draft",
+        "deviceName": "موبايل أ",
+        "disposition": "quantity",
+        "productName": "سماعة",
+        "barcode": "",
+        "quantity": 1,
+        "unitCostMinor": 7_500,
+        "imeis": [],
+        "photos": [],
+    })
+    .to_string();
+    let taken = signed_intake(&pool, &device_a, &secret_a, draft.clone(), "192.168.1.60", "owner-nonce-1-pad").await;
+    assert_eq!(taken.status, 202, "{}", taken.body);
+
+    let stolen = signed_intake(&pool, &device_b, &secret_b, draft.clone(), "192.168.1.61", "thief-nonce-1-pad").await;
+    assert_eq!(stolen.status, 409, "another device's id is refused: {}", stolen.body);
+
+    // The owner resending its own draft still gets the duplicate ACK.
+    let resent = signed_intake(&pool, &device_a, &secret_a, draft, "192.168.1.60", "owner-nonce-2-pad").await;
+    assert_eq!(resent.status, 202);
+    assert!(resent.body.contains("\"duplicate\":true"));
+}
+
+#[tokio::test]
+async fn hostile_timestamps_are_refused_without_overflow() {
+    // External review P2: i64 extremes in the signature window must be a
+    // clean refusal, never a wrap or a panic.
+    let (pool, tokens) = signed_in_manager().await;
+    let status = companion::overview(&pool, tokens.as_ref())
+        .await
+        .expect("overview");
+    let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", "192.168.1.62").await;
+
+    for (index, stamp) in [i64::MIN, i64::MAX, -1, 0].into_iter().enumerate() {
+        let mut request = LanRequest {
+            method: "POST".to_string(),
+            path: "/api/companion/hello".to_string(),
+            body: serde_json::json!({ "name": "موبايل بيتر", "model": "Pixel" }).to_string(),
+            peer_ip: format!("192.168.1.{}", 70 + index),
+            device_id: device_id.clone(),
+            ..Default::default()
+        };
+        companion::sign_lan_request(&secret, &mut request, stamp, &format!("stamp-nonce-{index}-pad"));
+        let response = companion::handle_lan_request(&pool, &request).await;
+        assert_eq!(response.status, 401, "stamp {stamp} refused: {}", response.body);
+    }
+
+    // The pairing exchange takes the same hostile stamp.
+    let body = serde_json::json!({
+        "name": "مهاجم",
+        "model": "Pixel",
+        "timestampMs": i64::MIN,
+        "nonce": "pair-stamp-nonce-pad",
+        "proof": "00",
+    })
+    .to_string();
+    let response = companion::handle_lan_request(
+        &pool,
+        &LanRequest {
+            method: "POST".to_string(),
+            path: "/api/companion/hello".to_string(),
+            body,
+            peer_ip: "192.168.1.80".to_string(),
+            ..Default::default()
+        },
+    )
+    .await;
+    assert_eq!(response.status, 401);
 }

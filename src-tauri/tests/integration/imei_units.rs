@@ -289,7 +289,7 @@ async fn opening_stock_receipt_spends_owner_approval_and_forbids_supplier() {
     );
 
     // Opening stock with a supplier name is refused before touching the approval.
-    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE)).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE).with_amount(1_600_000)).await;
     let with_supplier = inventory::receive_with_units(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -791,7 +791,7 @@ async fn used_phone_registration_opening_stock_and_imei_check_work_end_to_end() 
         Some("OWNER_APPROVAL_REQUIRED")
     );
 
-    owner_approves(&shop, ApprovalOperation::new(approval_kind::USED_PHONE_OPENING)).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::USED_PHONE_OPENING).with_amount(900_000)).await;
 
     let opening_used = phone::create_used_phone(
         &shop.pool,

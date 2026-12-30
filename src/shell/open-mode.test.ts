@@ -8,6 +8,8 @@ import test from 'node:test';
 
 import {
   clearOpenMode,
+  dismissOwnerBanner,
+  ownerBannerDismissed,
   openMode,
   openModeHint,
   openOperatorName,
@@ -28,9 +30,9 @@ test('the open shop sells freely but never skips the owner gate', () => {
   readOpenMode({ needsSetup: false, openMode: true, openDisplayName: 'المالك' });
   assert.equal(openMode.value.active, true);
   assert.equal(skipsPasswordReauth(), false);
-  assert.match(openModeHint(), /شغال من غير حساب باسم «المالك»/);
+  assert.match(openModeHint(), /شغال من غير حساب مالك باسم «المالك»/);
   assert.match(openModeHint(), /البيع شغال عادي/);
-  assert.match(openModeHint(), /العمليات الحساسة/);
+  assert.match(openModeHint(), /العمليات الحساسة مقفولة/);
   clearOpenMode();
   assert.equal(skipsPasswordReauth(), false, 'clearing must actually clear');
 });
@@ -49,5 +51,36 @@ test('a row with no name of its own is called صاحب المحل, never «»', 
   assert.equal(openOperatorName('  بيتر  '), 'بيتر');
   readOpenMode({ needsSetup: false, openMode: true, openDisplayName: null });
   assert.match(openModeHint(), /«صاحب المحل»/);
+  clearOpenMode();
+});
+
+
+test('the owner banner hides for one session only, never permanently', () => {
+  const store = new Map<string, string>();
+  const session = {
+    getItem: (key: string) => store.get(key) ?? null,
+    setItem: (key: string, value: string) => void store.set(key, value),
+  };
+  assert.equal(ownerBannerDismissed(session), false);
+  dismissOwnerBanner(session);
+  assert.equal(ownerBannerDismissed(session), true);
+  // A new session (empty session storage) warns again.
+  assert.equal(ownerBannerDismissed({ getItem: () => null }), false);
+  // Storage that refuses never traps the till.
+  assert.equal(
+    ownerBannerDismissed({
+      getItem: () => {
+        throw new Error('blocked');
+      },
+    }),
+    false
+  );
+});
+
+test('the open banner warns that anyone at the till could claim the account', () => {
+  readOpenMode({ needsSetup: false, openMode: true, openDisplayName: 'المالك' });
+  assert.match(openModeHint(), /تنبيه/);
+  assert.match(openModeHint(), /أي حد واقف على الجهاز يقدر يعمل حساب المالك/);
+  assert.match(openModeHint(), /البيع شغال عادي/);
   clearOpenMode();
 });

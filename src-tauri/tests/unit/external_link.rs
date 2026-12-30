@@ -84,3 +84,35 @@ fn the_command_is_registered_and_named_for_what_it_does() {
         "restart_app must stay registered in lib.rs"
     );
 }
+
+
+#[test]
+fn more_shell_metacharacters_and_fake_authorities_are_refused() {
+    for bad in [
+        "https://wa.me/1?x=$(calc)",
+        "https://wa.me/1?x=1;calc",
+        "https://wa.me/1?x=1\\calc",
+        "https://wa.me/1?x={calc}",
+        "https://wa.me:calc/2010",
+        "https://wa.me:/2010",
+        "https://user@wa.me/2010",
+    ] {
+        assert!(!is_chat_link(bad), "must refuse {bad}");
+    }
+}
+
+#[test]
+fn the_windows_opener_never_goes_through_a_shell() {
+    // Proven on the source because the Windows path cannot run here: the
+    // opener is rundll32 with the URL as one argument, and no `cmd` (or any
+    // shell) is spawned anywhere in the command (external review P1).
+    let source = include_str!("../../src/commands/shell.rs");
+    assert!(source.contains("rundll32"), "Windows opens via rundll32");
+    assert!(
+        source.contains(r#".args(["url.dll,FileProtocolHandler", url])"#),
+        "the URL travels as one argument"
+    );
+    for shell in ["Command::new(\"cmd\")", "Command::new(\"powershell\")", "Command::new(\"sh\")"] {
+        assert!(!source.contains(shell), "no shell spawn: {shell}");
+    }
+}

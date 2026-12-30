@@ -599,7 +599,7 @@ pub async fn record_historical_cancelled_repair_parts_cost(
     let rid = RepairId::new(repair_id).ok_or(RepairError::NotFound)?;
     let now = Timestamp::now();
     let approval = session.require_sensitivity_for(
-            &ApprovalOperation::new(approval_kind::REPAIR_HISTORICAL_COST).with_target(repair_id),
+            &ApprovalOperation::new(approval_kind::REPAIR_HISTORICAL_COST).with_target(repair_id).with_amount(cost_minor),
             now,
         )?;
     let actor = session.user_id();
@@ -1644,7 +1644,7 @@ pub async fn deliver_repair(
             .is_some_and(|confirmations| !confirmations.is_empty())
     {
         let approval = session.require_sensitivity_for(
-            &ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(rid.as_str()),
+            &ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(rid.as_str()).with_amount(final_price_minor),
             now,
         )?;
         part_confirmation_approved_by = Some(

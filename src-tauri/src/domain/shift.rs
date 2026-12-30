@@ -469,7 +469,13 @@ impl ShiftTotals {
     pub fn redact_for_seller(&mut self) {
         self.sales_cost_minor = 0;
         self.services_fee_minor = 0;
+        // Service cash in/out together reveal the fee; drawer transfers are
+        // the owner's cash logistics. Both are owner aggregates, zeroed
+        // with the rest (external review P2).
+        self.services_cash_in_minor = 0;
+        self.services_cash_out_minor = 0;
         self.wallet_drawer_net_minor = 0;
+        self.drawer_transfer_net_minor = 0;
         self.owner_draw_minor = 0;
         self.expected_cash_minor = 0;
         self.gross_profit_minor = 0;

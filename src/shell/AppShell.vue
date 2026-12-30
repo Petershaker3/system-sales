@@ -40,7 +40,7 @@ import SettingsScreen from '../screens/settings/SettingsScreen.vue';
 import GuideScreen from '../screens/guide/GuideScreen.vue';
 import DrawerExpenseModal from './DrawerExpenseModal.vue';
 import RemindersModal from './RemindersModal.vue';
-import { openModeHint, openMode } from './open-mode';
+import { dismissOwnerBanner, openModeHint, openMode, ownerBannerDismissed } from './open-mode';
 import ShiftModal from './ShiftModal.vue';
 import { isPhone } from './device';
 import {
@@ -65,6 +65,12 @@ const props = defineProps<{ session: Session; busy: boolean; users: readonly Use
  */
 const open = computed(() => openMode.value.active);
 const openHint = computed(() => openModeHint());
+/** Hidden for this session only; the next start warns again (open-mode.ts). */
+const ownerBannerHidden = ref(ownerBannerDismissed());
+function hideOwnerBanner(): void {
+  ownerBannerHidden.value = true;
+  dismissOwnerBanner();
+}
 const settingsScreen = ref<InstanceType<typeof SettingsScreen> | null>(null);
 
 /** الإعدادات ← المستخدمين والصلاحيات, where the owner account is made. */
@@ -585,11 +591,14 @@ async function restartNow(): Promise<void> {
       </div>
 
       <!-- The shop is open: one line, one button, and the till carries on. -->
-      <div v-if="open" class="open-note" data-open-mode-note>
+      <div v-if="open && !ownerBannerHidden" class="open-note" role="alert" data-open-mode-note>
         <Icon name="info" />
         <span class="t">{{ openHint }}</span>
         <button type="button" class="btn sm primary" data-open-account-btn @click="openOwnerAccountForm">
           اعمل حساب المالك
+        </button>
+        <button type="button" class="btn sm ghost" data-open-banner-dismiss @click="hideOwnerBanner">
+          اخفيها للجلسة دي
         </button>
       </div>
 
