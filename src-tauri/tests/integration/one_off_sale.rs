@@ -354,3 +354,56 @@ async fn cancelling_and_exchanging_a_service_never_touch_stock() {
         0
     );
 }
+
+/// The same quick service created concurrently — separate tasks, separate
+/// pooled connections on a real file database — lands exactly once: every
+/// caller gets the same product and the catalogue holds one row.
+/// `BEGIN IMMEDIATE` serializes the search-then-insert.
+#[tokio::test]
+async fn concurrent_quick_service_creation_lands_exactly_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let pool = mobile_shop_system_lib::data::db::open(&dir.path().join("shop.db"))
+        .await
+        .expect("database");
+    let tokens = Arc::new(InMemoryTokenStore::new());
+    let owner = bootstrap::create_first_manager(&pool, "Peter", PASSWORD)
+        .await
+        .expect("owner")
+        .user_id;
+    auth::login(&pool, tokens.as_ref(), owner, PASSWORD)
+        .await
+        .expect("login");
+    let current = session::resolve(&pool, tokens.as_ref())
+        .await
+        .expect("session");
+
+    let mut tasks = Vec::new();
+    for _ in 0..4 {
+        let ctx = CatalogContext::new(pool.clone(), tokens.clone());
+        let current = current.clone();
+        tasks.push(tokio::spawn(async move {
+            catalog::create_quick_one_off(&ctx, &current, "تركيب سكرينة", 15_000).await
+        }));
+    }
+    let mut ids = Vec::new();
+    for task in tasks {
+        let product = task
+            .await
+            .expect("task joins")
+            .expect("every concurrent creation succeeds by reusing");
+        ids.push(product.id.as_str().to_string());
+    }
+    assert!(
+        ids.iter().all(|id| *id == ids[0]),
+        "all callers receive the one created product: {ids:?}"
+    );
+    let rows: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM products
+         WHERE disposition = 'one_off' AND status = 'active'
+           AND name = 'تركيب سكرينة' AND sale_price_minor = 15000",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("count products");
+    assert_eq!(rows, 1, "exactly one catalogue row was created");
+}

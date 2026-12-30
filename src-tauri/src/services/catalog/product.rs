@@ -166,9 +166,17 @@ pub async fn create_quick_one_off(
     if sale_price.as_minor() <= 0 {
         return Err(CatalogError::PriceNegative);
     }
-    let mut conn = ctx.pool.acquire().await.map_err(|_| CatalogError::NoProductWithThisId)?;
+    // Search-then-insert under `BEGIN IMMEDIATE`: the write lock is taken
+    // before the lookup, so two tills creating the same quick service at
+    // the same moment serialize — the second finds the first's row instead
+    // of duplicating it in the catalogue.
+    let mut tx = ctx
+        .pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| CatalogError::NoProductWithThisId)?;
     if let Some(existing) =
-        repo::find_quick_one_off(&mut conn, name.as_str(), sale_price.as_minor())
+        repo::find_quick_one_off(&mut tx, name.as_str(), sale_price.as_minor())
             .await
             .map_err(|_| CatalogError::NoProductWithThisId)?
     {
@@ -191,7 +199,10 @@ pub async fn create_quick_one_off(
         created_at: now,
         updated_at: now,
     };
-    repo::insert(&mut conn, &product)
+    repo::insert(&mut tx, &product)
+        .await
+        .map_err(|_| CatalogError::NoProductWithThisId)?;
+    tx.commit()
         .await
         .map_err(|_| CatalogError::NoProductWithThisId)?;
     Ok(product)
