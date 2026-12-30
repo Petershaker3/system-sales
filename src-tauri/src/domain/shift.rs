@@ -453,6 +453,49 @@ pub struct ShiftSummary {
     pub cash_movements: Vec<CashMovementRecord>,
 }
 
+impl ShiftTotals {
+    /// The seller's view of a shift's money: operational sales figures stay,
+    /// the owner's figures go. Cost, service fees, wallet-drawer net, owner
+    /// draw, expected cash and both profits are zeroed in the backend DTO —
+    /// not hidden by the screen — because the payload itself was the leak
+    /// (security review §5). The stored figures and the manager's payload
+    /// are untouched; this only narrows what one response carries.
+    pub fn redact_for_seller(&mut self) {
+        self.sales_cost_minor = 0;
+        self.services_fee_minor = 0;
+        self.wallet_drawer_net_minor = 0;
+        self.owner_draw_minor = 0;
+        self.expected_cash_minor = 0;
+        self.gross_profit_minor = 0;
+        self.net_profit_minor = 0;
+    }
+}
+
+impl ShiftRecord {
+    /// Closed-shift financials a seller has no need to read back: what was
+    /// counted, the difference and the closing note. Identity and timing of
+    /// the shift stay, so the seller still sees that a shift closed.
+    pub fn redact_closed_financials(&mut self) {
+        self.expected_cash_minor = None;
+        self.counted_cash = None;
+        self.difference_minor = None;
+        self.close_note = None;
+    }
+}
+
+impl ShiftSummary {
+    /// [`ShiftTotals::redact_for_seller`], plus the owner-draw movements
+    /// themselves: a seller who can read each draw can add them back up.
+    pub fn redact_for_seller(&mut self) {
+        self.totals.redact_for_seller();
+        self.cash_movements
+            .retain(|movement| movement.kind != CashMovementKind::OwnerDraw);
+        if self.shift.status == ShiftStatus::Closed {
+            self.shift.redact_closed_financials();
+        }
+    }
+}
+
 /// Validate a non-negative opening cash balance in piastres.
 pub fn validate_opening_cash(minor: i64) -> Result<Piastres, ShiftError> {
     Piastres::new_minor(minor).map_err(|_| ShiftError::InvalidOpeningCash)

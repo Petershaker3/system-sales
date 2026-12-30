@@ -8,7 +8,7 @@ use std::sync::Arc;
 use super::PASSWORD;
 use mobile_shop_system_lib::data::db;
 use mobile_shop_system_lib::domain::catalog::{DeviceType, Disposition, DEFAULT_BRANDS};
-use mobile_shop_system_lib::domain::identity::{Sensitivity, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Sensitivity, UserId};
 use mobile_shop_system_lib::domain::organisation::DEFAULT_CATEGORIES;
 use mobile_shop_system_lib::domain::supplier::SupplierName;
 use mobile_shop_system_lib::domain::unit::ReceiptKind;
@@ -113,7 +113,7 @@ async fn create_accessory_product(shop: &Shop, name: &str, price_minor: i64) -> 
     created.id.as_str().to_string()
 }
 
-async fn owner_approves(shop: &Shop) {
+async fn owner_approves(shop: &Shop, operation: ApprovalOperation) {
     let current = session::resolve(&shop.pool, shop.tokens.as_ref())
         .await
         .expect("session");
@@ -123,7 +123,7 @@ async fn owner_approves(shop: &Shop) {
             .await
             .expect("set owner PIN");
     }
-    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.owner, OWNER_PIN)
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.owner, OWNER_PIN, operation)
         .await
         .expect("approve with owner PIN");
 }
@@ -289,7 +289,7 @@ async fn opening_stock_receipt_spends_owner_approval_and_forbids_supplier() {
     );
 
     // Opening stock with a supplier name is refused before touching the approval.
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE)).await;
     let with_supplier = inventory::receive_with_units(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -561,7 +561,7 @@ async fn selling_without_imei_retires_oldest_registered_unit_on_overflow_and_can
     assert_eq!(reason_1.as_deref(), Some("untracked_sale_overflow"));
 
     // Cancelling the sale restores IMEI_1 back to `in_stock`!
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await;
     sales_service::cancel_sale(&shop.pool, shop.tokens.as_ref(), &sale.sale_id, "رجوع")
         .await
         .expect("cancel sale");
@@ -791,7 +791,7 @@ async fn used_phone_registration_opening_stock_and_imei_check_work_end_to_end() 
         Some("OWNER_APPROVAL_REQUIRED")
     );
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::USED_PHONE_OPENING)).await;
 
     let opening_used = phone::create_used_phone(
         &shop.pool,
@@ -898,7 +898,7 @@ async fn stock_count_reconciliation_requires_owner_approval_and_retires_missing_
         Some("OWNER_APPROVAL_REQUIRED")
     );
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let outcome = inventory::reconcile_stock_count(
         &shop.pool,
@@ -965,7 +965,7 @@ async fn stock_count_reconciliation_requires_owner_approval_and_retires_missing_
 
     // Positive stock-count reconciliation (`qty_delta > 0`) also keeps `note = NULL`
     // while recording the operator's reason and owner approval in `audit_events`.
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
     let surplus_items = vec![inventory::StockCountItemInput {
         product_id: phone_id.clone(),
         counted_quantity: 2,
@@ -1025,7 +1025,7 @@ async fn stock_count_audit_failure_rolls_back_position_movement_audit_and_owner_
     )
     .await
     .expect("receive counted stock");
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let position_before: (i64, i64) =
         sqlx::query_as("SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1")
@@ -1133,7 +1133,7 @@ async fn stock_count_late_failure_on_second_product_rolls_back_the_whole_batch()
         .await
         .expect("receive counted stock");
     }
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let position_before: Vec<(String, i64, i64)> = sqlx::query_as(
         "SELECT product_id, quantity, total_cost_minor FROM stock_levels
@@ -1300,7 +1300,7 @@ async fn stock_count_prices_mixed_missing_imei_and_untracked_units_separately() 
         .into_iter()
         .find(|unit| unit.imei == IMEI_2)
         .expect("second registered unit");
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let outcome = inventory::reconcile_stock_count(
         &shop.pool,
@@ -1386,7 +1386,7 @@ async fn stock_count_to_zero_retires_registered_units_after_untracked_stock_is_r
     let registered_units = inventory::list_units_in_stock(&shop.pool, shop.tokens.as_ref(), &phone_id)
         .await
         .expect("list registered units");
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let outcome = inventory::reconcile_stock_count(
         &shop.pool,
@@ -1443,7 +1443,7 @@ async fn stock_count_rejects_invalid_reason_negative_quantity_and_unknown_produc
     )
     .await
     .expect("receive counted stock");
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let position_before: (i64, i64) =
         sqlx::query_as("SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1")
@@ -1547,7 +1547,7 @@ async fn stock_count_accepts_the_maximum_reason_length_and_records_it() {
     )
     .await
     .expect("receive counted stock");
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let reason = "x".repeat(300);
     let outcome = inventory::reconcile_stock_count(
@@ -1608,7 +1608,7 @@ async fn stock_count_surplus_resolves_the_product_shortage_in_the_same_operation
     )
     .await
     .expect("add product shortage");
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
 
     let outcome = inventory::reconcile_stock_count(
         &shop.pool,
@@ -1653,7 +1653,7 @@ async fn stock_count_surplus_on_zero_stock_requires_a_positive_unit_cost() {
     .expect("receive stock before atomicity check");
 
     for unit_cost_minor in [None, Some(0), Some(-1)] {
-        owner_approves(&shop).await;
+        owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
         let result = inventory::reconcile_stock_count(
             &shop.pool,
             shop.tokens.as_ref(),
@@ -1710,7 +1710,7 @@ async fn stock_count_surplus_on_zero_stock_requires_a_positive_unit_cost() {
     .expect("read earlier product after rejected batch");
     assert_eq!((stocked_quantity, adjustment_count), (1, 0));
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
     let outcome = inventory::reconcile_stock_count(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1834,7 +1834,7 @@ async fn stock_count_ignores_unknown_foreign_and_sold_missing_unit_ids_with_owne
         Some("OWNER_APPROVAL_REQUIRED")
     );
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
     let outcome = inventory::reconcile_stock_count(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1891,7 +1891,7 @@ async fn stock_count_session_refuses_a_sale_during_counting_and_links_movements_
         .await
         .expect("sale during counting");
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
     let stale = vec![inventory::StockCountSessionItem {
         expected_quantity: Some(5),
         expected_movement_count: None,
@@ -2017,7 +2017,7 @@ async fn stock_count_conflict_refuses_instead_of_clamping_and_aba_movements_refu
         .collect();
     assert_eq!(missing_ids.len(), 5);
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE)).await;
     // Counted 9 by hand, none of the 5 registered scanned: conflict.
     // The old settlement clamped to 5 and recorded shortage 5 while the
     // summary showed shortage 1.

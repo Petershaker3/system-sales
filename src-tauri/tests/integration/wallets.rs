@@ -9,7 +9,7 @@ use super::{fresh, PASSWORD};
 use mobile_shop_system_lib::data::repositories::identity::audit;
 use mobile_shop_system_lib::domain::catalog::Disposition;
 use mobile_shop_system_lib::domain::customer::{NewCustomer, NewCustomerPayment};
-use mobile_shop_system_lib::domain::identity::{Role, Sensitivity, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Role, Sensitivity, UserId};
 use mobile_shop_system_lib::domain::sales::SalePaymentInput;
 use mobile_shop_system_lib::domain::wallet::{WalletPayMethod, MAX_WALLET_COMPANY_CHARS};
 use mobile_shop_system_lib::services::catalog::product::{self as catalog, NewProduct};
@@ -105,7 +105,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
 
     // 2. Owner sets Vodafone Cash opening balance to 15,000 EGP (1_500_000 minor):
     //    a documented opening adjustment, so it takes a reason and the owner PIN.
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::WALLET_OPENING_EDIT).with_target("vf").with_amount(1_500_000)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approval for the opening balance");
     wallet_service::update_wallet(
@@ -1117,7 +1117,7 @@ async fn opening_balance_change_needs_reason_and_owner_pin_and_posts_an_adjustme
     .expect_err("opening change without the owner PIN must fail");
     assert_eq!(no_pin.code(), "OWNER_APPROVAL_REQUIRED");
 
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::WALLET_OPENING_EDIT).with_target("vf").with_amount(100_000)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approval");
     let updated = wallet_service::update_wallet(
@@ -1146,7 +1146,7 @@ async fn opening_balance_change_needs_reason_and_owner_pin_and_posts_an_adjustme
 
     // A second change targets the effective opening, not the stored one:
     // 100_000 -> 150_000 posts +50_000, never another +150_000.
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::WALLET_OPENING_EDIT).with_target("vf").with_amount(150_000)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approval again");
     wallet_service::update_wallet(&pool, tokens.as_ref(), input(150_000, Some("تصحيح")))

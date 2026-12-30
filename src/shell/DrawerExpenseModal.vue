@@ -16,6 +16,7 @@ import { fmtTime, money, parseMoney, moneyUnitWord } from '../ui/format';
 import Icon from '../ui/Icon.vue';
 import Modal from '../ui/Modal.vue';
 import { toast } from '../ui/toast';
+import { withOwnerApproval } from './approval';
 
 const props = defineProps<{
   openShift: ShiftSummary;
@@ -64,11 +65,15 @@ async function submitExpense(): Promise<void> {
   }
   busy.value = true;
   try {
-    const updated = await recordExpense(
-      cat,
-      amountMinor,
-      expenseNote.value.trim() || null
+    // Above the seller cash-out cap Rust asks for the owner's PIN, bound
+    // to this amount; small expenses never see a prompt.
+    const outcome = await withOwnerApproval(
+      () => recordExpense(cat, amountMinor, expenseNote.value.trim() || null),
+      `مصروف من الدرج بمبلغ ${money(amountMinor)}`,
+      { kind: 'drawer_expense', amountMinor }
     );
+    if (outcome.status === 'cancelled') return;
+    const updated = outcome.value;
     expenseAmountText.value = '';
     expenseNote.value = '';
     emit('updated', updated);
@@ -92,7 +97,17 @@ async function submitMovement(): Promise<void> {
     (movementKind.value === 'owner_draw' ? 'سحب المالك' : 'فكة للدرج');
   busy.value = true;
   try {
-    const updated = await recordCashMovement(movementKind.value, amountMinor, reason);
+    // «سحب المالك» by a seller always needs the owner's PIN for this
+    // amount; cash in and the manager's own draw never prompt.
+    const outcome = await withOwnerApproval(
+      () => recordCashMovement(movementKind.value, amountMinor, reason),
+      movementKind.value === 'owner_draw'
+        ? `سحب المالك بمبلغ ${money(amountMinor)}`
+        : `إيداع بالدرج بمبلغ ${money(amountMinor)}`,
+      { kind: 'owner_draw', amountMinor }
+    );
+    if (outcome.status === 'cancelled') return;
+    const updated = outcome.value;
     movementAmountText.value = '';
     emit('updated', updated);
     toast(

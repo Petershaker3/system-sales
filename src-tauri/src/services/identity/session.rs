@@ -121,12 +121,11 @@ pub async fn reauthenticate(
     let session = resolve(pool, tokens).await?;
 
     if session.is_open_mode() {
-        // Nothing to prove: an open shop has no password yet, and the assurance the
-        // re-entry exists to grant is the level the open session already holds
-        // (`ADR-039`). Answering with a refusal would leave the settings and the
-        // user list unreachable on the one device where there is no secret to
-        // forget, so the elevation is confirmed rather than demanded.
-        return Ok(session.assurance());
+        // There is no password to re-prove and no assurance to grant: the
+        // open session is deliberately `Normal`, so cost, users and settings
+        // stay behind the one-time owner claim. Confirming the elevation
+        // here would quietly restore the full-manager open till.
+        return Err(DomainError::OwnerAccountSetupRequired);
     }
 
     let token = tokens

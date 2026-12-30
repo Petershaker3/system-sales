@@ -14,6 +14,11 @@
 //!   browser by itself, so the click that used to do nothing now has a door.
 
 use serde::Serialize;
+use tauri::State;
+
+use crate::domain::identity::Permission;
+use crate::services::identity::session as identity_session;
+use crate::services::identity::IdentityContext;
 
 /// Why a URL was not opened. Codes, not sentences: the screen writes the Arabic
 /// (`src/api/errors.ts`, `describeError`).
@@ -42,8 +47,28 @@ pub fn is_chat_link(url: &str) -> bool {
     }
     // A space or a control character is how a second command hides inside a
     // shell argument; both are refused before the string is looked at further.
-    if url.chars().any(|c| c.is_control() || c == ' ') {
+    // So are the shell metacharacters: `https://wa.me/1?x=1&calc.exe` has no
+    // space, yet `cmd` would read the `&` as a command separator (security
+    // review §4). The Windows path below no longer goes through `cmd` at
+    // all, and this refusal is the second wall, not the only one.
+    if url
+        .chars()
+        .any(|c| c.is_control() || c == ' ' || matches!(c, '&' | '|' | '^' | '<' | '>' | '"' | '\'' | '`'))
+    {
         return false;
+    }
+    // `%` only as percent-encoding (`%D8%A3…`), which is how every Arabic
+    // receipt message arrives. A bare `%NAME%` is `cmd` variable expansion
+    // and is refused; refusing `%` outright would break every receipt.
+    let bytes = url.as_bytes();
+    for (index, byte) in bytes.iter().enumerate() {
+        if *byte == b'%'
+            && !(index + 2 < bytes.len()
+                && bytes[index + 1].is_ascii_hexdigit()
+                && bytes[index + 2].is_ascii_hexdigit())
+        {
+            return false;
+        }
     }
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
@@ -65,11 +90,21 @@ pub fn is_chat_link(url: &str) -> bool {
 
 /// Open a WhatsApp chat in the machine's own browser (`ADR-022` §2.3).
 ///
-/// No session and no permission: nothing here reads or writes the shop. The only
-/// thing that makes it worth a command rather than a `window.open` is that the
-/// operating system, not the webview, has the browser.
+/// A selling session is required: this command hands a string to the
+/// operating system, so it is not a door for a locked screen or a stray
+/// WebView script. The open till resolves as a selling session, so receipts
+/// keep working before the owner claims an account.
 #[tauri::command]
-pub fn open_external_url(url: String) -> Result<(), OpenUrlError> {
+pub async fn open_external_url(
+    ctx: State<'_, IdentityContext>,
+    url: String,
+) -> Result<(), OpenUrlError> {
+    let session = identity_session::resolve(&ctx.pool, ctx.tokens.as_ref())
+        .await
+        .map_err(|error| OpenUrlError { code: error.code() })?;
+    session
+        .authorize(Permission::Sell)
+        .map_err(|error| OpenUrlError { code: error.code() })?;
     if !is_chat_link(&url) {
         return Err(OpenUrlError {
             code: "EXTERNAL_URL_NOT_ALLOWED",
@@ -85,12 +120,13 @@ fn open_in_system_browser(url: &str) -> std::io::Result<()> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        // `start` is a `cmd` builtin, so it needs the shell. The empty argument is
-        // the window title `start` would otherwise read the URL as — without it a
-        // quoted URL becomes the title and nothing opens.
+        // No `cmd`: `cmd /C start` parses the URL as shell text, and an
+        // unquoted `&` in it is a second command. `rundll32`'s
+        // FileProtocolHandler receives the URL as one argument and asks the
+        // shell association to open it — no shell ever tokenises it.
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", url])
             .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map(|_| ())

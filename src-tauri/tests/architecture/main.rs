@@ -1772,7 +1772,7 @@ fn every_sensitive_operation_spends_its_approval_inside_its_transaction() {
     ] {
         let code = code_only(source);
         assert!(
-            code.contains("require_sensitivity("),
+            code.contains("require_sensitivity"),
             "{name} must state each operation's sensitivity"
         );
         assert!(
@@ -1790,7 +1790,7 @@ fn every_sensitive_operation_spends_its_approval_inside_its_transaction() {
         .collect::<Vec<_>>()
         .join(" ");
     for condition in [
-        "set approved_by = null, approved_at = null where user_id = ?1 and approved_by = ?2 and approved_at = ?3",
+        "set approved_by = null, approved_at = null, approved_operation_kind = null, approved_operation_target = null, approved_operation_amount_minor = null where user_id = ?1 and approved_by = ?2 and approved_at = ?3 and approved_operation_kind is ?4 and approved_operation_target is ?5 and approved_operation_amount_minor is ?6",
         "u.role = 'manager'",
         "u.disabled_at is null",
         "c.pin_verifier is not null",

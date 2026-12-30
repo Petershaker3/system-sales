@@ -13,7 +13,7 @@
 //! user id, or a role from the caller. The current operator is whatever the OS
 //! credential store says it is.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::State;
 
 use crate::domain::identity::DomainError;
@@ -259,11 +259,24 @@ pub async fn login_with_pin(
 /// checks the PIN against that account and refuses anyone who is not an
 /// active manager. Nothing comes back but success — the approval stays on the
 /// session row, where only Rust can read or spend it.
+/// The operation an approval is for, as the screen that asked names it.
+/// Rust validates the kind against its closed vocabulary and the spending
+/// service re-declares what it expects, so this descriptor can only narrow
+/// an approval, never widen it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalOperationDto {
+    pub kind: String,
+    pub target: Option<String>,
+    pub amount_minor: Option<i64>,
+}
+
 #[tauri::command]
 pub async fn approve_with_owner_pin(
     ctx: Ctx<'_>,
     approver_id: String,
     pin: String,
+    operation: ApprovalOperationDto,
 ) -> Result<(), CommandError> {
     // An id that is not even a UUID is answered like a wrong PIN.
     let parsed = uuid::Uuid::parse_str(&approver_id)
@@ -274,6 +287,11 @@ pub async fn approve_with_owner_pin(
         ctx.tokens.as_ref(),
         crate::domain::identity::UserId::from_uuid(parsed),
         &pin,
+        crate::domain::identity::ApprovalOperation::from_parts(
+            operation.kind,
+            operation.target,
+            operation.amount_minor,
+        ),
     )
     .await
     .map_err(CommandError::from)

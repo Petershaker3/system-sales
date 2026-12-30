@@ -20,7 +20,8 @@ use std::sync::Arc;
 use super::PASSWORD;
 use mobile_shop_system_lib::domain::catalog::Disposition;
 use mobile_shop_system_lib::domain::identity::{
-    DomainError, Role, Sensitivity, UserId, MAX_FAILED_ATTEMPTS, OWNER_APPROVAL_TTL_MS,
+    approval_kind, ApprovalOperation, DomainError, Role, Sensitivity, UserId, MAX_FAILED_ATTEMPTS,
+    OWNER_APPROVAL_TTL_MS,
 };
 use mobile_shop_system_lib::services::catalog::product::{self as catalogue, NewProduct};
 use mobile_shop_system_lib::services::catalog::CatalogContext;
@@ -122,7 +123,29 @@ async fn give_pin(shop: &Shop, target: UserId, new_pin: &str) {
 }
 
 async fn approve(shop: &Shop, approver: UserId, entered: &str) -> Result<(), DomainError> {
-    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), approver, entered).await
+    approve_for(
+        shop,
+        approver,
+        entered,
+        ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE),
+    )
+    .await
+}
+
+async fn approve_for(
+    shop: &Shop,
+    approver: UserId,
+    entered: &str,
+    operation: ApprovalOperation,
+) -> Result<(), DomainError> {
+    approval::approve_with_owner_pin(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        approver,
+        entered,
+        operation,
+    )
+    .await
 }
 
 /// Declare ten units at 100 as an opening balance: the sensitive receipt.
@@ -294,9 +317,14 @@ async fn the_owners_own_session_needs_the_pin_even_after_the_password() {
 #[tokio::test]
 async fn a_refused_operation_leaves_the_approval_for_the_retry() {
     let shop = shop().await;
-    approve(&shop, shop.owner, OWNER_PIN)
-        .await
-        .expect("the owner approves");
+    approve_for(
+        &shop,
+        shop.owner,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target("no-such-sale"),
+    )
+    .await
+    .expect("the owner approves");
 
     let refused =
         sales_use_cases::cancel_sale(&shop.pool, shop.tokens.as_ref(), "no-such-sale", "typo")
@@ -309,11 +337,15 @@ async fn a_refused_operation_leaves_the_approval_for_the_retry() {
         "the rolled-back cancellation spent nothing"
     );
 
+    // But it is bound to that cancellation: it does not serve a different
+    // sensitive operation that happens to come next.
     let product = product(&shop).await;
-    opening_balance(&shop, &product)
-        .await
-        .expect("the same approval serves the next sensitive operation");
-    assert_eq!(pending_approver(&shop).await, None);
+    assert_eq!(
+        opening_balance(&shop, &product).await,
+        Err("OWNER_APPROVAL_REQUIRED"),
+        "an approval for one operation does not spend on another"
+    );
+    assert_eq!(pending_approver(&shop).await, Some(shop.owner.as_str()));
 }
 
 // ---------------------------------------------------------------------------
@@ -425,12 +457,14 @@ async fn a_sellers_session_carries_the_owners_approval() {
         .await
         .expect("the owner approves at the seller's counter");
     assert_eq!(pending_approver(&shop).await, Some(shop.owner.as_str()));
-    assert_eq!(
-        latest_detail(&shop, "owner_approval_granted").await,
-        Some(format!(
-            r#"{{"approver":"{}","for":"{}"}}"#,
-            shop.owner, seller
-        ))
+    let detail = latest_detail(&shop, "owner_approval_granted")
+        .await
+        .expect("the grant is audited");
+    assert!(detail.contains(&format!(r#""approver":"{}""#, shop.owner)), "{detail}");
+    assert!(detail.contains(&format!(r#""for":"{}""#, seller)), "{detail}");
+    assert!(
+        detail.contains(r#""operation_kind":"stock_opening_receive""#),
+        "the grant names its operation: {detail}"
     );
 }
 

@@ -24,7 +24,7 @@ use super::PASSWORD;
 use mobile_shop_system_lib::data::db;
 use mobile_shop_system_lib::data::repositories::identity::audit;
 use mobile_shop_system_lib::domain::catalog::{DeviceType, Disposition, DEFAULT_BRANDS};
-use mobile_shop_system_lib::domain::identity::{Sensitivity, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Sensitivity, UserId};
 use mobile_shop_system_lib::domain::organisation::DEFAULT_CATEGORIES;
 use mobile_shop_system_lib::domain::unit::UnitError;
 use mobile_shop_system_lib::services::catalog::brands;
@@ -128,7 +128,7 @@ async fn create_counted_product(shop: &Shop, name: &str, price_minor: i64) -> St
     created.id.as_str().to_string()
 }
 
-async fn owner_approves(shop: &Shop) {
+async fn owner_approves(shop: &Shop, operation: ApprovalOperation) {
     let current = session::resolve(&shop.pool, shop.tokens.as_ref())
         .await
         .expect("session");
@@ -138,7 +138,7 @@ async fn owner_approves(shop: &Shop) {
             .await
             .expect("set owner PIN");
     }
-    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.owner, OWNER_PIN)
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.owner, OWNER_PIN, operation)
         .await
         .expect("approve with owner PIN");
 }
@@ -644,7 +644,7 @@ async fn five_untracked_phones_sold_two_then_cancelled_are_five_again() {
     assert_eq!(position(&shop, &phones).await, (3, 300_000), "5 − 2 = 3");
     assert_untracked_invariant(&shop, &phones).await;
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await;
     let cancelled = sales_service::cancel_sale(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -708,7 +708,7 @@ async fn a_partial_return_of_an_untracked_sale_adds_back_only_what_came_back() {
     .expect("inspect the sale");
     let line_id = info.lines[0].line_id.clone();
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)).await;
     let returned = sales_service::record_sale_return(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -734,7 +734,7 @@ async fn a_partial_return_of_an_untracked_sale_adds_back_only_what_came_back() {
     assert_untracked_invariant(&shop, &phones).await;
 
     // A damaged unit comes back physically but not to the sellable shelf.
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)).await;
     let damaged = sales_service::record_sale_return(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -873,7 +873,7 @@ async fn tracked_untracked_and_damaged_reconcile_with_the_ledger_at_every_step()
     )
     .await
     .expect("inspect");
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)).await;
     sales_service::record_sale_return(
         &shop.pool,
         shop.tokens.as_ref(),

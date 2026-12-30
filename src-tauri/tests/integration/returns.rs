@@ -8,7 +8,7 @@ use super::{fresh, PASSWORD};
 use mobile_shop_system_lib::data::repositories::inventory::stock as stock_repo;
 use mobile_shop_system_lib::data::repositories::sales as sales_repo;
 use mobile_shop_system_lib::domain::catalog::Disposition;
-use mobile_shop_system_lib::domain::identity::{DomainError, Role, Sensitivity, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, DomainError, Role, Sensitivity, UserId};
 use mobile_shop_system_lib::domain::sales::{SalePaymentInput, SaleReturnLineInput};
 use mobile_shop_system_lib::services::catalog::product::{self as catalog, NewProduct};
 use mobile_shop_system_lib::services::catalog::CatalogContext;
@@ -183,7 +183,7 @@ async fn partial_return_requires_owner_pin_and_restores_intact_stock_at_original
     ));
 
     // Grant owner PIN approval and return 1 intact cable.
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves return");
 
@@ -267,7 +267,7 @@ async fn damaged_return_routes_to_damaged_stock_and_does_not_restore_sellable_st
         .expect("inspect sale");
     let line_id = info.lines[0].line_id.clone();
 
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves damaged return");
 
@@ -349,7 +349,7 @@ async fn exchange_executes_return_and_replacement_sale_in_one_atomic_operation()
         .expect("inspect sale");
     let line_id = info.lines[0].line_id.clone();
 
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(&sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves exchange");
 
@@ -575,7 +575,7 @@ async fn repeated_returns_allocate_each_original_payment_even_with_same_method_w
     let info = sales::inspect_sale_for_return(&pool, tokens.as_ref(), &sale.sale_id).await.expect("inspect");
     let line = info.lines[0].line_id.clone();
     for _ in 0..3 {
-        approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve");
+        approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve");
         sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &[SaleReturnLineInput {
             sale_line_id: line.clone(), quantity: 1, condition: "intact".into(),
         }], "fixture", None).await.expect("return");
@@ -584,7 +584,7 @@ async fn repeated_returns_allocate_each_original_payment_even_with_same_method_w
         "SELECT op.method,op.wallet_id,SUM(a.amount_minor) FROM refund_payment_allocations a JOIN sale_payments op ON op.id=a.original_payment_id WHERE op.sale_id=?1 GROUP BY op.id ORDER BY op.payment_no"
     ).bind(&sale.sale_id).fetch_all(&pool).await.expect("allocation totals");
     assert_eq!(sums, vec![("vf".into(), Some("vf".into()), 10_000), ("vf".into(), Some("vf-second".into()), 30_000), ("cash".into(), None, 20_000)]);
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve");
     let duplicate = sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &[SaleReturnLineInput {
         sale_line_id: line, quantity: 1, condition: "intact".into(),
     }], "duplicate", None).await.expect_err("cannot return more than sold");
@@ -637,7 +637,7 @@ async fn refund_retains_original_wallet_after_its_payment_method_changes() {
     let sale = sales::record_sale_with_discounts(&pool, tokens.as_ref(), &lines, Some(20_000), Some(&payments), None, 0, &[0]).await.expect("sale");
     let line = sales::inspect_sale_for_return(&pool, tokens.as_ref(), &sale.sale_id).await.expect("inspect").lines[0].line_id.clone();
     sqlx::query("UPDATE wallets SET pay_method=NULL WHERE id='vf'").execute(&pool).await.expect("wallet no longer receives new vf sales");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve");
     let returned = sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &[SaleReturnLineInput { sale_line_id: line, quantity: 1, condition: "intact".into() }], "fixture", None).await.expect("refund retains original wallet");
     let wallet: Option<String> = sqlx::query_scalar("SELECT wallet_id FROM sale_payments WHERE sale_id=?1").bind(&returned.return_sale_id).fetch_one(&pool).await.expect("refund wallet");
     assert_eq!(wallet.as_deref(), Some("vf"));
@@ -654,7 +654,7 @@ async fn historical_wallet_id_without_provenance_cannot_fund_return_or_cancel() 
     sqlx::query("DROP TRIGGER sale_wallet_provenance_no_delete").execute(&pool).await.expect("fixture only");
     sqlx::query("DELETE FROM sale_wallet_provenance").execute(&pool).await.expect("fixture only");
     auth::login(&pool, tokens.as_ref(), manager, PASSWORD).await.expect("manager login");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve");
     let err = sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &[SaleReturnLineInput { sale_line_id: line.clone(), quantity: 1, condition: "intact".into() }], "unknown wallet", None).await.expect_err("do not guess refund wallet");
     assert_eq!(err.code(), "SALE_REFUND_SOURCE_UNVERIFIABLE");
     let err = sales::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "unknown wallet").await.expect_err("do not guess cancellation wallet");
@@ -681,7 +681,7 @@ async fn historical_wallet_id_without_provenance_cannot_fund_return_or_cancel() 
     let review_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sale_wallet_reviews").fetch_one(&pool).await.expect("reviews");
     assert_eq!(review_count, 1);
     sales::review_historical_wallet(&pool, tokens.as_ref(), pid, "vf", "revoke", "wrong statement", "reference corrected", "request-b").await.expect("revoke");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve cancellation");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve cancellation");
     assert_eq!(sales::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "not yet proven").await.expect_err("revoked is unresolved").code(), "SALE_REFUND_SOURCE_UNVERIFIABLE");
     sales::review_historical_wallet(&pool, tokens.as_ref(), pid, "vf", "confirm", "reviewed again", "statement reference 456", "request-c").await.expect("confirm again");
     let history = sales::wallet_review_history(&pool, tokens.as_ref(), pid).await.expect("review history");
@@ -740,7 +740,7 @@ async fn reviewed_wallet_can_differ_from_legacy_value_without_rewriting_original
     assert_eq!(vf_balance, vf.opening_balance_minor);
     assert_eq!(ip_balance, ip.opening_balance_minor + 20_000);
     drop(conn);
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve");
     let returned = sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &[SaleReturnLineInput { sale_line_id: line, quantity: 1, condition: "intact".into() }], "refund", None).await.expect("return against reviewed wallet");
     let wallet: Option<String> = sqlx::query_scalar("SELECT wallet_id FROM sale_payments WHERE sale_id=?1").bind(returned.return_sale_id).fetch_one(&pool).await.expect("refund wallet");
     assert_eq!(wallet.as_deref(), Some("ip"));
@@ -765,7 +765,7 @@ async fn reviewed_missing_historical_wallet_can_be_cancelled_without_rewriting_s
     let cases = sales::wallet_review_cases(&pool, tokens.as_ref(), &sale.sale_id).await.expect("cases");
     assert!(cases[0].recorded_wallet_id.is_none());
     let pid = &cases[0].payment_id;
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve");
     assert_eq!(sales::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "source unknown").await.expect_err("refused").code(), "SALE_REFUND_SOURCE_UNVERIFIABLE");
     sales::review_historical_wallet(&pool, tokens.as_ref(), pid, "ip", "confirm", "reviewed", "bank evidence", "missing-wallet-review").await.expect("review");
     let reversal = sales::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "resolved source").await.expect("cancel");
@@ -851,7 +851,7 @@ async fn evidenced_repair_unblocks_only_the_remaining_refund_capacity() {
     let sale = sales::record_sale_with_discounts(&pool, tokens.as_ref(), &lines, Some(40_000), None, None, 0, &[0]).await.expect("sale");
     let line = sales::inspect_sale_for_return(&pool, tokens.as_ref(), &sale.sale_id).await.expect("inspection").lines[0].line_id.clone();
     let input = [SaleReturnLineInput { sale_line_id: line.clone(), quantity: 1, condition: "intact".into() }];
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve");
     let first = sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &input, "first", None).await.expect("first return");
     let original: String = sqlx::query_scalar("SELECT id FROM sale_payments WHERE sale_id=?1").bind(&sale.sale_id).fetch_one(&pool).await.expect("original");
     let refund: String = sqlx::query_scalar("SELECT id FROM sale_payments WHERE sale_id=?1").bind(&first.return_sale_id).fetch_one(&pool).await.expect("refund");
@@ -867,7 +867,7 @@ async fn evidenced_repair_unblocks_only_the_remaining_refund_capacity() {
     assert!(sales::inspect_sale_for_return(&pool, tokens.as_ref(), &sale.sale_id).await.is_err(), "partial evidence stays unresolved");
     sales::repair_refund_allocation(&pool, tokens.as_ref(), &refund, &original, 10_000, "second part", "receipt", "remaining").await.expect("rest");
     assert_eq!(sales::inspect_sale_for_return(&pool, tokens.as_ref(), &sale.sale_id).await.expect("resolved").payments[0].remaining_minor, 20_000);
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager, OWNER_PIN).await.expect("approve again");
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id)), manager, OWNER_PIN).await.expect("approve again");
     let second = sales::record_sale_return(&pool, tokens.as_ref(), &sale.sale_id, &input, "second", None).await.expect("remaining return");
     assert_eq!(second.refund_minor, 20_000);
     let allocated: i64 = sqlx::query_scalar("SELECT SUM(amount_minor) FROM refund_allocation_effective WHERE original_payment_id=?1").bind(&original).fetch_one(&pool).await.expect("effective total");
@@ -984,7 +984,7 @@ async fn invoice_correction_ownership_seller_own_only_manager_all() {
         quantity: 1,
         condition: "intact".to_owned(),
     }];
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&seller_sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves");
     denied(
@@ -994,7 +994,7 @@ async fn invoice_correction_ownership_seller_own_only_manager_all() {
         .await
         .expect_err("other seller cannot return"),
     );
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(&seller_sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves exchange");
     denied(
@@ -1040,7 +1040,7 @@ async fn invoice_correction_ownership_seller_own_only_manager_all() {
             .await
             .expect_err("seller cannot inspect manager invoice"),
     );
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&seller_sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves own return");
     let returned = sales::record_sale_return(
@@ -1049,7 +1049,7 @@ async fn invoice_correction_ownership_seller_own_only_manager_all() {
     .await
     .expect("owning seller returns own invoice");
     assert_eq!(returned.refund_minor, 20_000);
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(&seller_sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves own exchange");
     let exchanged = sales::record_sale_exchange(
@@ -1087,13 +1087,13 @@ async fn invoice_correction_ownership_seller_own_only_manager_all() {
     auth::login(&pool, tokens.as_ref(), manager_uid, PASSWORD)
         .await
         .expect("manager login again");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&fresh_seller_sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves cancel");
     sales::cancel_sale(&pool, tokens.as_ref(), &fresh_seller_sale.sale_id, "إلغاء")
         .await
         .expect("manager cancels seller invoice");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&manager_sale.sale_id)), manager_uid, OWNER_PIN)
         .await
         .expect("owner approves second cancel");
     sales::cancel_sale(&pool, tokens.as_ref(), &manager_sale.sale_id, "إلغاء")

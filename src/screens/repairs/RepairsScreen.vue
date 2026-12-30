@@ -208,6 +208,7 @@ async function confirmPartLine(line: any): Promise<void> {
     const outcome = await withOwnerApproval(
       () => api.confirmRepairPartLines(detailTarget.value!.id, [{ lineId: line.id, state: 'used' }]),
       'تأكيد قطعة مستخدمة في صيانة',
+      { kind: 'repair_part_lines_confirm', target: detailTarget.value!.id }
     );
     if ((outcome as any)?.status === 'cancelled') return;
     await loadOverview();
@@ -545,7 +546,8 @@ async function saveCancellationDate(): Promise<void> {
   try {
     const outcome = await withOwnerApproval(
       () => recordManualRepairCancellationDate(item.id, selectedAt, cancellationDateValue.value),
-      `توثيق تاريخ إلغاء ${item.ticketNo}`
+      `توثيق تاريخ إلغاء ${item.ticketNo}`,
+      { kind: 'repair_manual_cancellation_date', target: item.id }
     );
     if (outcome.status === 'cancelled') return;
     cancellationDateTarget.value = null;
@@ -943,7 +945,10 @@ async function submitDeliver(): Promise<void> {
       customerApproval: deliverNeedsApproval.value ? { approvedPriceMinor: finalMinor, approvalMethod: deliverApprovalMethod.value } : null,
     });
     const outcome = confirmations.length
-      ? await withOwnerApproval(save, 'تأكيد قطع مستخدمة عند تسليم صيانة')
+      ? await withOwnerApproval(save, 'تأكيد قطع مستخدمة عند تسليم صيانة', {
+          kind: 'repair_deliver',
+          target: deliverTarget.value!.id,
+        })
       : { status: 'done' as const, value: await save() };
     if ((outcome as any).status === 'cancelled') return;
     const delivered = (outcome as any).value;
@@ -1130,6 +1135,7 @@ async function saveRepairPartDisposition(
     const outcome = await withOwnerApproval(
       () => recordRepairPartDisposition(issue.id, disposition, evidence),
       `توثيق مصير قطعة ${issue.productName}`,
+      { kind: 'repair_part_disposition', target: issue.id }
     );
     if (outcome.status === 'cancelled') return;
     if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId && detailPartIssuesRequestId.value === requestId) {
@@ -1159,6 +1165,7 @@ async function acknowledgeLegacyPartsUsed(): Promise<void> {
     const outcome = await withOwnerApproval(
       () => acknowledgeLegacyRepairPartsUsed(ticketId),
       `إقرار استخدام القطع للتذكرة ${ticket.ticketNo}`,
+      { kind: 'repair_legacy_parts_ack', target: ticketId }
     );
     if (outcome.status === 'cancelled') return;
     if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
@@ -1191,6 +1198,7 @@ async function saveHistoricalPartsCost(): Promise<void> {
     const outcome = await withOwnerApproval(
       () => recordHistoricalCancelledRepairPartsCost(ticketId, costMinor, evidenceReference),
       `تسجيل تكلفة تاريخية موثقة للتذكرة ${ticket.ticketNo}`,
+      { kind: 'repair_historical_cost', target: ticketId, amountMinor: costMinor }
     );
     if (outcome.status === 'cancelled') return;
     if (detailTarget.value?.id === ticketId && detailSessionId.value === sessionId) {
@@ -1272,7 +1280,11 @@ async function saveDetailChanges(): Promise<void> {
       return updated;
     };
     const outcome = moneyPartChanged
-      ? await withOwnerApproval(save, detailKind.value !== t.serviceKind ? 'تصحيح نوع الخدمة في صيانة' : 'تعديل فلوس أو قطعة في صيانة')
+      ? await withOwnerApproval(
+          save,
+          detailKind.value !== t.serviceKind ? 'تصحيح نوع الخدمة في صيانة' : 'تعديل فلوس أو قطعة في صيانة',
+          { kind: 'repair_update', target: ticketId }
+        )
       : { status: 'done' as const, value: await save() };
     if ((outcome as any).status === 'cancelled') return;
     const updated = (outcome as any).value;
@@ -1328,7 +1340,8 @@ async function confirmUndo(): Promise<void> {
         undoRefundMethod.value,
         undoRefundWalletId.value,
       ),
-      `التراجع عن تذكرة ${ticket.ticketNo}`
+      `التراجع عن تذكرة ${ticket.ticketNo}`,
+      { kind: 'repair_cancel_refund', target: ticket.id }
     );
     if (outcome.status === 'cancelled') return;
     undoTarget.value = null;

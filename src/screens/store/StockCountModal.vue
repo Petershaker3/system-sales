@@ -648,7 +648,8 @@ async function submitReconciliation(): Promise<void> {
           sessionId: sessionId.value,
           note: extraNote.value.trim() || null,
         }),
-      `اعتماد تسوية الجرد ${sessionId.value} (${baseReason})`
+      `اعتماد تسوية الجرد ${sessionId.value} (${baseReason})`,
+      { kind: 'stock_count_reconcile', target: sessionId.value }
     );
     if (outcome.status === 'cancelled') return;
     const res = outcome.value;

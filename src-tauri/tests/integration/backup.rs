@@ -812,7 +812,7 @@ async fn automatic_backup_copies_to_mshop_backup_usb_and_rotates_oldest_files() 
 #[tokio::test]
 async fn usb_manual_copy_and_pin_approved_saved_backup_restore_round_trip() {
     use mobile_shop_system_lib::domain::backup::policy::USB_VOLUME_NAME;
-    use mobile_shop_system_lib::domain::identity::DomainError;
+    use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, DomainError};
     use mobile_shop_system_lib::services::backup::BackupServiceError;
     use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
     use mobile_shop_system_lib::services::identity::{approval, auth, pin, session};
@@ -890,7 +890,7 @@ async fn usb_manual_copy_and_pin_approved_saved_backup_restore_round_trip() {
     ));
 
     // 5. Grant Owner PIN approval and restore -> succeeds and reverts `shop.db` to backup state.
-    approval::approve_with_owner_pin(&pool, &tokens, created.user_id, "2580")
+    approval::approve_with_owner_pin(&pool, &tokens, created.user_id, "2580", ApprovalOperation::new(approval_kind::BACKUP_RESTORE_SAVED).with_target(&saved.id))
         .await
         .expect("approve with owner pin");
     let outcome = backup::auto::restore_saved_backup_authorized(

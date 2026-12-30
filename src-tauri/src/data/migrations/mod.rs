@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 67;
+pub const CURRENT_SCHEMA_VERSION: i64 = 68;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -321,3 +321,9 @@ pub const WHATSAPP_OPEN_LOG: &str = include_str!("0066_whatsapp_open_log.sql");
 /// `expenses.companion_request_id` (unique where present). Additive only.
 pub const COMPANION_SECURITY_DURABILITY: &str =
     include_str!("0067_companion_security_durability.sql");
+
+/// `0068`: the owner approval on a session row names the operation it was
+/// granted for (kind, target, amount), so it cannot spend on a different
+/// sensitive operation. Additive only.
+pub const APPROVAL_OPERATION_BINDING: &str =
+    include_str!("0068_approval_operation_binding.sql");

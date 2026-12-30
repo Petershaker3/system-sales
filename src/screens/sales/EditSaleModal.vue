@@ -331,7 +331,8 @@ async function save(): Promise<void> {
           props.sale.customerId,
           surchargeMinor.value
         ),
-      `تعديل فاتورة ${props.sale.reference}`
+      `تعديل فاتورة ${props.sale.reference}`,
+      { kind: 'sale_exchange', target: props.sale.saleId }
     );
     if (approval.status === 'cancelled') return;
     toast(

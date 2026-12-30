@@ -118,6 +118,17 @@ pub async fn count_claimed(conn: &mut SqliteConnection) -> Result<i64, sqlx::Err
     Ok(count)
 }
 
+/// Claimed manager accounts. The claim guard asks this: a provisional row
+/// beside a real manager is a leftover, not an account waiting to be taken.
+pub async fn count_claimed_managers(conn: &mut SqliteConnection) -> Result<i64, sqlx::Error> {
+    let count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM users WHERE provisional = 0 AND role = 'manager'",
+    )
+    .fetch_one(conn)
+    .await?;
+    Ok(count)
+}
+
 /// Map one `users` row onto the domain.
 ///
 /// Extracted because `find_by_id` and `list` were duplicating this exact parsing,

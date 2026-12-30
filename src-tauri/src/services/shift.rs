@@ -9,13 +9,17 @@ use sqlx::SqlitePool;
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::settings::app_settings as settings_repo;
 use crate::data::repositories::shift as repo;
-use crate::domain::identity::{DomainError, Permission, Role, Timestamp};
+use crate::domain::identity::{
+    approval_kind, ApprovalOperation, DomainError, Permission, Role, Session, Timestamp,
+};
 use crate::domain::shift::{
     validate_cash_movement_amount, validate_counted_cash, validate_expense_amount,
     validate_opening_cash, CashMovementId, CashMovementKind, CashMovementReason,
     CashMovementRecord, ExpenseCategory, ExpenseId, ExpenseNote, ExpenseRecord, PaidFrom,
     ShiftCloseNote, ShiftError, ShiftId, ShiftRecord, ShiftStatus, ShiftSummary,
+    SELLER_CASH_OUT_CAP_MINOR,
 };
+use crate::services::identity::approval as approval_service;
 use crate::services::identity::secure_store::SecureTokenStore;
 use crate::services::identity::session as identity_session;
 
@@ -87,6 +91,16 @@ async fn build_summary(
     })
 }
 
+/// Narrow a summary to what this session may read. A claimed manager sees
+/// the owner's figures; a seller — and the open till, which has no account
+/// yet — sees the operational ones only (security review §5).
+fn redact_summary(session: &Session, mut summary: ShiftSummary) -> ShiftSummary {
+    if !session.is_manager_account() {
+        summary.redact_for_seller();
+    }
+    summary
+}
+
 /// Read the currently open shift (with live totals, expenses, and cash movements),
 /// plus the last closed shift and recent closed shifts.
 pub async fn current_shift_summary(
@@ -115,6 +129,24 @@ pub async fn current_shift_summary(
     let recent_closed_shifts = repo::list_recent_closed_shifts(&mut conn, 10)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+
+    if !session.is_manager_account() {
+        let mut state = CurrentShiftState {
+            open_shift,
+            last_closed_shift,
+            recent_closed_shifts,
+        };
+        if let Some(summary) = state.open_shift.as_mut() {
+            summary.redact_for_seller();
+        }
+        if let Some(closed) = state.last_closed_shift.as_mut() {
+            closed.redact_closed_financials();
+        }
+        for closed in state.recent_closed_shifts.iter_mut() {
+            closed.redact_closed_financials();
+        }
+        return Ok(state);
+    }
 
     Ok(CurrentShiftState {
         open_shift,
@@ -199,7 +231,7 @@ pub async fn open_shift(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    Ok(summary)
+    Ok(redact_summary(&session, summary))
 }
 
 /// One row of the expenses section: the stored expense and who recorded it.
@@ -296,6 +328,7 @@ async fn record_shop_expense_inner(
 ) -> Result<(String, Option<ExpenseRecord>), ShiftServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     let paid_from = PaidFrom::parse(paid_from.trim()).ok_or(ShiftError::InvalidPaidFrom)?;
     let category = ExpenseCategory::new(category)?;
@@ -389,6 +422,7 @@ pub async fn expenses_overview(
 ) -> Result<ExpenseOverview, ShiftServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     let mut conn = pool
         .acquire()
@@ -475,10 +509,27 @@ pub async fn record_expense(
     let actor = session.user_id();
     let now = Timestamp::now();
 
+    // Cash out of the drawer on a seller's word has a cap
+    // (`SELLER_CASH_OUT_CAP_MINOR`): above it, one owner PIN approval bound
+    // to this amount. A claimed manager recording their own expense needs
+    // none; the open till is answered with the claim prompt instead.
+    let approval = if !session.is_manager_account()
+        && amount.as_minor() > SELLER_CASH_OUT_CAP_MINOR
+    {
+        session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::DRAWER_EXPENSE)
+                .with_amount(amount.as_minor()),
+            now,
+        )?
+    } else {
+        None
+    };
+
     let mut tx = pool
         .begin()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+    approval_service::consume_in_tx(&mut tx, &session, approval).await?;
 
     let open_shift = repo::find_open_shift(&mut tx)
         .await
@@ -525,7 +576,7 @@ pub async fn record_expense(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    Ok(summary)
+    Ok(redact_summary(&session, summary))
 }
 
 /// Record a non-sale cash movement (`cash_in` or `owner_draw`) on the currently open shift.
@@ -545,10 +596,24 @@ pub async fn record_cash_movement(
     let actor = session.user_id();
     let now = Timestamp::now();
 
+    // «سحب المالك» is the owner's money leaving: a seller records it only
+    // with the owner's PIN approval bound to this amount, at any amount.
+    // Cash in stays routine, and a claimed manager needs no approval to
+    // draw their own money.
+    let approval = if kind == CashMovementKind::OwnerDraw && !session.is_manager_account() {
+        session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::OWNER_DRAW).with_amount(amount.as_minor()),
+            now,
+        )?
+    } else {
+        None
+    };
+
     let mut tx = pool
         .begin()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+    approval_service::consume_in_tx(&mut tx, &session, approval).await?;
 
     let open_shift = repo::find_open_shift(&mut tx)
         .await
@@ -593,7 +658,7 @@ pub async fn record_cash_movement(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    Ok(summary)
+    Ok(redact_summary(&session, summary))
 }
 
 /// Record an observed physical count independently of reconciliation. The
@@ -739,12 +804,15 @@ pub async fn close_shift(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
 
-    Ok(ShiftSummary {
-        shift: closed_shift,
-        totals,
-        expenses,
-        cash_movements,
-    })
+    Ok(redact_summary(
+        &session,
+        ShiftSummary {
+            shift: closed_shift,
+            totals,
+            expenses,
+            cash_movements,
+        },
+    ))
 }
 
 
@@ -765,7 +833,7 @@ pub struct CashPostingPreview {
 /// legacy sources, repairs and wallet services are not yet fully posted.
 pub async fn cash_posting_preview(pool: &SqlitePool, tokens: &dyn SecureTokenStore) -> Result<CashPostingPreview, ShiftServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
     let drawers = repo::list_cash_drawers(&mut tx).await.map_err(|_| DomainError::StorageUnavailable)?;
     let recent_postings = repo::recent_cash_source_postings(&mut tx).await.map_err(|_| DomainError::StorageUnavailable)?;
@@ -782,7 +850,7 @@ pub async fn cash_posting_preview(pool: &SqlitePool, tokens: &dyn SecureTokenSto
 /// Retry IDs are scoped to the manager and the requested drawer.
 pub async fn configure_drawer(pool: &SqlitePool, tokens: &dyn SecureTokenStore, id: &str, name: &str, request_id: &str) -> Result<(), ShiftServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let id=id.trim(); let name=name.trim(); let request_id=request_id.trim();
     if id.is_empty() || id.chars().count()>80 || name.is_empty() || name.chars().count()>80 || request_id.is_empty() || request_id.chars().count()>120 { return Err(ShiftError::InvalidDrawer.into()); }
     let actor=session.user_id(); let now=Timestamp::now();
@@ -808,7 +876,7 @@ pub async fn configure_drawer(pool: &SqlitePool, tokens: &dyn SecureTokenStore, 
 /// drawer to another explicit drawer. This does not assert a reconciled balance.
 pub async fn transfer_drawer_cash(pool: &SqlitePool, tokens: &dyn SecureTokenStore, shift_id: &str, to_id: &str, amount_minor: i64, reason: &str, request_id: &str) -> Result<(), ShiftServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let shift_id=shift_id.trim(); let to_id=to_id.trim(); let reason=reason.trim(); let request_id=request_id.trim();
     if shift_id.is_empty() || to_id.is_empty() || amount_minor<=0 || reason.is_empty() || reason.chars().count()>300 || request_id.is_empty() || request_id.chars().count()>120 { return Err(ShiftError::InvalidDrawer.into()); }
     let actor=session.user_id(); let now=Timestamp::now();
@@ -834,7 +902,7 @@ pub async fn transfer_drawer_cash(pool: &SqlitePool, tokens: &dyn SecureTokenSto
 /// repeats the original observation; it never creates a posting or an adjustment.
 pub async fn record_drawer_physical_count(pool: &SqlitePool, tokens: &dyn SecureTokenStore, drawer_id: &str, amount_minor: i64, request_id: &str) -> Result<repo::DrawerPhysicalCount, ShiftServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role()!=Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let drawer_id=drawer_id.trim(); let request_id=request_id.trim();
     if drawer_id.is_empty() || drawer_id.chars().count()>80 || request_id.is_empty() || request_id.chars().count()>120 { return Err(ShiftError::InvalidDrawer.into()); }
     let amount=validate_counted_cash(amount_minor)?;
@@ -860,7 +928,7 @@ pub async fn record_drawer_physical_count(pool: &SqlitePool, tokens: &dyn Secure
 /// changed; the database enforces source capacity and shift/drawer identity.
 pub async fn review_repair_cash_refund(pool: &SqlitePool, tokens: &dyn SecureTokenStore, request: &str, repair_id: &str, shift_id: &str, drawer_id: &str, payout_at: i64, evidence: &str) -> Result<repo::RepairCashRefundReview, ShiftServiceError> {
     let session=identity_session::resolve(pool,tokens).await?;
-    if session.role()!=Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let request=request.trim(); let repair_id=repair_id.trim(); let shift_id=shift_id.trim(); let drawer_id=drawer_id.trim(); let evidence=evidence.trim();
     if request.is_empty() || request.chars().count()>120 || repair_id.is_empty() || shift_id.is_empty() || drawer_id.is_empty() || evidence.is_empty() || evidence.chars().count()>1000 || payout_at<0 { return Err(ShiftError::RepairRefundEvidenceInvalid.into()); }
     let actor=session.user_id();

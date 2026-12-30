@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use super::{fresh, PASSWORD};
 use mobile_shop_system_lib::data::db;
-use mobile_shop_system_lib::domain::identity::{Role, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Role, UserId};
 use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
 use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session, users};
 use mobile_shop_system_lib::services::repair::{
@@ -74,8 +74,8 @@ impl Shop {
             .await
             .expect("seller login");
     }
-    async fn owner_approves(&self) {
-        approval::approve_with_owner_pin(&self.pool, self.tokens.as_ref(), self.manager, OWNER_PIN)
+    async fn owner_approves(&self, operation: ApprovalOperation) {
+        approval::approve_with_owner_pin(&self.pool, self.tokens.as_ref(), self.manager, OWNER_PIN, operation)
             .await
             .expect("owner approves");
     }
@@ -189,7 +189,7 @@ async fn historical_tickets_upgrade_with_identical_money() {
     .expect("before snapshot");
     pool.close().await;
 
-    let upgraded = db::open(&path).await.expect("upgrade through 0066");
+    let upgraded = db::open(&path).await.expect("upgrade through 0068 (0067 reserved for the companion branch)");
     let after: Vec<(String, i64, i64, i64, i64, String, String, String)> = sqlx::query_as(
         "SELECT id, estimated_price_minor, final_price_minor, parts_cost_minor,
                 deposit_minor, status, part_name, due_label
@@ -225,7 +225,7 @@ async fn historical_tickets_upgrade_with_identical_money() {
         .fetch_all(&upgraded)
         .await
         .expect("ledger");
-    assert_eq!(ledger, (1..=66).collect::<Vec<i64>>());
+    assert_eq!(ledger, (1..=66).chain([68]).collect::<Vec<i64>>());
 }
 
 #[tokio::test]
@@ -266,7 +266,7 @@ async fn expected_part_costs_nothing_until_confirmed_used() {
     .expect_err("confirm without PIN refused");
     assert_eq!(refused.code(), "OWNER_APPROVAL_REQUIRED");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_PART_LINES_CONFIRM).with_target(&ticket.id)).await;
     let confirmed = repair_service::confirm_repair_part_lines(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -308,7 +308,7 @@ async fn expected_part_costs_nothing_until_confirmed_used() {
         state: "removed".into(),
     }]);
     // Confirming inside delivery needs the owner's PIN, like standalone.
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(&ticket2.id)).await;
     let delivered2 = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), delivery)
         .await
         .expect("deliver with removed line");
@@ -363,7 +363,7 @@ async fn seller_simple_edit_ok_money_edit_needs_owner_pin() {
 
     // With the owner's PIN approval on the seller session, the edit lands
     // and the audit carries old/new plus the approver.
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     let edited = repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -407,7 +407,7 @@ async fn price_increase_above_original_needs_customer_approval() {
         .await
         .expect("create");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     let refused = repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -421,7 +421,7 @@ async fn price_increase_above_original_needs_customer_approval() {
     .expect_err("increase without customer approval refused");
     assert_eq!(refused.code(), "REPAIR_CUSTOMER_APPROVAL_REQUIRED");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     let edited = repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -788,7 +788,7 @@ async fn deposit_edit_records_adjustment_and_closed_ticket_refuses_money() {
         .await
         .expect("create with cash deposit");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     let edited = repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -814,7 +814,7 @@ async fn deposit_edit_records_adjustment_and_closed_ticket_refuses_money() {
     repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), deliver(&ticket.id, 1000_00))
         .await
         .expect("deliver");
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     let refused = repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -932,7 +932,7 @@ async fn part_confirmation_via_delivery_needs_owner_pin() {
     assert_ne!(stored.status, "delivered", "refusal delivered nothing");
     assert_eq!(stored.part_lines[0].state, "expected", "refusal confirmed nothing");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(&ticket.id)).await;
     let delivered = repair_service::deliver_repair(&shop.pool, shop.tokens.as_ref(), delivery)
         .await
         .expect("owner-approved confirmation via delivery");
@@ -965,7 +965,7 @@ async fn deposit_correction_is_dated_in_its_own_period() {
         .await
         .expect("backdate intake");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1060,7 +1060,7 @@ async fn deposit_method_change_is_dated_and_shift_totals_stay_exact() {
     shift_service::open_shift(&shop.pool, shop.tokens.as_ref(), 0)
         .await
         .expect("open shift");
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1153,7 +1153,7 @@ async fn deposit_correction_lands_in_its_own_shift_not_the_intake_shift() {
         .await
         .expect("second shift");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1240,7 +1240,7 @@ async fn imei_edit_is_simple_lock_edit_needs_owner_pin_and_stays_secret() {
     .expect_err("seller lock edit without PIN refused");
     assert_eq!(refused.code(), "OWNER_APPROVAL_REQUIRED");
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     let edited = repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1290,7 +1290,7 @@ async fn imei_edit_is_simple_lock_edit_needs_owner_pin_and_stays_secret() {
     .await
     .expect("clear imei");
     assert_eq!(cleared.imei, None);
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(&ticket.id)).await;
     let cleared = repair_service::update_repair(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1322,7 +1322,7 @@ async fn cancellation_vodafone_deposit_refunded_cash_keeps_wallet_and_leaves_dra
     shift_service::open_shift(&shop.pool, shop.tokens.as_ref(), 1000_00)
         .await
         .expect("open shift");
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     let cancelled = repair_service::cancel_repair_with_refund_destination(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1396,7 +1396,7 @@ async fn cancellation_vodafone_deposit_refunded_to_wallet_leaves_wallet() {
         .expect("create with Vodafone deposit");
     assert_eq!(wallet_balance(&shop, "vf").await - vf_before, 600_00);
 
-    shop.owner_approves().await;
+    shop.owner_approves(ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     let cancelled = repair_service::cancel_repair_with_refund_destination(
         &shop.pool,
         shop.tokens.as_ref(),

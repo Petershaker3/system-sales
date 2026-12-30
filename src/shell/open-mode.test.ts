@@ -24,12 +24,13 @@ test('a shop with an account is not open, and keeps every prompt', () => {
   assert.equal(openModeHint(), '');
 });
 
-test('the open shop is the only state that skips the password', () => {
+test('the open shop sells freely but never skips the owner gate', () => {
   readOpenMode({ needsSetup: false, openMode: true, openDisplayName: 'المالك' });
   assert.equal(openMode.value.active, true);
-  assert.equal(skipsPasswordReauth(), true);
+  assert.equal(skipsPasswordReauth(), false);
   assert.match(openModeHint(), /شغال من غير حساب باسم «المالك»/);
-  assert.match(openModeHint(), /اعمل حساب المالك من الإعدادات/);
+  assert.match(openModeHint(), /البيع شغال عادي/);
+  assert.match(openModeHint(), /العمليات الحساسة/);
   clearOpenMode();
   assert.equal(skipsPasswordReauth(), false, 'clearing must actually clear');
 });

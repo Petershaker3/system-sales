@@ -29,7 +29,8 @@ use crate::domain::catalog::{CatalogError, Disposition, ProductId, ProductStatus
 use crate::domain::costing::CostError;
 use crate::domain::customer::{CustomerError, CustomerLedgerEntry, NewCustomer};
 use crate::domain::identity::{
-    DomainError, Permission, Role, Sensitivity, Session, Timestamp, UserId,
+    approval_kind, ApprovalOperation, DomainError, Permission, Role, Sensitivity, Session,
+    Timestamp, UserId,
 };
 use crate::domain::organisation::CostMethod;
 use crate::domain::sales::{
@@ -700,7 +701,10 @@ pub async fn record_sale_with_line_prices_and_surcharge(
         total_discount_minor,
         appearance.discount_limit_pct_num(),
     ) {
-        let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+        let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::SALE_DISCOUNT).with_amount(total_discount_minor),
+            now,
+        )?;
         approval_service::consume_in_tx(&mut tx, &session, approval).await?
     } else {
         None
@@ -903,7 +907,10 @@ pub async fn cancel_sale(
     session.authorize(Permission::CancelTransaction)?;
     // Cancellation restores inventory value, so it is Sensitive: it spends one
     // owner approval (ADR-017 §3), gated per operation rather than blanket.
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, Timestamp::now())?;
+    let approval = session.require_sensitivity_for(
+        &ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(sale_id),
+        Timestamp::now(),
+    )?;
     let now = Timestamp::now();
     let actor = session.user_id();
 
@@ -2053,7 +2060,10 @@ pub async fn record_sale_return(
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+        &ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(original_sale_id),
+        now,
+    )?;
     let actor = session.user_id();
 
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(map_busy)?;
@@ -2228,7 +2238,10 @@ pub async fn record_sale_exchange_with_extras(
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+        &ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(original_sale_id),
+        now,
+    )?;
     let actor = session.user_id();
 
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(map_busy)?;
@@ -2723,7 +2736,7 @@ pub async fn inspect_sale_for_return(
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
     let can_see_cost = session.authorize(Permission::ViewCostAndProfit).is_ok()
-        || session.role() == crate::domain::identity::Role::Manager;
+        || session.is_manager_account();
 
     let mut conn = pool
         .acquire()
@@ -2909,7 +2922,7 @@ pub async fn list_damaged_stock(
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
     let can_see_cost = session.authorize(Permission::ViewCostAndProfit).is_ok()
-        || session.role() == crate::domain::identity::Role::Manager;
+        || session.is_manager_account();
 
     let mut conn = pool
         .acquire()
@@ -2942,7 +2955,7 @@ pub async fn list_sales_history(
 ) -> Result<Vec<sales_repo::SaleHistoryRow>, SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
-    let is_manager = session.role() == crate::domain::identity::Role::Manager;
+    let is_manager = session.is_manager_account();
     let can_see_cost = session.authorize(Permission::ViewCostAndProfit).is_ok() || is_manager;
     let only_seller = if is_manager {
         None
@@ -2981,9 +2994,7 @@ pub async fn financial_event_totals(
 ) -> Result<sales_repo::FinancialEventTotals, SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
-    if session.role() != crate::domain::identity::Role::Manager {
-        return Err(DomainError::PermissionDenied.into());
-    }
+    session.require_manager_account()?;
     if from_ms >= to_ms_exclusive {
         return Err(SaleServiceError::InvalidReportPeriod);
     }
@@ -2998,9 +3009,7 @@ pub async fn financial_event_details(
 ) -> Result<Vec<sales_repo::FinancialEventDetail>, SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
-    if session.role() != crate::domain::identity::Role::Manager {
-        return Err(DomainError::PermissionDenied.into());
-    }
+    session.require_manager_account()?;
     if from_ms >= to_ms_exclusive {
         return Err(SaleServiceError::InvalidReportPeriod);
     }
@@ -3013,7 +3022,7 @@ pub async fn financial_event_details(
 /// A recorded wallet without evidence is deliberately not treated as proven.
 pub async fn wallet_review_cases(pool: &SqlitePool, tokens: &dyn SecureTokenStore, sale_id: &str) -> Result<Vec<sales_repo::WalletReviewCase>, SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != crate::domain::identity::Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
     sales_repo::wallet_review_cases(&mut conn, sale_id).await.map_err(|_| DomainError::StorageUnavailable.into())
 }
@@ -3025,7 +3034,7 @@ pub async fn review_historical_wallet(
     action: &str, reason: &str, evidence: &str, request_id: &str,
 ) -> Result<(), SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != crate::domain::identity::Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let reason = reason.trim();
     let evidence = evidence.trim();
     let request_id = request_id.trim();
@@ -3057,7 +3066,7 @@ pub async fn review_historical_wallet(
 /// Full immutable review history, available only to the shop owner.
 pub async fn wallet_review_history(pool: &SqlitePool, tokens: &dyn SecureTokenStore, payment_id: &str) -> Result<Vec<sales_repo::WalletReviewEvent>, SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != crate::domain::identity::Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
     sales_repo::wallet_review_history(&mut conn, payment_id).await.map_err(|_| DomainError::StorageUnavailable.into())
 }
@@ -3075,7 +3084,7 @@ pub struct RefundRepairCase {
 /// reversal remains unresolved even when one wallet has been reviewed.
 pub async fn refund_repair_case(pool: &SqlitePool, tokens: &dyn SecureTokenStore, sale_id: &str) -> Result<RefundRepairCase, SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != crate::domain::identity::Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
     let payments = sales_repo::refund_repair_payments(&mut tx, sale_id).await.map_err(|_| DomainError::StorageUnavailable)?;
     let repairs = sales_repo::refund_repair_history(&mut tx, sale_id).await.map_err(|_| DomainError::StorageUnavailable)?;
@@ -3088,7 +3097,7 @@ pub async fn refund_repair_case(pool: &SqlitePool, tokens: &dyn SecureTokenStore
 /// repair and audit ensures a retry or concurrent manager cannot overallocate.
 pub async fn repair_refund_allocation(pool: &SqlitePool, tokens: &dyn SecureTokenStore, reversal: &str, original: &str, amount: i64, reason: &str, evidence: &str, request_id: &str) -> Result<(), SaleServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    if session.role() != crate::domain::identity::Role::Manager { return Err(DomainError::PermissionDenied.into()); }
+    session.require_manager_account()?;
     let reason = reason.trim(); let evidence = evidence.trim(); let request_id = request_id.trim();
     if reversal.trim().is_empty() || original.trim().is_empty() || amount <= 0 || reason.is_empty() || reason.chars().count()>300 || evidence.is_empty() || evidence.chars().count()>1000 || request_id.is_empty() || request_id.chars().count()>120 { return Err(SaleError::RefundSourceUnverifiable.into()); }
     let actor = session.user_id(); let now = Timestamp::now();
