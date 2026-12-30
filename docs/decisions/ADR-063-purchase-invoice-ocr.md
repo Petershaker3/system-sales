@@ -105,3 +105,15 @@ gates are layout-independent: owner review, duplicate supplier
 invoice, DB confirmation before «اتسجل في المخزن». Six synthetic
 merchant layouts are fixtures; the one trained supplier table remains
 supported as a special case.
+
+Review hardening (ChatGPT, 2026-12-31): no line is auto-reviewed
+without a verifying qty×price=total equation — a missing total column
+or value blocks for owner review in every layout, plain lines included.
+A repeated page is detected by its whole row sequence and dropped even
+without serial numbers, while legitimate repeated lines inside one
+page are kept. Unknown extra header columns map by the known columns'
+positions but gate every row; structural doubt (unknown/duplicate
+columns, merged/missing cells, الكمية×عبوة≠إجمالي) caps confidence
+after the value check so an agreeing total cannot wash it away. The
+generic path verifies الكمية×عبوة=إجمالي and derives per-piece cost
+when the price is per pack.

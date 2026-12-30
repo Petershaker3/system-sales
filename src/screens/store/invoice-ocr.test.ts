@@ -58,7 +58,11 @@ test('mixed invoice: Arabic names, English models, both digit sets together', ()
       ['كابل iPhone USB-C مضفر', 15, 9500],
     ],
   );
-  assert.equal(lines.every((l) => l.confidence >= 0.75), true);
+  // Lines with a verifying total pass; the last has no total, so
+  // qty×price is unverified and it stays gated for owner review (P0).
+  assert.equal(lines.slice(0, 3).every((l) => l.confidence >= 0.75 && l.reviewed), true);
+  assert.equal(lines[3]!.reviewed, false);
+  assert.match(ocrReviewProblem(lines), /راجع السطور/);
 });
 
 test('garbage and totals produce no lines', () => {
@@ -226,7 +230,8 @@ test('layout 4 no header, handwritten-style messy lines stay gated, footer captu
     'خصم 50', 'ضريبة 14', 'الإجمالي 1900',
   ].join('\n'));
   assert.equal(doc.lines.length, 3);
-  assert.equal(doc.lines[0]!.confidence >= 0.75, true);
+  // No line totals anywhere: nothing is auto-reviewed (P0).
+  assert.equal(doc.lines[0]!.reviewed, false);
   assert.equal(doc.lines[1]!.reviewed, false);
   assert.equal(doc.lines[2]!.reviewed, false);
   assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
@@ -257,4 +262,86 @@ test('layout 6 Arabic two-space columns, value-only derives gated price', () => 
   assert.equal(doc.lines[0]!.unitCostMinor, 8000);
   assert.equal(doc.lines[0]!.reviewed, false); // derived price needs owner eyes
   assert.equal(doc.lines[1]!.unitCostMinor, 0);
+});
+
+// --- Review fixes: no auto-review without verification (P0/P1) ---
+
+test('generic layout without a total column: never auto-reviewed', () => {
+  const doc = parseInvoiceOcrDocument([
+    'Item | Qty | Unit Price',
+    'USB Cable | 20 | 2.50',
+    'Phone Case | 10 | 4.00',
+  ].join('\n'));
+  assert.equal(doc.lines.length, 2);
+  assert.equal(doc.lines.every((l) => !l.reviewed && l.confidence < 0.75), true);
+  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+  const reviewed = doc.lines.map((l) => ({ ...l, reviewed: true }));
+  assert.equal(ocrReviewProblem(reviewed), '');
+});
+
+test('repeated page without serial numbers does not duplicate stock lines', () => {
+  const page = [
+    'البيان | الكمية | السعر | المبلغ',
+    'كابل شحن | 20 | 45 | 900',
+    'كابل شحن | 20 | 45 | 900', // legitimate repeated line inside the page
+    'سماعة بلوتوث | 5 | 250 | 1250',
+  ].join('\n');
+  const once = parseInvoiceOcrPages([page]);
+  assert.equal(once.lines.length, 3); // repeated line inside page kept
+  const twice = parseInvoiceOcrPages([page, page]);
+  assert.equal(twice.lines.length, 3); // repeated page dropped, no serial needed
+  assert.deepEqual(
+    twice.lines.map((l) => [l.name, l.quantity]),
+    once.lines.map((l) => [l.name, l.quantity]),
+  );
+  // A genuinely different second page still merges.
+  const other = [
+    'البيان | الكمية | السعر | المبلغ',
+    'شاحن سريع | 8 | 180 | 1440',
+  ].join('\n');
+  assert.equal(parseInvoiceOcrPages([page, other]).lines.length, 4);
+});
+
+test('unknown extra columns: known columns map, but every row is gated', () => {
+  const doc = parseInvoiceOcrDocument([
+    'Item | Qty | Mystery | Other | Unit Price | Amount',
+    'USB Cable | 20 | x1 | y2 | 2.50 | 50.00',
+  ].join('\n'));
+  assert.equal(doc.lines.length, 1);
+  assert.deepEqual(
+    [doc.lines[0]!.name, doc.lines[0]!.quantity, doc.lines[0]!.unitCostMinor],
+    ['USB Cable', 20, 250],
+  );
+  // Total agrees, yet the unknown columns keep it unreviewed (P1).
+  assert.equal(doc.lines[0]!.reviewed, false);
+  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+});
+
+test('generic pack equation: qty×pack must equal total qty', () => {
+  const header = 'البيان | الكمية | عبوة | إجمالي الكمية | السعر | القيمة';
+  const good = parseInvoiceOcrDocument([
+    header, 'شاحن حائط | 4 | 5 | 20 | 90 | 1800',
+  ].join('\n'));
+  assert.equal(good.lines[0]!.quantity, 20);
+  assert.equal(good.lines[0]!.reviewed, true);
+  const bad = parseInvoiceOcrDocument([
+    header, 'شاحن حائط | 4 | 5 | 18 | 90 | 1620', // 4×5≠18 though 18×90=1620
+  ].join('\n'));
+  assert.equal(bad.lines[0]!.reviewed, false);
+  assert.match(ocrReviewProblem(bad.lines), /راجع السطور/);
+  // Price per pack: 4 packs × 450 = 1800, per-piece cost derived.
+  const perPack = parseInvoiceOcrDocument([
+    header, 'شاحن حائط | 4 | 5 | 20 | 450 | 1800',
+  ].join('\n'));
+  assert.equal(perPack.lines[0]!.quantity, 20);
+  assert.equal(perPack.lines[0]!.unitCostMinor, 9000);
+  assert.equal(perPack.lines[0]!.reviewed, true);
+});
+
+test('editing a high-confidence line blocks until owner reviews again', () => {
+  const lines = parseInvoiceOcrText('جراب 10 45 450');
+  assert.equal(lines[0]!.reviewed, true);
+  const edited = patchOcrLine(lines, lines[0]!.key, { quantity: 11 });
+  assert.equal(edited[0]!.reviewed, false);
+  assert.match(ocrReviewProblem(edited), /راجع السطور/);
 });

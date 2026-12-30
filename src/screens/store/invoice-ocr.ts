@@ -130,6 +130,10 @@ export function parseInvoiceOcrText(text: string): OcrLine[] {
       } else {
         confidence = Math.max(confidence, 0.95);
       }
+    } else {
+      // No line total: qty×price was never verified against anything, so
+      // the line is never auto-reviewed (review P0) — owner eyes first.
+      confidence = Math.min(confidence, 0.65);
     }
     if (MESSY.test(raw)) confidence = Math.min(confidence, 0.5);
     // Handwritten-style mess: stray symbols inside the name.
@@ -181,7 +185,10 @@ export function matchOcrLines(
 /** Why these OCR lines may not join the invoice yet, or ''. */
 export function ocrReviewProblem(lines: readonly OcrLine[]): string {
   if (lines.length === 0) return 'مفيش سطور مقروءة من الفاتورة.';
-  const low = lines.filter((l) => l.confidence < LOW_CONFIDENCE && !l.reviewed);
+  // Any unreviewed line blocks, not only low-confidence ones: an owner
+  // edit resets `reviewed` while confidence stays high, and that edit
+  // must be re-approved before it can reach stock.
+  const low = lines.filter((l) => !l.reviewed);
   if (low.length > 0) {
     return `راجع السطور المميزة الأول (${low.length}) — القراءة مش متأكدة منها.`;
   }
@@ -342,7 +349,10 @@ function detectHeaderColumns(raw: string): ColumnKind[] | null {
     return kind;
   });
   const known = kinds.filter((k) => k !== 'ignore').length;
-  if (known < 3 || known < cells.length - 1) return null;
+  // Unknown extra columns do not reject the header (that would fall back
+  // to guessing heuristics); the known columns still map by position and
+  // every row is gated for owner review instead (review P1).
+  if (known < 3) return null;
   if (!seen.has('name') || !(seen.has('qty') || seen.has('totalQty'))) return null;
   if (!seen.has('price') && !seen.has('value')) return null;
   return kinds;
@@ -380,10 +390,12 @@ function captureFooter(raw: string, header: InvoiceOcrHeader): InvoiceOcrHeader 
 function genericRowLine(
   cells: string[], kinds: readonly ColumnKind[], raw: string, seq: number,
 ): OcrLine | null {
-  // Extra cells belong to the name (separators inside it); missing trailing
-  // optional cells lower confidence instead of guessing.
+  // Structural doubt is a cap applied AFTER the value check: an agreeing
+  // total must never wash away an unknown column, a guessed cell merge,
+  // or a pack equation that disagrees (review P0/P1).
   let row = [...cells];
   let confidence = 0.82;
+  let gateCap = 1;
   if (row.length > kinds.length) {
     const nameAt = kinds.indexOf('name');
     const extra = row.length - kinds.length;
@@ -392,10 +404,18 @@ function genericRowLine(
       row.slice(nameAt, nameAt + extra + 1).join(' '),
       ...row.slice(nameAt + extra + 1),
     ];
-    confidence = Math.min(confidence, 0.7);
+    gateCap = Math.min(gateCap, 0.7);
   } else if (row.length < kinds.length) {
-    confidence = Math.min(confidence, 0.6);
+    gateCap = Math.min(gateCap, 0.6);
     row = [...row, ...Array<string>(kinds.length - row.length).fill('')];
+  }
+  // Unknown extra columns, or the same kind twice (جملة/قطاعي both read as
+  // price): position mapping of the known columns is still the best read,
+  // but which number the merchant meant is a guess — owner review.
+  const knownKinds = kinds.filter((k) => k !== 'ignore');
+  if (knownKinds.length !== kinds.length
+    || new Set(knownKinds).size !== knownKinds.length) {
+    gateCap = Math.min(gateCap, 0.65);
   }
   const get = (kind: ColumnKind): string => {
     const at = kinds.indexOf(kind);
@@ -403,8 +423,16 @@ function genericRowLine(
   };
   const name = get('name').replace(/\s+/g, ' ').trim();
   if (name === '' || detectHeaderColumns(raw) !== null) return null;
-  const qty = cellInt(get('totalQty')) ?? cellInt(get('qty'));
+  const qtyRaw = cellInt(get('qty'));
+  const totalQty = cellInt(get('totalQty'));
   const pack = cellInt(get('pack'));
+  // Stock quantity: إجمالي when stated, else الكمية×عبوة, else الكمية.
+  const qty = totalQty ?? (qtyRaw === null ? null : qtyRaw * (pack !== null && pack > 1 ? pack : 1));
+  if (qtyRaw !== null && pack !== null && totalQty !== null
+    && qtyRaw * pack !== totalQty) {
+    gateCap = Math.min(gateCap, 0.6); // الكمية×عبوة ≠ إجمالي: human must look
+  }
+  if (pack !== null && pack < 1) gateCap = Math.min(gateCap, 0.6);
   let priceMinor = get('price') === '' ? null : moneyToMinor(get('price'));
   const valueMinor = get('value') === '' ? null : moneyToMinor(get('value'));
   const discountRaw = get('discount');
@@ -416,26 +444,53 @@ function genericRowLine(
   if (qty === null || qty < 1 || qty > 100000) return null;
   if (priceMinor === null && valueMinor !== null && valueMinor % qty === 0) {
     priceMinor = valueMinor / qty; // value-only layout: derive, but gated
-    confidence = Math.min(confidence, 0.65);
+    gateCap = Math.min(gateCap, 0.65);
   } else if (priceMinor === null && valueMinor !== null) {
     priceMinor = 0; // keep the line visible for the owner to price, gated
-    confidence = Math.min(confidence, 0.45);
+    gateCap = Math.min(gateCap, 0.45);
   }
   if (priceMinor === null || priceMinor < 0) return null;
-  const gross = qty * priceMinor;
-  const discountMinor = discountRaw === '' ? null
-    : pctOf(discountRaw, gross) ?? moneyToMinor(discountRaw);
-  const taxMinor = taxRaw === '' ? null
-    : pctOf(taxRaw, gross - (discountMinor ?? 0)) ?? moneyToMinor(taxRaw);
-  if (valueMinor !== null) {
-    const expected = gross - Math.abs(discountMinor ?? 0) + Math.abs(taxMinor ?? 0);
-    const agrees = Math.abs(valueMinor - expected) <= Math.max(qty, 1);
-    // A derived/zero price agreeing with itself proves nothing: keep gate.
-    confidence = !agrees ? 0.45
-      : get('price') === '' ? Math.min(confidence, 0.65)
-      : 0.95;
+  const adjustments = (gross: number) => {
+    const discountMinor = discountRaw === '' ? null
+      : pctOf(discountRaw, gross) ?? moneyToMinor(discountRaw);
+    const taxMinor = taxRaw === '' ? null
+      : pctOf(taxRaw, gross - Math.abs(discountMinor ?? 0)) ?? moneyToMinor(taxRaw);
+    return {
+      discountMinor,
+      taxMinor,
+      expected: gross - Math.abs(discountMinor ?? 0) + Math.abs(taxMinor ?? 0),
+    };
+  };
+  let { discountMinor, taxMinor } = adjustments(qty * priceMinor);
+  if ((discountRaw !== '' && discountMinor === null)
+    || (taxRaw !== '' && taxMinor === null)) {
+    gateCap = Math.min(gateCap, 0.6); // unreadable discount/tax cell
   }
-  if (MESSY.test(raw)) confidence = Math.min(confidence, 0.5);
+  if (valueMinor === null) {
+    // No line total column/value: qty×price verified against nothing,
+    // so never auto-reviewed (review P0).
+    gateCap = Math.min(gateCap, 0.65);
+  } else {
+    const piece = adjustments(qty * priceMinor);
+    const agrees = (expected: number) =>
+      Math.abs(valueMinor - expected) <= Math.max(qty, 1);
+    if (agrees(piece.expected)) {
+      ({ discountMinor, taxMinor } = piece);
+      // A derived/zero price agreeing with itself proves nothing: keep gate.
+      confidence = get('price') === '' ? Math.min(confidence, 0.65) : 0.95;
+    } else if (pack !== null && pack > 1 && qtyRaw !== null
+      && priceMinor % pack === 0
+      && agrees(adjustments(qtyRaw * priceMinor).expected)) {
+      // الكمية × سعر العبوة = القيمة: price is per pack, derive per piece.
+      ({ discountMinor, taxMinor } = adjustments(qtyRaw * priceMinor));
+      priceMinor = priceMinor / pack;
+      confidence = 0.9;
+    } else {
+      confidence = 0.45; // qty×price≠value: a human must look
+    }
+  }
+  if (MESSY.test(raw)) gateCap = Math.min(gateCap, 0.5);
+  confidence = Math.min(confidence, gateCap);
   const barcodeRaw = get('barcode').replace(/\D/g, '');
   return {
     key: `ocr-gen-${seq}-${name}`,
@@ -450,19 +505,35 @@ function genericRowLine(
     rowIndex: cellInt(get('index')),
     unit: get('unit') === '' ? null : get('unit'),
     packQuantity: pack,
-    totalQuantity: cellInt(get('totalQty')),
+    totalQuantity: totalQty,
     lineValueMinor: valueMinor,
     discountMinor: discountMinor === null ? null : Math.abs(discountMinor),
     taxMinor: taxMinor === null ? null : Math.abs(taxMinor),
   };
 }
 
+/**
+ * Page-level duplicate detection (review P0): the same page scanned or
+ * sent twice must not duplicate stock even when rows carry no serial
+ * (م). The fingerprint is the page's whole row sequence, so legitimate
+ * repeated lines inside one page are kept; only a page whose entire
+ * sequence repeats an earlier page is dropped.
+ */
+function pageFingerprint(lines: readonly OcrLine[]): string {
+  return JSON.stringify(lines.map((l) => [
+    l.rowIndex ?? null, l.name, l.barcode, l.quantity, l.unitCostMinor,
+    l.lineValueMinor ?? null, l.discountMinor ?? null, l.taxMinor ?? null,
+  ]));
+}
+
 function parseGenericPages(pages: readonly string[]): InvoiceOcrDocument {
   let header: InvoiceOcrHeader = { ...EMPTY_HEADER };
   const lines: OcrLine[] = [];
   const seenRows = new Set<string>();
+  const seenPages = new Set<string>();
   for (const pageText of pages) {
     header = extractHeader(pageText, header);
+    const pageLines: OcrLine[] = [];
     let kinds: ColumnKind[] | null = null;
     for (const rawLine of pageText.split(/\r?\n/)) {
       const raw = rawLine.trim();
@@ -472,13 +543,15 @@ function parseGenericPages(pages: readonly string[]): InvoiceOcrDocument {
       const footer = captureFooter(raw, header);
       if (footer) { header = footer; continue; }
       if (!kinds) continue;
-      const line = genericRowLine(splitCells(raw), kinds, raw, lines.length);
+      const line = genericRowLine(
+        splitCells(raw), kinds, raw, lines.length + pageLines.length,
+      );
       if (!line) {
         // Wrapped name continuation under a complete row: gated.
-        if (lines.length > 0 && !/\d/.test(normalizeOcrDigits(raw))
+        if (pageLines.length > 0 && !/\d/.test(normalizeOcrDigits(raw))
           && /[A-Za-z\u0600-\u06FF]/.test(raw)) {
-          const last = lines[lines.length - 1]!;
-          lines[lines.length - 1] = {
+          const last = pageLines[pageLines.length - 1]!;
+          pageLines[pageLines.length - 1] = {
             ...last,
             name: `${last.name} ${normalizeOcrDigits(raw)}`.replace(/\s+/g, ' ').trim(),
             confidence: Math.min(last.confidence, 0.7),
@@ -487,6 +560,14 @@ function parseGenericPages(pages: readonly string[]): InvoiceOcrDocument {
         }
         continue;
       }
+      pageLines.push(line);
+    }
+    if (pageLines.length > 0) {
+      const fingerprint = pageFingerprint(pageLines);
+      if (seenPages.has(fingerprint)) continue; // repeated page: no stock twice
+      seenPages.add(fingerprint);
+    }
+    for (const line of pageLines) {
       const identity = `${line.rowIndex}|${line.name}|${line.quantity}|${line.lineValueMinor}`;
       if (line.rowIndex === null || !seenRows.has(identity)) {
         seenRows.add(identity);
@@ -608,7 +689,7 @@ function partsToLine(parts: TableRowParts, raw: string, seq: number): OcrLine | 
   }
   if (parts.wrapped) confidence = Math.min(confidence, 0.7);
   return {
-    key: `ocr-table-${parts.rowIndex ?? seq}-${parts.name}`,
+    key: `ocr-table-${seq}-${parts.rowIndex ?? ''}-${parts.name}`,
     raw,
     name: parts.name,
     barcode: null,
@@ -648,18 +729,29 @@ export function parseInvoiceOcrPages(pages: readonly string[]): InvoiceOcrDocume
     if (pages.some((p) => hasGenericTableHeader(p))) return parseGenericPages(pages);
     let header: InvoiceOcrHeader = { ...EMPTY_HEADER };
     const lines: OcrLine[] = [];
+    const seenPages = new Set<string>();
     for (const pageText of pages) {
       header = extractHeader(pageText, header);
-      lines.push(...parseInvoiceOcrText(pageText));
+      const pageLines = parseInvoiceOcrText(pageText);
+      if (pageLines.length > 0) {
+        const fingerprint = pageFingerprint(pageLines);
+        if (seenPages.has(fingerprint)) continue; // repeated page
+        seenPages.add(fingerprint);
+      }
+      for (const line of pageLines) {
+        lines.push({ ...line, key: `ocr-${lines.length}-${line.name}` });
+      }
     }
     return { header, lines };
   }
   let header: InvoiceOcrHeader = { ...EMPTY_HEADER };
   const lines: OcrLine[] = [];
   const seenRows = new Set<string>();
+  const seenPages = new Set<string>();
 
   for (const pageText of pages) {
     header = extractHeader(pageText, header);
+    const pageLines: OcrLine[] = [];
     let inTable = false;
     let visualOrder = false;
     let pending: { rowIndex: number | null; name: string } | null = null;
@@ -694,27 +786,33 @@ export function parseInvoiceOcrPages(pages: readonly string[]): InvoiceOcrDocume
         pending = null;
       }
       if (parts) {
-        const line = partsToLine(parts, raw, lines.length);
-        if (line) {
-          const identity = `${line.rowIndex}|${line.name}|${line.quantity}|${line.lineValueMinor}`;
-          if (line.rowIndex === null || !seenRows.has(identity)) {
-            seenRows.add(identity);
-            lines.push(line);
-          }
-        }
+        const line = partsToLine(parts, raw, lines.length + pageLines.length);
+        if (line) pageLines.push(line);
         continue;
       }
       // Plain wrapped-name continuation under a complete row.
       if (!raw.includes('|') && /[A-Za-z\u0600-\u06FF]/.test(normalized)
         && !/(رقم|التاريخ|المورد|العميل|صفحة)/.test(normalized)
-        && lines.length > 0) {
-        const last = lines[lines.length - 1]!;
-        lines[lines.length - 1] = {
+        && pageLines.length > 0) {
+        const last = pageLines[pageLines.length - 1]!;
+        pageLines[pageLines.length - 1] = {
           ...last,
           name: `${last.name} ${normalized}`.replace(/\s+/g, ' ').trim(),
           confidence: Math.min(last.confidence, 0.7),
           reviewed: false,
         };
+      }
+    }
+    if (pageLines.length > 0) {
+      const fingerprint = pageFingerprint(pageLines);
+      if (seenPages.has(fingerprint)) continue; // repeated page, serial or not
+      seenPages.add(fingerprint);
+    }
+    for (const line of pageLines) {
+      const identity = `${line.rowIndex}|${line.name}|${line.quantity}|${line.lineValueMinor}`;
+      if (line.rowIndex === null || !seenRows.has(identity)) {
+        seenRows.add(identity);
+        lines.push(line);
       }
     }
   }
