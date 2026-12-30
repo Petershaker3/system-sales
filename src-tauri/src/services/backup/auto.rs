@@ -14,7 +14,9 @@ use crate::domain::backup::policy::{
     partition_retained_backups, validate_saved_backup_id, BackupTriggerKind, SavedBackupEntry,
     MAX_RETAINED_BACKUPS, USB_BACKUPS_SUBDIR, USB_VOLUME_NAME,
 };
-use crate::domain::identity::{DomainError, Permission, Sensitivity, Timestamp};
+use crate::domain::identity::{
+    approval_kind, ApprovalOperation, DomainError, Permission, Timestamp,
+};
 use crate::services::identity::approval as approval_service;
 use crate::services::identity::secure_store::SecureTokenStore;
 use crate::services::identity::session as identity_session;
@@ -562,6 +564,7 @@ pub async fn list_saved_backups_authorized(
 ) -> Result<Vec<SavedBackupEntry>, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
     Ok(list_saved_backups(data_dir))
 }
 
@@ -573,6 +576,7 @@ pub async fn create_auto_backup_now_authorized(
 ) -> Result<SavedBackupEntry, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
     let entry = create_auto_backup(pool, data_dir, BackupTriggerKind::Manual, None).await?;
     Ok(entry)
 }
@@ -585,6 +589,7 @@ pub async fn copy_latest_backup_to_usb_authorized(
 ) -> Result<SavedBackupEntry, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     let usb_dir = detect_usb_backup_dir(data_dir).ok_or(BackupError::UsbNotConnected)?;
 
@@ -612,8 +617,12 @@ pub async fn restore_saved_backup_authorized(
 ) -> Result<RestoreOutcome, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+        &ApprovalOperation::new(approval_kind::BACKUP_RESTORE_SAVED).with_target(backup_id),
+        now,
+    )?;
 
     let clean_id = validate_saved_backup_id(backup_id)?;
     let known_path = known_backup_dirs(data_dir)
@@ -709,6 +718,7 @@ pub async fn backup_location_authorized(
 ) -> Result<BackupLocation, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
     let auto_dir = backups_dir(data_dir);
     let _ = fs::create_dir_all(&auto_dir);
     Ok(BackupLocation {
@@ -729,6 +739,7 @@ pub async fn set_backup_folder_authorized(
 ) -> Result<BackupLocation, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
     let chosen = PathBuf::from(folder.trim());
     if !chosen.is_absolute() || !chosen.is_dir() {
         return Err(BackupError::UnsafePath.into());
@@ -772,6 +783,7 @@ pub async fn open_backup_folder_authorized(
 ) -> Result<bool, BackupServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
     let dir = PathBuf::from(folder.trim());
     if !dir.is_absolute() || !dir.is_dir() {
         return Err(BackupError::UnsafePath.into());

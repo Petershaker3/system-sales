@@ -198,7 +198,7 @@ async function onRejectIntake(draft: CompanionIntakeDraft): Promise<void> {
 async function onUnpairDevice(deviceId: string, name: string): Promise<void> {
   try {
     companion.value = await unpairCompanionDevice(deviceId);
-    toast(`«${name}» اتفصل — لو كلّم الكمبيوتر تاني برقم الربط الحالي هيرجع`, 'info');
+    toast(`«${name}» اتفصل ومفتاحه اتلغى — مش هيرجع غير بمسح باركود ربط جديد`, 'info');
   } catch (err) {
     toast(describeError(err), 'err');
   }
@@ -207,7 +207,7 @@ async function onUnpairDevice(deviceId: string, name: string): Promise<void> {
 async function onRotatePairCode(): Promise<void> {
   try {
     companion.value = await companionRotatePairCode();
-    toast('كود الربط اتغيّر: كل الموبايلات محتاجة تمسح الباركود من جديد', 'ok');
+    toast('باركود الربط اتجدّد: الباركود القديم وقف، والموبايلات المربوطة شغالة زي ما هي', 'ok');
   } catch (err) {
     toast(describeError(err), 'err');
   }
@@ -226,7 +226,7 @@ const salesSnapshot = computed(() =>
 const remoteSnapshot = computed(() =>
   buildRemoteOwnerSnapshot({
     shopName: appearance.shopName || 'موبايل ستور',
-    remoteCode: companion.value?.remoteCode ?? 'RMT-9042',
+    remoteCode: companion.value?.remoteCode ?? '',
     remoteEnabled: Boolean(companion.value?.remoteEnabled),
     salesMinor: salesSnapshot.value.totalMinor,
     invoicesCount: salesSnapshot.value.invoicesCount,
@@ -678,7 +678,10 @@ onUnmounted(() => {
         {{ linkState.detail }}
       </p>
 
-      <div class="qr-box">
+      <p v-if="!isOwner" class="muted" data-companion-owner-only>
+        باركود الربط بيظهر للمالك بس — الموبايل المربوط بيبعت بمفتاحه الخاص.
+      </p>
+      <div v-if="isOwner" class="qr-box">
         <CompanionPairQr
           :payload="companion?.pairPayload ?? ''"
           marker="data-companion-qr"
@@ -695,8 +698,12 @@ onUnmounted(() => {
             عنوان الكمبيوتر:
             <bdi dir="ltr" class="mono" data-companion-host-address>{{ hostIp }}:{{ port }}</bdi>
           </span>
-          <span class="muted" data-companion-payload>
+          <span class="muted payload-line" data-companion-payload>
             <bdi dir="ltr" class="mono">{{ companion?.pairPayload ?? '' }}</bdi>
+          </span>
+          <span class="muted">
+            الباركود ده لمرة واحدة وبيخلص بعد عشر دقايق — الموبايل اللي اتربط بيكمل
+            بمفتاحه الخاص، وفصله من هنا بيوقفه فورًا.
           </span>
           <span class="muted" data-companion-last-link>{{ lastLinkLabel }}</span>
         </div>
@@ -1358,4 +1365,7 @@ onUnmounted(() => {
   background: var(--bg);
   box-shadow: 0 20px 60px rgba(0, 0, 0, 0.45);
 }
+/* The payload embeds the Arabic shop name; isolate the whole line LTR so it
+   reads in wire order instead of splitting around the name. */
+.payload-line { direction: ltr; unicode-bidi: isolate; text-align: left; }
 </style>

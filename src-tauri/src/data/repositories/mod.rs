@@ -5,6 +5,7 @@
 //! expected; adding SQL above this directory is not.
 
 pub mod catalog;
+pub mod companion;
 pub mod customer;
 pub mod identity;
 pub mod inventory;

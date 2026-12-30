@@ -612,7 +612,12 @@ let approvedOnce = false;
  * approval for the open session itself, so nothing here waits for a PIN no account
  * has. Everywhere else the shipped rule stands: one approval, spent once.
  */
-const ownerApprovalHolds = () => approvedOnce || !claimed;
+const ownerApprovalHolds = () => {
+  // No account yet: the first sensitive operation asks for the claim, it
+  // does not approve itself.
+  if (!claimed) fail('OWNER_ACCOUNT_SETUP_REQUIRED');
+  return approvedOnce;
+};
 interface DemoProductImage {
   productId: string;
   file: string;
@@ -1022,7 +1027,14 @@ let demoIntakes: DemoIntakeDraft[] = [];
 let demoOutbox: DemoIntakeDraft[] = [];
 let demoHostAddress = '';
 let demoHostCode = '';
-let demoPairCode = 'PAIR-8787';
+function demoRandomCode(prefix: string): string {
+  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+  const group = () =>
+    Array.from({ length: 4 }, () => alphabet[Math.floor(Math.random() * alphabet.length)]).join('');
+  return `${prefix}-${group()}-${group()}-${group()}`;
+}
+let demoPairCode = demoRandomCode('PAIR');
+let demoRemoteCode = demoRandomCode('RMT');
 let demoBlockedNames: string[] = [];
 let demoRejectedPushes = 0;
 let demoLastLinkAt: number | null = null;
@@ -1064,13 +1076,14 @@ function demoCompanionStatusDto() {
   const shopName = appearance.shopName || 'موبايل ستور';
   const hostIp = '192.168.1.10';
   const port = 8787;
-  const remoteCode = 'RMT-9042';
+  const remoteCode = demoRemoteCode;
   demoMarkLivePhoneTalking();
   return {
     hostIp,
     port,
     pairCode: demoPairCode,
-    pairPayload: `MSHOP-PAIR|v1|${shopName}|${hostIp}:${port}|${demoPairCode}`,
+    pairPayload: `MSHOP-PAIR|v1|${shopName.slice(0, 12)}|${hostIp}:${port}|${demoPairCode}`,
+    pairCodeExpiresAt: now() + 10 * 60 * 1000,
     running: true,
     pairedDevices: demoPairedDevices.map((d) => ({
       ...d,
@@ -2028,6 +2041,7 @@ function requireManager(fresh = false): DemoUser {
   // fresh password would prove — `open_mode::reauthenticate` answers Ok because there
   // is no secret to re-type yet — so the mirror must not demand one either, or every
   // cost read in the demo is a wall the real program does not have.
+  if (fresh && !claimed) fail('OWNER_ACCOUNT_SETUP_REQUIRED');
   if (fresh && claimed && now() >= freshUntil) fail('REAUTHENTICATION_REQUIRED');
   return user;
 }
@@ -2769,7 +2783,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const user = requireUser();
     // `ADR-039`: an open shop has no password to prove, and its session already holds
     // the level this call exists to grant. Rust answers the same way.
-    if (!claimed) return 'reauthenticated';
+    if (!claimed) fail('OWNER_ACCOUNT_SETUP_REQUIRED');
     if (user.password !== str(args, 'password')) fail('INVALID_CREDENTIALS');
     freshUntil = now() + 5 * 60_000;
     return 'reauthenticated';
@@ -5584,6 +5598,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (!category || category.length > 80) fail('EXPENSE_CATEGORY_INVALID');
     const amountMinor = numArg(args, 'amountMinor');
     if (!(amountMinor > 0)) fail('EXPENSE_AMOUNT_INVALID');
+    if (user.role !== 'manager' && amountMinor > 100_000) {
+      if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+      approvedOnce = false;
+    }
     const note = str(args, 'note').trim() || null;
     expenses.push({
       id: newId('exp'),
@@ -5699,6 +5717,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (!(amountMinor > 0)) fail('CASH_MOVEMENT_AMOUNT_INVALID');
     const reason = str(args, 'reason').trim();
     if (!reason || reason.length > 200) fail('CASH_MOVEMENT_REASON_INVALID');
+    if (kind === 'owner_draw' && user.role !== 'manager') {
+      if (!ownerApprovalHolds()) fail('OWNER_APPROVAL_REQUIRED');
+      approvedOnce = false;
+    }
     cashMovements.push({
       id: newId('cm'),
       shiftId: open.id,
@@ -6872,8 +6894,14 @@ const handlers: Record<string, (args: Args) => unknown> = {
     return repairTicketDto(rep, u.role === 'manager');
   },
   companion_overview: () => {
-    requireUser();
-    return demoCompanionStatusDto();
+    const user = requireUser();
+    const dto = demoCompanionStatusDto();
+    // Mirror the real backend: pairing codes/payloads and pending intakes
+    // are owner-only; a seller's payload carries none of them.
+    if (user.role !== 'manager') {
+      return { ...dto, pairCode: '', pairPayload: '', pairCodeExpiresAt: null, remoteCode: '', remotePayload: '', pendingIntakes: [] };
+    }
+    return dto;
   },
   pair_companion_device: (args) => {
     requireManager();
@@ -7156,7 +7184,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   companion_rotate_pair_code: () => {
     requireManager();
-    demoPairCode = `PAIR-9${String(++demoSeq).padStart(3, '0')}`;
+    demoPairCode = demoRandomCode('PAIR');
     return demoCompanionStatusDto();
   },
 };

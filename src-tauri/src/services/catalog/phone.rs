@@ -24,11 +24,14 @@ use crate::domain::catalog::{
 };
 use crate::domain::costing::moving_average::AveragePosition;
 use crate::domain::costing::CostError;
-use crate::domain::identity::{DomainError, Permission, Sensitivity, Timestamp};
+use crate::domain::identity::{
+    approval_kind, ApprovalOperation, DomainError, Permission, Timestamp,
+};
 use crate::domain::money::Piastres;
 use crate::domain::organisation::{CategoryKind, DepartmentId};
 use crate::domain::shift::{
     CashMovementId, CashMovementKind, CashMovementReason, CashMovementRecord,
+    SELLER_CASH_OUT_CAP_MINOR,
 };
 use crate::domain::unit::{
     luhn_check_digit, normalize_imei_digits, used_phone_title, validate_battery_health_pct,
@@ -223,9 +226,12 @@ pub async fn create_used_phone(
     let now_ms = now.as_millis();
     let actor = session.user_id();
 
-    let approval = if input.is_opening_stock {
+    let mut approval = if input.is_opening_stock {
         session.authorize(Permission::ManageInventory)?;
-        session.require_sensitivity(Sensitivity::Sensitive, now)?
+        session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::USED_PHONE_OPENING).with_amount(input.cost_minor),
+            now,
+        )?
     } else {
         if session.authorize(Permission::ManageCatalog).is_err()
             && session.authorize(Permission::ManageInventory).is_err()
@@ -267,6 +273,36 @@ pub async fn create_used_phone(
 
     if input.cost_minor < 0 {
         return Err(CostError::NegativeTotal.into());
+    }
+
+    // Money leaving the drawer for a used phone names who took it, and
+    // above the seller cash-out cap it also spends the owner's PIN approval
+    // bound to the payout amount (security review §9). Identity first: it is
+    // the screen's to fix, and asking for a PIN before it would burn the
+    // approval on a form that cannot save yet.
+    if input.payout_from_drawer && !input.is_opening_stock && input.cost_minor > 0 {
+        let named = seller_name
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|name| !name.is_empty());
+        let reachable = seller_phone
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|phone| !phone.is_empty())
+            || seller_national_id
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|id| !id.is_empty());
+        if !named || !reachable {
+            return Err(UnitError::SellerIdentityRequired.into());
+        }
+        if !session.is_manager_account() && input.cost_minor > SELLER_CASH_OUT_CAP_MINOR {
+            approval = session.require_sensitivity_for(
+                &ApprovalOperation::new(approval_kind::USED_PHONE_PAYOUT)
+                    .with_amount(input.cost_minor),
+                now,
+            )?;
+        }
     }
     // Optional, and `None` stays `None`: the schema distinguishes «no price yet»
     // from a genuine zero, and so must this path.
@@ -586,8 +622,9 @@ pub async fn check_imei(
     raw_imei: &str,
 ) -> Result<ImeiCheckResult, BrandServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
     let mut conn = pool.acquire().await.map_err(storage)?;
-    let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
+    let can_view_cost = session.is_manager_account();
 
     let normalized = normalize_imei_digits(raw_imei);
     let digits_only = !normalized.is_empty() && normalized.bytes().all(|b| b.is_ascii_digit());

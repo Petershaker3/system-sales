@@ -66,6 +66,19 @@ pub async fn set(
     Ok(())
 }
 
+/// Remove one key. Used when legacy companion state has been migrated into
+/// its own tables (`0067`) and the old JSON copy must not be read again.
+pub async fn delete(
+    conn: &mut SqliteConnection,
+    key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM app_settings WHERE key = ?1")
+        .bind(key)
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Build the snapshot from stored rows, applying defaults for absent keys.
 ///
 /// A stored value that does not parse is reported, never silently defaulted:

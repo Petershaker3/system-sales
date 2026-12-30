@@ -20,7 +20,7 @@ use std::sync::Arc;
 use super::PASSWORD;
 use mobile_shop_system_lib::data::db;
 use mobile_shop_system_lib::domain::catalog::{Disposition, DEFAULT_BRANDS};
-use mobile_shop_system_lib::domain::identity::{Role, Sensitivity, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Role, Sensitivity, UserId};
 use mobile_shop_system_lib::domain::organisation::DEFAULT_CATEGORIES;
 use mobile_shop_system_lib::domain::supplier::SupplierName;
 use mobile_shop_system_lib::domain::unit::ReceiptKind;
@@ -89,7 +89,7 @@ async fn product(shop: &Shop, name: &str, sale_price_minor: Option<i64>) -> Stri
     .to_string()
 }
 
-async fn owner_approves(shop: &Shop) {
+async fn owner_approves(shop: &Shop, operation: ApprovalOperation) {
     let current = session::resolve(&shop.pool, shop.tokens.as_ref())
         .await
         .expect("session");
@@ -99,7 +99,7 @@ async fn owner_approves(shop: &Shop) {
             .await
             .expect("set owner PIN");
     }
-    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.owner, OWNER_PIN)
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.owner, OWNER_PIN, operation)
         .await
         .expect("approve with owner PIN");
 }
@@ -390,7 +390,7 @@ async fn paid_must_fit_the_invoice_and_opening_stock_is_not_a_purchase() {
     .expect_err("opening stock names no merchant");
     assert_eq!(opening_merchant.code(), "RECEIPT_OPENING_HAS_SUPPLIER");
 
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE).with_amount(2_400)).await;
     let opening = inventory::receive_document(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -430,7 +430,7 @@ async fn the_owner_edits_quantity_cost_price_and_merchant_with_a_reason() {
         .expect("merchant");
 
     // No reason, no edit.
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(&charger)).await;
     let no_reason = inventory::owner_edit_stock(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -502,7 +502,7 @@ async fn the_owner_edits_quantity_cost_price_and_merchant_with_a_reason() {
     // written (the ledger refuses a zero-quantity row; the audit is its
     // record).
     let movements_before = count(&shop.pool, "SELECT COUNT(*) FROM stock_movements").await;
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(&charger)).await;
     let revalued = inventory::owner_edit_stock(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -523,7 +523,7 @@ async fn the_owner_edits_quantity_cost_price_and_merchant_with_a_reason() {
     );
 
     // Quantity down: cost leaves proportionally through an adjustment.
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(&charger)).await;
     let reduced = inventory::owner_edit_stock(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1134,7 +1134,7 @@ async fn the_owner_edit_is_one_commit_and_a_price_change_needs_the_pin() {
 
     // Quantity + price + a barcode that belongs to the cable: the whole
     // form refuses, and nothing — not the quantity, not the price — moved.
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(&charger)).await;
     let refused = inventory::owner_edit_stock(
         &shop.pool,
         shop.tokens.as_ref(),
@@ -1162,7 +1162,7 @@ async fn the_owner_edit_is_one_commit_and_a_price_change_needs_the_pin() {
     assert_eq!(price, Some(15_000), "price rolled back with the barcode");
 
     // The same edit with a free barcode lands as one commit, name included.
-    owner_approves(&shop).await;
+    owner_approves(&shop, ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(&charger)).await;
     let outcome = inventory::owner_edit_stock(
         &shop.pool,
         shop.tokens.as_ref(),

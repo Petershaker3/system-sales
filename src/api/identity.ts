@@ -18,6 +18,42 @@ export type Role = 'manager' | 'sales';
 
 export type Assurance = 'normal' | 'reauthenticated';
 
+/**
+ * The sensitive operation an owner approval is granted for. The approval is
+ * bound to it in Rust: it cannot spend on a different kind, and where the
+ * service declares them, not on a different target or amount either.
+ * Mirrors `approval_kind` in `domain/identity/sensitivity.rs`.
+ */
+export type ApprovalOperationKind =
+  | 'sale_discount'
+  | 'sale_cancel'
+  | 'sale_return'
+  | 'sale_exchange'
+  | 'stock_opening_receive'
+  | 'stock_count_reconcile'
+  | 'stock_owner_edit'
+  | 'used_phone_opening'
+  | 'used_phone_payout'
+  | 'wallet_opening_edit'
+  | 'backup_restore_saved'
+  | 'owner_draw'
+  | 'drawer_expense'
+  | 'repair_part_disposition'
+  | 'repair_legacy_parts_ack'
+  | 'repair_historical_cost'
+  | 'repair_manual_cancellation_date'
+  | 'repair_status'
+  | 'repair_part_lines_confirm'
+  | 'repair_deliver'
+  | 'repair_update'
+  | 'repair_cancel_refund';
+
+export interface ApprovalOperation {
+  readonly kind: ApprovalOperationKind;
+  readonly target?: string | null;
+  readonly amountMinor?: number | null;
+}
+
 /** Who is operating the shop right now. */
 export interface Session {
   readonly userId: string;
@@ -105,8 +141,20 @@ export function loginWithPin(userId: string, pin: string): Promise<Session> {
  * screen then retries that command once. Nothing comes back: the approval stays
  * in Rust, on the session, where only the operation can spend it.
  */
-export function approveWithOwnerPin(approverId: string, pin: string): Promise<void> {
-  return invoke<void>('approve_with_owner_pin', { approverId, pin });
+export function approveWithOwnerPin(
+  approverId: string,
+  pin: string,
+  operation: ApprovalOperation
+): Promise<void> {
+  return invoke<void>('approve_with_owner_pin', {
+    approverId,
+    pin,
+    operation: {
+      kind: operation.kind,
+      target: operation.target ?? null,
+      amountMinor: operation.amountMinor ?? null,
+    },
+  });
 }
 
 /**

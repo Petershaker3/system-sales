@@ -340,6 +340,12 @@ pub struct ShiftTotals {
     pub net_profit_minor: i64,
 }
 
+/// Seller cash-out cap in piastres (1000 EGP): a drawer expense or used-phone
+/// payout above this needs an owner PIN approval bound to the amount, and an
+/// owner draw always does for a non-manager (security review §9). A constant,
+/// not a setting, because appearance settings are readable before login.
+pub const SELLER_CASH_OUT_CAP_MINOR: i64 = 100_000;
+
 impl ShiftTotals {
     /// Compute expected cash in drawer and gross/net profit from the shift's raw totals.
     #[allow(clippy::too_many_arguments)]
@@ -451,6 +457,55 @@ pub struct ShiftSummary {
     pub totals: ShiftTotals,
     pub expenses: Vec<ExpenseRecord>,
     pub cash_movements: Vec<CashMovementRecord>,
+}
+
+impl ShiftTotals {
+    /// The seller's view of a shift's money: operational sales figures stay,
+    /// the owner's figures go. Cost, service fees, wallet-drawer net, owner
+    /// draw, expected cash and both profits are zeroed in the backend DTO —
+    /// not hidden by the screen — because the payload itself was the leak
+    /// (security review §5). The stored figures and the manager's payload
+    /// are untouched; this only narrows what one response carries.
+    pub fn redact_for_seller(&mut self) {
+        self.sales_cost_minor = 0;
+        self.services_fee_minor = 0;
+        // Service cash in/out together reveal the fee; drawer transfers are
+        // the owner's cash logistics. Both are owner aggregates, zeroed
+        // with the rest (external review P2).
+        self.services_cash_in_minor = 0;
+        self.services_cash_out_minor = 0;
+        self.wallet_drawer_net_minor = 0;
+        self.drawer_transfer_net_minor = 0;
+        self.owner_draw_minor = 0;
+        self.expected_cash_minor = 0;
+        self.gross_profit_minor = 0;
+        self.net_profit_minor = 0;
+    }
+}
+
+impl ShiftRecord {
+    /// Closed-shift financials a seller has no need to read back: what was
+    /// counted, the difference and the closing note. Identity and timing of
+    /// the shift stay, so the seller still sees that a shift closed.
+    pub fn redact_closed_financials(&mut self) {
+        self.expected_cash_minor = None;
+        self.counted_cash = None;
+        self.difference_minor = None;
+        self.close_note = None;
+    }
+}
+
+impl ShiftSummary {
+    /// [`ShiftTotals::redact_for_seller`], plus the owner-draw movements
+    /// themselves: a seller who can read each draw can add them back up.
+    pub fn redact_for_seller(&mut self) {
+        self.totals.redact_for_seller();
+        self.cash_movements
+            .retain(|movement| movement.kind != CashMovementKind::OwnerDraw);
+        if self.shift.status == ShiftStatus::Closed {
+            self.shift.redact_closed_financials();
+        }
+    }
 }
 
 /// Validate a non-negative opening cash balance in piastres.

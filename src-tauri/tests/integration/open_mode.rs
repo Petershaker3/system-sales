@@ -123,39 +123,47 @@ async fn the_open_shop_resolves_its_operator_without_a_token() {
 }
 
 #[tokio::test]
-async fn an_open_shop_reaches_the_screens_that_ask_for_a_fresh_password() {
-    // `ManageSettings` and `ViewCostAndProfit` are gated on re-authentication
-    // (`plan:151`). In an open shop that gate has nothing to check against, so the
-    // settings service must accept the open session — otherwise the owner could not
-    // name the shop or set the shop colour before setting up an account, which is
-    // the opposite of why the open state exists.
+async fn an_open_shop_sells_freely_but_sensitive_screens_ask_for_the_owner_account() {
+    // Routine work needs no account and no password: the till sells. What an
+    // open shop must not do is act as an owner it does not have yet — settings,
+    // users and cost/profit answer with the one-time setup refusal the UI
+    // turns into "create the owner account and PIN", never with an elevation
+    // nobody proved.
     let (pool, tokens) = open_shop().await;
     let operator = session::resolve(&pool, tokens.as_ref())
         .await
         .expect("the open operator");
-    for permission in [Permission::ManageSettings, Permission::ManageUsers] {
-        assert_eq!(operator.authorize(permission), Ok(()));
+    assert_eq!(operator.authorize(Permission::Sell), Ok(()));
+    assert_eq!(operator.authorize(Permission::ManageCatalog), Ok(()));
+    for permission in [
+        Permission::ManageSettings,
+        Permission::ManageUsers,
+        Permission::ViewCostAndProfit,
+    ] {
+        assert_eq!(
+            operator.authorize(permission),
+            Err(DomainError::OwnerAccountSetupRequired),
+            "{permission:?} is owner-only, and there is no owner yet"
+        );
     }
-
-    settings::read_snapshot(&pool, tokens.as_ref())
-        .await
-        .expect("the open shop reads its settings");
-    settings::update(&pool, tokens.as_ref(), "invoice_prefix", "INV-2-")
-        .await
-        .expect("and changes one");
-
-    // Compared as `Option<String>`, not `.as_deref()`: `UserId::as_str` builds a
-    // `String` (the id is a `uuid::Uuid` inside), so there is no borrow to deref to.
-    let attributed: Option<String> = sqlx::query_scalar(
-        "SELECT updated_by FROM app_settings WHERE key = 'invoice_prefix'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("the row the settings service wrote");
     assert_eq!(
-        attributed,
-        Some(operator.user_id().as_str()),
-        "the write is attributed to the open row, so the audit trail stays complete"
+        session::reauthenticate(&pool, tokens.as_ref(), PASSWORD).await,
+        Err(DomainError::OwnerAccountSetupRequired),
+        "no password exists to re-prove, so re-authentication cannot elevate the till"
+    );
+    assert_eq!(
+        settings::read_snapshot(&pool, tokens.as_ref())
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some("OWNER_ACCOUNT_SETUP_REQUIRED")
+    );
+    assert_eq!(
+        settings::update(&pool, tokens.as_ref(), "invoice_prefix", "INV-2-")
+            .await
+            .err()
+            .map(|e| e.code()),
+        Some("OWNER_ACCOUNT_SETUP_REQUIRED")
     );
 }
 
@@ -295,63 +303,33 @@ async fn a_claim_needs_a_real_name_and_a_real_password() {
 }
 
 #[tokio::test]
-async fn an_open_shop_can_still_hire_a_seller_and_stays_open() {
-    // Adding a seller is a manager action, and the open row is a manager: the shop
-    // may staff up before it decides to have an account. This pins that the open
-    // state is defined by its own row and not by "there is exactly one account".
+async fn an_open_shop_cannot_hire_anybody_before_the_owner_claims() {
+    // Hiring is user management. Letting the open till create a seller first
+    // was the fallback hole: that seller signing out (or their session
+    // expiring) landed back on an open manager. The owner claims first, then
+    // hires — and the refused hire writes nothing.
     let (pool, tokens) = open_shop().await;
     let operator = session::resolve(&pool, tokens.as_ref())
         .await
         .expect("the open operator");
 
-    let open_id = operator.user_id();
-    let seller = users::create_user(
-        &pool,
-        &operator,
-        "Youssef",
-        "youssef",
-        Role::Sales,
-        SELLER_PASSWORD,
-    )
-    .await
-    .expect("the open shop creates a seller");
-
-    // The audit row names the open row as the actor. That is the whole reason the
-    // row exists rather than a synthetic id: `audit_events.user_id`, like
-    // `sales.sold_by`, is a foreign key to `users (id)`, and a fabricated operator
-    // would have been refused at the database.
-    let actor: Option<String> =
-        sqlx::query_scalar("SELECT user_id FROM audit_events WHERE event_type = 'user_created'")
-            .fetch_one(&pool)
-            .await
-            .expect("the audit row");
     assert_eq!(
-        actor,
-        Some(open_id.as_str()),
-        "the open row is the actor the trail records"
+        users::create_user(
+            &pool,
+            &operator,
+            "Youssef",
+            "youssef",
+            Role::Sales,
+            SELLER_PASSWORD,
+        )
+        .await
+        .err(),
+        Some(DomainError::OwnerAccountSetupRequired)
     );
-
+    assert_eq!(count(&pool, "SELECT COUNT(*) FROM users").await, 1);
     assert!(
         open_mode::is_open(&pool).await.expect("ask"),
-        "the owner still has no account, so the shop is still open"
-    );
-    // The seller is a claimed account, so they sign in the ordinary way and get
-    // none of the open session's breadth.
-    let signed_in = auth::login(&pool, tokens.as_ref(), seller, SELLER_PASSWORD)
-        .await
-        .expect("the seller signs in");
-    assert_eq!(signed_in.role, Role::Sales);
-    let seller_session = session::resolve(&pool, tokens.as_ref())
-        .await
-        .expect("the seller's session");
-    assert!(
-        !seller_session.is_open_mode(),
-        "the token path wins over the open answer"
-    );
-    assert_eq!(
-        seller_session.authorize(Permission::ManageSettings),
-        Err(DomainError::PermissionDenied),
-        "a seller is still a seller: the role gate answers first, and no open-mode breadth leaks through their session"
+        "the shop is still open, selling, with nobody hired"
     );
 }
 
@@ -432,27 +410,27 @@ async fn the_open_till_is_not_an_account_somebody_can_act_on() {
 
     assert_eq!(
         pin::manager_set_pin(&pool, &operator, open_id, "1111").await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "no PIN for the till, from whoever is standing at it"
     );
     assert_eq!(
         users::change_role(&pool, &operator, open_id, Role::Sales).await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "no demoting the shop's own row out of management"
     );
     assert_eq!(
         users::disable_user(&pool, &operator, open_id).await,
-        Err(DomainError::CannotDisableSelf),
+        Err(DomainError::OwnerAccountSetupRequired),
         "disabling answers with the older rule first: a manager cannot sign out their own device"
     );
     assert_eq!(
         users::enable_user(&pool, &operator, open_id).await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "not even re-enabling"
     );
     assert_eq!(
         users::set_username(&pool, &operator, open_id, "till").await,
-        Err(DomainError::UserNotFound),
+        Err(DomainError::OwnerAccountSetupRequired),
         "and its placeholder login name stays a placeholder"
     );
 
@@ -498,68 +476,83 @@ async fn the_open_till_is_not_an_account_somebody_can_act_on() {
 }
 
 #[tokio::test]
-async fn a_manager_made_while_the_shop_is_open_cannot_take_the_till_down() {
-    // An open till can make a second manager: `create_user` asks only for
-    // `ManageUsers`, and an open session has it. From there that new account used to
-    // have three ways to reach the row the whole shop is standing on — a temporary
-    // password (which is a sign-in as the shop, with a forced change on top of it),
-    // a demotion to Sales, or a disable, and disabling ends open mode on a device
-    // whose real owner has not made their account yet. The guard refuses all three
-    // with `UserNotFound`; the last-manager rule cannot help here, because by then
-    // there are two managers.
-    let (pool, tokens) = open_shop().await;
-    let operator = session::resolve(&pool, tokens.as_ref())
+async fn a_legacy_open_row_beside_a_real_manager_is_dead_weight_not_a_fallback() {
+    // Shops that hired or promoted somebody while open (the old behaviour)
+    // carry a provisional row beside real accounts. That row must never
+    // resolve as an operator again: signing out is signing out, claiming it
+    // is refused while a manager exists, and the manager still cannot act on
+    // the row itself.
+    let (pool, tokens) = fresh().await;
+    let created = bootstrap::create_first_manager(&pool, "Peter", PASSWORD)
         .await
-        .expect("the open operator");
-    let open_id = operator.user_id();
+        .expect("first manager");
+    let legacy_id = "00000000-0000-4000-8000-000000000001";
+    sqlx::query(
+        "INSERT INTO users (id, display_name, role, verifier, failed_attempts, created_at, updated_at, provisional)
+         SELECT ?1, 'المحل', 'manager', verifier, 0, created_at, updated_at, 1 FROM users WHERE id = ?2",
+    )
+    .bind(legacy_id)
+    .bind(created.user_id.as_str())
+    .execute(&pool)
+    .await
+    .expect("plant the legacy open row");
+    sqlx::query(
+        "INSERT INTO user_credentials (user_id, username) VALUES (?1, 'legacy-open')",
+    )
+    .bind(legacy_id)
+    .execute(&pool)
+    .await
+    .expect("its credentials row");
 
-    let rival = users::create_user(&pool, &operator, "Rival", "rival", Role::Manager, PASSWORD)
-        .await
-        .expect("an open till can make a manager");
+    assert!(
+        !open_mode::is_open(&pool).await.expect("ask"),
+        "a real account exists, so the shop is not open whatever row survives"
+    );
     assert_eq!(
-        count(
-            &pool,
-            "SELECT COUNT(*) FROM users WHERE role = 'manager' AND disabled_at IS NULL"
-        )
-        .await,
-        2,
-        "so nothing below is the old guard answering by accident"
+        session::resolve(&pool, tokens.as_ref()).await,
+        Err(DomainError::SessionNotFound),
+        "no session means signed out, never the open manager"
+    );
+    assert_eq!(
+        open_mode::claim_open_account(&pool, tokens.as_ref(), "Someone Else", PASSWORD)
+            .await
+            .err(),
+        Some(DomainError::BootstrapAlreadyCompleted),
+        "the legacy row cannot be claimed into a second owner"
     );
 
-    auth::login(&pool, tokens.as_ref(), rival, PASSWORD)
+    auth::login(&pool, tokens.as_ref(), created.user_id, PASSWORD)
         .await
-        .expect("the new manager signs in");
+        .expect("the manager signs in");
     session::reauthenticate(&pool, tokens.as_ref(), PASSWORD)
         .await
         .expect("and proves the password, so `ManageUsers` opens");
     let manager = session::resolve(&pool, tokens.as_ref())
         .await
-        .expect("the new manager's session");
+        .expect("the manager's session");
+    let legacy = mobile_shop_system_lib::domain::identity::UserId::from_uuid(
+        legacy_id.parse().expect("uuid"),
+    );
+    assert_eq!(
+        users::disable_user(&pool, &manager, legacy).await,
+        Err(DomainError::UserNotFound),
+        "the legacy row cannot be acted on"
+    );
+    assert_eq!(
+        users::change_role(&pool, &manager, legacy, Role::Sales).await,
+        Err(DomainError::UserNotFound)
+    );
+    assert_eq!(
+        password::manager_reset_password(&pool, &manager, legacy, "temporary pass phrase").await,
+        Err(DomainError::UserNotFound),
+        "and no temporary password turns it into somebody's sign-in"
+    );
 
+    auth::logout(&pool, tokens.as_ref()).await.expect("sign out");
     assert_eq!(
-        users::disable_user(&pool, &manager, open_id).await,
-        Err(DomainError::UserNotFound),
-        "the till cannot be disabled out from under the shop"
-    );
-    assert_eq!(
-        users::change_role(&pool, &manager, open_id, Role::Sales).await,
-        Err(DomainError::UserNotFound),
-        "nor demoted out of being the shop's manager"
-    );
-    assert_eq!(
-        password::manager_reset_password(&pool, &manager, open_id, "temporary pass phrase").await,
-        Err(DomainError::UserNotFound),
-        "and no temporary password turns the shop's own row into somebody's sign-in"
-    );
-
-    assert!(
-        open_mode::is_open(&pool).await.expect("read"),
-        "the shop is still open on that row"
-    );
-    assert_eq!(
-        count(&pool, "SELECT COUNT(*) FROM user_credentials WHERE must_change_password = 1").await,
-        0,
-        "and every refusal wrote nothing, not even a forced change"
+        session::resolve(&pool, tokens.as_ref()).await,
+        Err(DomainError::SessionNotFound),
+        "logout is not a promotion to open manager"
     );
 }
 
@@ -579,12 +572,10 @@ async fn the_open_row_is_listed_nowhere_until_it_is_an_account() {
         auth::list_users(&pool).await.expect("read").is_empty(),
         "the picker offers nobody to sign in as"
     );
-    assert!(
-        users::list_managed(&pool, &operator)
-            .await
-            .expect("the open operator reads the list")
-            .is_empty(),
-        "and management has no row to disable"
+    assert_eq!(
+        users::list_managed(&pool, &operator).await.err(),
+        Some(DomainError::OwnerAccountSetupRequired),
+        "and user management itself waits for the owner account"
     );
 
     let open_id = open_mode::open_account(&pool)

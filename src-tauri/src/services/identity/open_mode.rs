@@ -24,14 +24,16 @@
 //! # What an open session is, and is not
 //!
 //! [`session`] hands services a `Session` built from that row instead of from a
-//! token. It is a manager session with `Reauthenticated` assurance, which is the
-//! level [`Permission::ViewCostAndProfit`], [`Permission::ManageSettings`] and
-//! [`Permission::ManageUsers`] ask for — and in an open shop there is nobody to
-//! keep those figures from, because there is no second account and no password to
-//! prove. It is *not* a bypass: every command still runs through
-//! `Session::authorize`, and the moment the account is claimed this function
-//! returns `None` and the device is back under the ordinary rules, with the
-//! lockout, the PIN and the owner approval all live again.
+//! token. It carries the manager *role* so routine selling, catalog and stock
+//! work run without a login — and nothing more: assurance is `Normal`, never
+//! `Reauthenticated`, because no password was proven. Owner-only surfaces
+//! ([`Permission::ViewCostAndProfit`], [`Permission::ManageSettings`],
+//! [`Permission::ManageUsers`], sensitive operations, cash-out above the cap)
+//! refuse with `OwnerAccountSetupRequired`, which the UI turns into the
+//! one-time "create the owner account and PIN" flow; they are never
+//! auto-approved. And once any real account exists this function returns
+//! `None` even if a provisional row survives, so signing out or a session
+//! expiring can never fall back to an open manager.
 
 use sqlx::{SqliteConnection, SqlitePool};
 
@@ -84,6 +86,15 @@ pub async fn ensure_open_account(pool: &SqlitePool) -> Result<Option<OpenAccount
             .await
             .map_err(|_| DomainError::StorageUnavailable)?
         {
+            // A provisional row beside claimed accounts is a leftover, not
+            // an open shop (see `open_account`).
+            if user_repo::count_claimed(&mut conn)
+                .await
+                .map_err(|_| DomainError::StorageUnavailable)?
+                > 0
+            {
+                return Ok(None);
+            }
             return Ok(Some(OpenAccount {
                 id: row.id,
                 display_name: row.display_name,
@@ -186,6 +197,19 @@ pub async fn open_account(pool: &SqlitePool) -> Result<Option<OpenAccount>, Doma
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+    // Once any real account exists the shop is not open any more, even if a
+    // provisional row survives beside it (a seller made before the claim,
+    // under the old rules). Falling back to that row after a sign-out or an
+    // expiry would hand a seller the manager session — the exact leak the
+    // security review named — so the answer here is `None` and the ordinary
+    // sign-in rules are the only way in.
+    if user_repo::count_claimed(&mut conn)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        > 0
+    {
+        return Ok(None);
+    }
     let row = user_repo::find_open(&mut conn)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
@@ -214,11 +238,10 @@ pub async fn is_open(pool: &SqlitePool) -> Result<bool, DomainError> {
 /// is no credential to re-prove, so expiring the session would only interrupt the
 /// sale in progress for no protection at all.
 ///
-/// The session is a manager's, and `Reauthenticated`. What it deliberately does
-/// not widen is the *role*: the open row is a manager because the shop has no
-/// other account, not because running open grants a seller anything. A seller
-/// created before the owner claims their account still signs in with a password,
-/// and still sees only what a seller may see.
+/// The session carries the manager role at `Normal` assurance: routine work
+/// runs, owner-only work asks for the account to be created first. Nobody can
+/// be hired before the claim, and a legacy shop that already has accounts
+/// never resolves this session at all.
 pub async fn session(pool: &SqlitePool) -> Result<Option<Session>, DomainError> {
     let Some(open) = open_account(pool).await? else {
         return Ok(None);
@@ -229,7 +252,7 @@ pub async fn session(pool: &SqlitePool) -> Result<Option<Session>, DomainError> 
         SessionFacts {
             user_id: open.id,
             role: Role::Manager,
-            assurance: Assurance::Reauthenticated,
+            assurance: Assurance::Normal,
             issued_at: now,
             last_seen_at: now,
             absolute_expires_at: now.plus_millis(ABSOLUTE_LIFETIME_MS),
@@ -345,6 +368,25 @@ pub async fn claim_open_account(
         }
     };
     let open = open.ok_or(DomainError::BootstrapAlreadyCompleted)?;
+
+    // A provisional row beside a claimed manager is a leftover from the old
+    // rules, not an unclaimed shop: claiming it unauthenticated would mint a
+    // second manager for whoever stands at the till. (Beside claimed sellers
+    // only, the claim stays open — that legacy shop has no manager at all,
+    // and this is its one way to get one.)
+    {
+        let mut conn = pool
+            .acquire()
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        if user_repo::count_claimed_managers(&mut conn)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+            > 0
+        {
+            return Err(DomainError::BootstrapAlreadyCompleted);
+        }
+    }
 
     let now = Timestamp::now();
     let mut tx = pool

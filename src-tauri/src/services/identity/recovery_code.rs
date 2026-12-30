@@ -20,7 +20,7 @@ use crate::data::repositories::identity::user as user_repo;
 use crate::domain::identity::{
     group_recovery_code, normalize_recovery_code, password_is_acceptable,
     register_failure, register_success, CredentialVerifier, DomainError, LockoutState, Permission,
-    Role, Session, Timestamp, UserId,
+    Session, Timestamp, UserId,
 };
 use crate::services::identity::crypto;
 use crate::services::identity::secure_store::SecureTokenStore;
@@ -38,9 +38,7 @@ fn fresh_code() -> Result<(String, String), DomainError> {
 /// Who may hold a recovery code: a manager — a seller who forgets a password
 /// asks the owner — on a session not waiting for a forced password change.
 fn require_code_holder(session: &Session) -> Result<(), DomainError> {
-    if session.role() != Role::Manager {
-        return Err(DomainError::PermissionDenied);
-    }
+    session.require_manager_account()?;
     if session.must_change_password() {
         return Err(DomainError::PasswordChangeRequired);
     }

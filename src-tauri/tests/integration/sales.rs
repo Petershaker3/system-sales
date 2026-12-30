@@ -7,7 +7,7 @@
 use super::{fresh, PASSWORD};
 use mobile_shop_system_lib::data::db;
 use mobile_shop_system_lib::domain::catalog::Disposition;
-use mobile_shop_system_lib::domain::identity::Sensitivity;
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Sensitivity};
 use mobile_shop_system_lib::domain::sales::WarrantyDate;
 use mobile_shop_system_lib::services::catalog::{product as catalog, CatalogContext};
 use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
@@ -43,7 +43,7 @@ const OWNER_PIN: &str = "2580";
 
 /// The signed-in owner approves the next sensitive operation with the PIN
 /// (ADR-017 §3), setting that PIN first if the shop has none yet.
-async fn owner_approves(pool: &SqlitePool, tokens: &InMemoryTokenStore) {
+async fn owner_approves(pool: &SqlitePool, tokens: &InMemoryTokenStore, operation: ApprovalOperation) {
     let current = session::resolve(pool, tokens).await.expect("session");
     let owner = current.user_id();
     let holders = pin::pin_holders(pool).await.expect("PIN holders");
@@ -52,7 +52,7 @@ async fn owner_approves(pool: &SqlitePool, tokens: &InMemoryTokenStore) {
             .await
             .expect("the owner sets a PIN");
     }
-    approval::approve_with_owner_pin(pool, tokens, owner, OWNER_PIN)
+    approval::approve_with_owner_pin(pool, tokens, owner, OWNER_PIN, operation)
         .await
         .expect("the owner approves");
 }
@@ -166,7 +166,7 @@ async fn cancelling_a_sale_restores_stock_and_links_the_reversal() {
 
     // Cancellation restores inventory value, so it is Sensitive: the owner
     // approves it with the PIN first (ADR-017 §3).
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await;
 
     let reversal = sales_use_cases::cancel_sale(
         &pool,
@@ -230,14 +230,14 @@ async fn cancelling_the_same_sale_twice_is_refused() {
     .await
     .expect("record sale");
 
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await;
     sales_use_cases::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "mistake")
         .await
         .expect("first cancel");
 
     // The first cancellation spent its approval; a fresh one lets the second
     // attempt reach the rule this test is about.
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await;
     let second = sales_use_cases::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "again")
         .await
         .expect_err("a second cancellation must be refused");
@@ -464,7 +464,7 @@ async fn a_cancellation_mirrors_the_warranty_dates_onto_its_reversal_line() {
     .await
     .expect("record");
 
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await;
     let reversal = sales_use_cases::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "mistake")
         .await
         .expect("cancel");
@@ -520,7 +520,7 @@ async fn a_line_sold_under_fifo_before_1_3_is_restored_into_the_average_at_its_o
         .await
         .expect("mark the line as sold under FIFO");
 
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id)).await;
     sales_use_cases::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "legacy")
         .await
         .expect("a line sold under FIFO must stay cancellable");

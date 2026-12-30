@@ -1,69 +1,142 @@
 //! Local Wi-Fi companion service & the shop-LAN HTTP responder
-//! (`ADR-037`, `ADR-042`, Plan item 3.2).
+//! (`ADR-037`, `ADR-042`, `ADR-061`, Plan item 3.2).
 //!
 //! No SQL queries live here; persistence goes through
-//! `data::repositories::settings::app_settings`.
+//! `data::repositories::companion` and `settings::app_settings`.
 //!
-//! The responder runs on a plain thread and holds no database handle on purpose:
-//! a phone must be able to reach the shop computer without ever touching a session,
-//! a token, or a write path. It therefore only *stages* what arrives, and the
-//! desktop moves the stage into `app_settings` the next time somebody reads the
-//! companion screen (`flush_lan_state`). That is also why a phone keeps its own
-//! copy of a capture until the desktop acknowledges it: nothing is durable until
-//! the machine that owns the data says so (`ADR-016` #2).
+//! Security + durability (`0067`, security review 2026-12-30 §§2/3/11):
+//!
+//! * There is **no default pairing or remote code**. Codes are CSPRNG,
+//!   minted on first owner use and saved; the pairing code is single-use
+//!   with a 10-minute window, the remote code rotates after 30 days.
+//! * Pairing never sends the code: the phone proves knowledge of the QR
+//!   code with an HMAC, and the desktop returns a fresh per-device secret
+//!   wrapped (XChaCha20-Poly1305) under a key derived from the code. Only
+//!   the SHA-256 of the device secret is stored on the desktop.
+//! * After pairing the shared code authenticates nothing. Hello/intake
+//!   must carry an HMAC signature (timestamp + nonce + body hash) keyed by
+//!   the device secret; nonces are recorded so a captured request cannot
+//!   be replayed, and unpairing revokes the device row itself — renaming
+//!   the handset does not bypass it.
+//! * A LAN draft is committed to SQLite in a transaction **before** the
+//!   202 acknowledgement, keyed by draft id: a resend is the same draft,
+//!   and the inbox survives a PC restart. Accept/reject read the durable
+//!   store; a client-claimed `product_id` is ignored (barcode or the
+//!   owner's own resolution decides).
+//! * Auth failures are rate-limited per source IP; `ping` names no shop;
+//!   CORS is never `*`; comparisons of proofs/signatures are constant-time.
+//!
+//! Why HMAC and not TLS on the LAN: the desktop has no public name and no
+//! CA-issued certificate, so TLS would mean a self-signed certificate the
+//! Android companion must pin from the QR. That is a bigger, more fragile
+//! trust bootstrap (certificate rotation breaks every paired phone) and it
+//! solves neither code guessing nor replay. HMAC signing gives
+//! authentication, integrity and replay resistance, and the pairing
+//! exchange exposes neither the code nor the device secret to a passive
+//! listener. The residual is confidentiality: a passive listener on the
+//! shop Wi-Fi can read draft contents (costs, IMEIs, photos). That is
+//! documented in `ADR-061` and accepted for the shop LAN; it is not a
+//! reason to keep a shared, guessable code.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream, UdpSocket};
 use std::path::Path;
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use sha2::{Digest, Sha256};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
-use crate::data::repositories::settings::app_settings as repo;
-use crate::domain::catalog::Disposition;
-use crate::domain::catalog::ProductId;
-use crate::domain::identity::{DomainError, Permission, Session, Timestamp};
+use crate::data::repositories::companion as companion_repo;
 use crate::data::repositories::inventory::unit as unit_repo;
+use crate::data::repositories::settings::app_settings as repo;
+use crate::domain::catalog::{Disposition, ProductId};
+use crate::domain::companion::{
+    draft_kind, format_pair_payload, format_remote_payload, is_online, validate_intake_draft,
+    CompanionIntakeDraft, CompanionLinkError, CompanionProbe, CompanionScanItem, CompanionStatus,
+    DraftKind, PairedDevice, COMPANION_BLOCKED_KEY, COMPANION_DEVICE_ID_KEY,
+    COMPANION_DEVICE_SECRET_KEY, COMPANION_DEVICES_KEY, COMPANION_HOST_CODE_KEY,
+    COMPANION_HOST_KEY, COMPANION_INTAKES_KEY, COMPANION_LAST_LINK_KEY, COMPANION_OUTBOX_KEY,
+    COMPANION_PAIR_CODE_EXPIRES_KEY, COMPANION_PAIR_CODE_KEY,
+    COMPANION_REMOTE_CODE_EXPIRES_KEY, COMPANION_REMOTE_CODE_KEY, COMPANION_REMOTE_ENABLED_KEY,
+    COMPANION_SCANS_KEY, DEFAULT_COMPANION_PORT, LAN_REQUEST_TIMEOUT_MS, MAX_INTAKE_QUEUE,
+};
+use crate::domain::identity::{DomainError, Permission, Session, Timestamp};
 use crate::domain::unit::{ReceiptKind, TrackingMode};
 use crate::services::catalog::images as image_use_cases;
 use crate::services::catalog::product::{self as catalog_product, NewProduct};
 use crate::services::catalog::CatalogContext;
-use crate::services::inventory::stock as inventory_stock;
-use crate::services::shift as shift_use_cases;
-use crate::domain::companion::{
-    draft_kind, format_pair_payload, format_remote_payload, is_online, validate_intake_draft,
-    CompanionIntakeDraft, CompanionLinkError, CompanionProbe, CompanionScanItem, DraftKind,
-    CompanionStatus, PairedDevice, COMPANION_BLOCKED_KEY, COMPANION_DEVICES_KEY,
-    COMPANION_HOST_CODE_KEY, COMPANION_HOST_KEY, COMPANION_INTAKES_KEY,
-    COMPANION_LAST_LINK_KEY, COMPANION_OUTBOX_KEY, COMPANION_PAIR_CODE_KEY,
-    COMPANION_REMOTE_CODE_KEY, COMPANION_REMOTE_ENABLED_KEY, COMPANION_SCANS_KEY,
-    DEFAULT_COMPANION_PORT, LAN_REQUEST_TIMEOUT_MS, MAX_INTAKE_QUEUE,
-};
 use crate::services::identity::secure_store::SecureTokenStore;
 use crate::services::identity::session as identity_session;
+use crate::services::inventory::stock as inventory_stock;
+use crate::services::shift as shift_use_cases;
+
+/// How long a pairing QR stays usable. Long enough to walk to the phone,
+/// short enough that a photographed QR is soon worthless; single-use besides.
+pub const PAIR_CODE_TTL_MS: i64 = 10 * 60 * 1000;
+/// Remote follow-up code lifetime before it is re-minted on owner view.
+pub const REMOTE_CODE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// Signed requests must carry a timestamp inside this window (either way,
+/// for phone clocks that drift a little — not a lot).
+pub const SIGNED_REQUEST_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// Auth failures from one IP inside the window before it is locked out.
+const AUTH_FAILURE_LIMIT: usize = 5;
+const AUTH_FAILURE_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// Concurrent LAN connections; a shop has a handful of phones, not a crowd.
+const MAX_LAN_CONNECTIONS: usize = 8;
 
 /// Port the responder actually holds, or `0` while it holds nothing (`ADR-042`).
 static LAN_BOUND_PORT: AtomicU16 = AtomicU16::new(0);
-/// Pushes the responder turned away because the pair code did not match.
+/// Pushes the responder turned away because authentication failed.
 static LAN_REJECTED_PUSHES: AtomicUsize = AtomicUsize::new(0);
-/// `(shop name, pair code)` the desktop publishes for the responder to read.
-static LAN_CREDENTIALS: OnceLock<Mutex<(String, String)>> = OnceLock::new();
-/// Names the shop revoked: they may not register themselves again.
-static LAN_BLOCKED: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
-/// `(device name, model, first heard)` since the last drain.
-static LAN_HELLOS: OnceLock<Mutex<Vec<(String, String, i64)>>> = OnceLock::new();
-/// Drafts accepted off the wire and not persisted yet.
-static LAN_STAGED: OnceLock<Mutex<Vec<CompanionIntakeDraft>>> = OnceLock::new();
+static LAN_ACTIVE_CONNECTIONS: AtomicUsize = AtomicUsize::new(0);
+/// Per-IP auth failure stamps (epoch ms) for rate limiting. In memory on
+/// purpose: a restart clearing a lockout is acceptable, a lockout table an
+/// attacker can grow without bound is not — the map is pruned and capped.
+static LAN_AUTH_FAILURES: OnceLock<Mutex<HashMap<String, Vec<i64>>>> = OnceLock::new();
 
-/// Take a companion static without ever panicking on a poisoned mutex: a lost
-/// phone connection must not be able to take the desktop's UI down with it.
-fn lan<T: Default>(slot: &OnceLock<Mutex<T>>) -> MutexGuard<'_, T> {
-    slot.get_or_init(|| Mutex::new(T::default()))
+fn auth_failures() -> MutexGuard<'static, HashMap<String, Vec<i64>>> {
+    LAN_AUTH_FAILURES
+        .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Timestamp inside the signed-request window, overflow-proof: a hostile
+/// `i64::MIN`/`MAX` stamp must be refused, not wrap (release) or panic
+/// (debug) in the subtraction (external review P2).
+fn timestamp_within_window(now_ms: i64, timestamp_ms: i64) -> bool {
+    (now_ms as i128 - timestamp_ms as i128).abs() <= SIGNED_REQUEST_WINDOW_MS as i128
+}
+
+fn rate_limited(peer_ip: &str, now_ms: i64) -> bool {
+    let mut guard = auth_failures();
+    let stamps = guard.entry(peer_ip.to_string()).or_default();
+    stamps.retain(|at| now_ms - at < AUTH_FAILURE_WINDOW_MS);
+    stamps.len() >= AUTH_FAILURE_LIMIT
+}
+
+fn note_auth_failure(peer_ip: &str, now_ms: i64) {
+    LAN_REJECTED_PUSHES.fetch_add(1, Ordering::Relaxed);
+    let mut guard = auth_failures();
+    if guard.len() > 512 {
+        guard.retain(|_, stamps| {
+            stamps.retain(|at| now_ms - at < AUTH_FAILURE_WINDOW_MS);
+            !stamps.is_empty()
+        });
+    }
+    let stamps = guard.entry(peer_ip.to_string()).or_default();
+    stamps.retain(|at| now_ms - at < AUTH_FAILURE_WINDOW_MS);
+    stamps.push(now_ms);
+}
+
+fn note_auth_success(peer_ip: &str) {
+    auth_failures().remove(peer_ip);
 }
 
 /// True only while the responder really holds the port (`ADR-042`).
@@ -71,69 +144,9 @@ pub fn lan_server_running() -> bool {
     LAN_BOUND_PORT.load(Ordering::SeqCst) != 0
 }
 
-/// Publish what the responder needs in order to recognise this shop (`ADR-042`).
-///
-/// Reading the status is what refreshes this, so the responder never validates a
-/// pair code the shop has already rotated.
-pub fn set_lan_credentials(shop_name: &str, pair_code: &str) {
-    let mut guard = lan(&LAN_CREDENTIALS);
-    *guard = (shop_name.to_string(), pair_code.to_string());
-}
-
-/// The `(shop name, pair code)` the responder is accepting right now.
-pub fn lan_credentials() -> (String, String) {
-    lan(&LAN_CREDENTIALS).clone()
-}
-
-/// Snapshot of what the responder may use, read from the process globals.
-fn lan_state() -> LanState {
-    let (shop, pair_code) = lan(&LAN_CREDENTIALS).clone();
-    LanState {
-        shop,
-        pair_code,
-        blocked: lan(&LAN_BLOCKED).clone(),
-        port: LAN_BOUND_PORT.load(Ordering::SeqCst),
-        staged: lan(&LAN_STAGED).len(),
-    }
-}
-
-/// Hand the desktop what the wire produced (`ADR-042`).
-///
-/// The responder's thread calls this; so does any caller that drives the routing
-/// without opening a socket.
-pub fn stage_lan_effect(effect: LanEffect) {
-    match effect {
-        LanEffect::Hello { name, model } => {
-            let now_ms = Timestamp::now().as_millis();
-            lan(&LAN_HELLOS).push((name, model, now_ms));
-        }
-        LanEffect::Intake(draft) => lan(&LAN_STAGED).push(draft),
-    }
-}
-
-/// Pushes the responder refused for a wrong pair code since the process started.
+/// Pushes the responder refused for failed authentication since start.
 pub fn lan_rejected_pushes() -> usize {
     LAN_REJECTED_PUSHES.load(Ordering::Relaxed)
-}
-
-fn note_blocked_device(name: &str) {
-    let clean = name.trim();
-    if clean.is_empty() {
-        return;
-    }
-    let mut guard = lan(&LAN_BLOCKED);
-    if !guard.iter().any(|n| n == clean) {
-        guard.push(clean.to_string());
-    }
-}
-
-fn is_blocked_device(name: &str) -> bool {
-    let clean = name.trim();
-    !clean.is_empty() && lan(&LAN_BLOCKED).iter().any(|n| n.trim() == clean)
-}
-
-fn set_blocked_devices(names: Vec<String>) {
-    *lan(&LAN_BLOCKED) = names;
 }
 
 /// Detect the computer's local Wi-Fi / LAN IPv4 address without sending any packets.
@@ -151,46 +164,214 @@ pub fn detect_local_lan_ip() -> String {
     "127.0.0.1".to_string()
 }
 
-/// Everything the responder is allowed to know: no database handle, no session,
-/// no token (`ADR-042`).
-///
-/// It is passed in rather than read from globals so that the routing below is a
-/// plain function: a test can hold a shop of its own, and two tests cannot reach
-/// into each other's queue.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct LanState {
-    pub shop: String,
-    pub pair_code: String,
-    /// Names the shop revoked; they may not register themselves again.
-    pub blocked: Vec<String>,
-    pub port: u16,
-    /// Drafts already waiting to be taken by the desktop.
-    pub staged: usize,
+// ---------------------------------------------------------------------------
+// Codes, secrets and signatures (`0067`)
+// ---------------------------------------------------------------------------
+
+fn random_bytes<const N: usize>() -> Result<[u8; N], DomainError> {
+    let mut out = [0u8; N];
+    getrandom::fill(&mut out).map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(out)
 }
 
-impl LanState {
-    fn accepts(&self, pair_code: &str) -> bool {
-        !self.pair_code.is_empty() && pair_code == self.pair_code
+fn hex_encode(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        out.push(char::from_digit(u32::from(byte >> 4), 16).expect("nibble is < 16"));
+        out.push(char::from_digit(u32::from(byte & 0x0f), 16).expect("nibble is < 16"));
     }
+    out
+}
 
-    fn is_blocked(&self, name: &str) -> bool {
-        let clean = name.trim();
-        !clean.is_empty() && self.blocked.iter().any(|n| n.trim() == clean)
+fn hex_decode(raw: &str) -> Option<Vec<u8>> {
+    let raw = raw.trim();
+    if raw.len() % 2 != 0 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(raw.len() / 2);
+    let bytes = raw.as_bytes();
+    for pair in bytes.chunks_exact(2) {
+        let hi = char::from(pair[0]).to_digit(16)?;
+        let lo = char::from(pair[1]).to_digit(16)?;
+        out.push(((hi << 4) | lo) as u8);
+    }
+    Some(out)
+}
+
+/// A fresh CSPRNG code: 12 symbols from a 32-symbol unambiguous alphabet
+/// (~60 bits), grouped for reading aloud. Never derived from a UUID —
+/// UUIDv7 is time-ordered and guessable in exactly the way a code must not be.
+fn generate_code(prefix: &str) -> Result<String, DomainError> {
+    const ALPHABET: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+    let bytes = random_bytes::<12>()?;
+    let symbols: Vec<char> = bytes
+        .iter()
+        .map(|byte| ALPHABET[usize::from(byte & 31)] as char)
+        .collect();
+    Ok(format!(
+        "{prefix}-{}-{}-{}",
+        symbols[0..4].iter().collect::<String>(),
+        symbols[4..8].iter().collect::<String>(),
+        symbols[8..12].iter().collect::<String>()
+    ))
+}
+
+/// The codes that used to ship as defaults. They are refused even if an old
+/// database still stores one: a known code is not a credential.
+fn is_legacy_default_code(code: &str) -> bool {
+    matches!(code.trim(), "PAIR-8787" | "RMT-9042")
+}
+
+/// A fresh per-device secret: 32 CSPRNG bytes, hex. Issued once at pairing,
+/// stored by the phone, and stored on the desktop only as its SHA-256.
+fn generate_device_secret() -> Result<String, DomainError> {
+    Ok(hex_encode(&random_bytes::<32>()?))
+}
+
+fn generate_nonce() -> String {
+    match random_bytes::<16>() {
+        Ok(bytes) => hex_encode(&bytes),
+        // A nonce need only be unique; the timestamp beside it is signed too.
+        Err(_) => Uuid::now_v7().simple().to_string(),
     }
 }
 
-/// What a request asked the desktop to remember (`ADR-042`).
-///
-/// Returned rather than stored: the routing decision and the process-global queue
-/// are two different jobs, and only the second one may block.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum LanEffect {
-    /// A handset introduced itself, so the shop's list of phones is built from
-    /// this exchange and from nothing else.
-    Hello { name: String, model: String },
-    /// A capture arrived and has to be persisted by the desktop.
-    Intake(CompanionIntakeDraft),
+/// The stored form of a device secret, and also the HMAC key both sides
+/// derive: the phone from the secret it holds, the desktop from the hash it
+/// stored. The raw secret is never stored on the desktop and never crosses
+/// the wire after pairing.
+fn device_signing_key(secret_hex: &str) -> Option<[u8; 32]> {
+    let secret = hex_decode(secret_hex)?;
+    Some(Sha256::digest(&secret).into())
 }
+
+fn hmac_sha256(key: &[u8; 32], message: &[u8]) -> [u8; 32] {
+    const BLOCK: usize = 64;
+    let mut inner_pad = [0x36u8; BLOCK];
+    let mut outer_pad = [0x5cu8; BLOCK];
+    for (index, byte) in key.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(message);
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_hash);
+    outer.finalize().into()
+}
+
+/// Constant-time equality for proofs and signatures.
+fn ct_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn signing_payload(method: &str, path: &str, timestamp_ms: i64, nonce: &str, body: &str) -> String {
+    format!(
+        "{method}\n{path}\n{timestamp_ms}\n{nonce}\n{}",
+        hex_encode(&Sha256::digest(body.as_bytes()))
+    )
+}
+
+fn signature_for(
+    key: &[u8; 32],
+    method: &str,
+    path: &str,
+    timestamp_ms: i64,
+    nonce: &str,
+    body: &str,
+) -> String {
+    hex_encode(&hmac_sha256(
+        key,
+        signing_payload(method, path, timestamp_ms, nonce, body).as_bytes(),
+    ))
+}
+
+/// Sign one LAN request the way the phone client does. Public so integration
+/// tests drive the real scheme instead of a copy of it.
+pub fn sign_lan_request(secret_hex: &str, request: &mut LanRequest, timestamp_ms: i64, nonce: &str) {
+    request.timestamp_ms = timestamp_ms;
+    request.nonce = nonce.to_string();
+    request.signature = device_signing_key(secret_hex)
+        .map(|key| {
+            signature_for(
+                &key,
+                &request.method,
+                &request.path,
+                timestamp_ms,
+                nonce,
+                &request.body,
+            )
+        })
+        .unwrap_or_default();
+}
+
+/// Proof of the pairing code, without sending the code: HMAC keyed by
+/// SHA-256(code) over the introduction. A passive listener learns neither
+/// the code nor anything reusable — the nonce is consumed on success.
+pub fn pairing_proof(code: &str, name: &str, model: &str, timestamp_ms: i64, nonce: &str) -> String {
+    let key: [u8; 32] = Sha256::digest(code.trim().as_bytes()).into();
+    hex_encode(&hmac_sha256(
+        &key,
+        format!("pair\n{}\n{}\n{timestamp_ms}\n{nonce}", name.trim(), model.trim()).as_bytes(),
+    ))
+}
+
+/// Wrap the fresh device secret under a key only a reader of the QR code can
+/// derive. Returns `(nonce_hex, wrapped_hex)`.
+fn wrap_device_secret(code: &str, secret_hex: &str) -> Result<(String, String), DomainError> {
+    let mut material = b"mshop-pair-wrap\0".to_vec();
+    material.extend_from_slice(code.trim().as_bytes());
+    let key: [u8; 32] = Sha256::digest(&material).into();
+    let cipher =
+        XChaCha20Poly1305::new_from_slice(&key).map_err(|_| DomainError::StorageUnavailable)?;
+    let nonce = random_bytes::<24>()?;
+    let xnonce =
+        XNonce::try_from(&nonce[..]).map_err(|_| DomainError::StorageUnavailable)?;
+    let wrapped = cipher
+        .encrypt(
+            &xnonce,
+            Payload {
+                msg: secret_hex.as_bytes(),
+                aad: b"mshop-device-secret",
+            },
+        )
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok((hex_encode(&nonce), hex_encode(&wrapped)))
+}
+
+pub fn unwrap_device_secret(code: &str, nonce_hex: &str, wrapped_hex: &str) -> Option<String> {
+    let mut material = b"mshop-pair-wrap\0".to_vec();
+    material.extend_from_slice(code.trim().as_bytes());
+    let key: [u8; 32] = Sha256::digest(&material).into();
+    let cipher = XChaCha20Poly1305::new_from_slice(&key).ok()?;
+    let nonce = hex_decode(nonce_hex)?;
+    let wrapped = hex_decode(wrapped_hex)?;
+    let xnonce = XNonce::try_from(&nonce[..]).ok()?;
+    let plain = cipher
+        .decrypt(
+            &xnonce,
+            Payload {
+                msg: &wrapped,
+                aad: b"mshop-device-secret",
+            },
+        )
+        .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+// ---------------------------------------------------------------------------
+// The LAN responder
+// ---------------------------------------------------------------------------
 
 /// One request handed to the responder, with the headers already read off it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -200,6 +381,17 @@ pub struct LanRequest {
     pub body: String,
     /// Set when the caller sent more bytes than `MAX_INTAKE_BODY_BYTES`.
     pub oversized: bool,
+    /// Source IP, for rate limiting. Set by the socket loop, never trusted
+    /// from a header.
+    pub peer_ip: String,
+    /// `Origin` header, for the CORS allow-list. The Rust phone client sends
+    /// none; a browser origin is echoed only when it is the app's own.
+    pub origin: String,
+    /// Paired-device credential headers (`0067`).
+    pub device_id: String,
+    pub timestamp_ms: i64,
+    pub nonce: String,
+    pub signature: String,
 }
 
 /// The responder's whole answer: a status, a content type, and a bounded body.
@@ -208,6 +400,9 @@ pub struct LanResponse {
     pub status: u16,
     pub content_type: &'static str,
     pub body: String,
+    /// The one origin allowed to read this answer, when the request carried
+    /// an allow-listed `Origin`. Never `*`.
+    pub cors_origin: Option<String>,
 }
 
 impl LanResponse {
@@ -216,14 +411,19 @@ impl LanResponse {
             status,
             content_type: "application/json; charset=utf-8",
             body: body.into(),
+            cors_origin: None,
         }
     }
 
-    /// The wire form. CORS belongs here: a phone dials this server from a WebView
-    /// origin, and without these headers its own browser refuses the POST.
     pub fn to_http(&self) -> String {
+        let cors = match &self.cors_origin {
+            Some(origin) => format!(
+                "Access-Control-Allow-Origin: {origin}\r\nVary: Origin\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type, X-Companion-Device, X-Companion-Timestamp, X-Companion-Nonce, X-Companion-Signature\r\n"
+            ),
+            None => String::new(),
+        };
         format!(
-            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            "HTTP/1.1 {} {}\r\nContent-Type: {}\r\n{cors}Content-Length: {}\r\nConnection: close\r\n\r\n{}",
             self.status,
             lan_reason(self.status),
             self.content_type,
@@ -242,6 +442,7 @@ fn lan_reason(status: u16) -> &'static str {
         401 => "Unauthorized",
         403 => "Forbidden",
         413 => "Content Too Large",
+        429 => "Too Many Requests",
         503 => "Service Unavailable",
         _ => "OK",
     }
@@ -251,124 +452,390 @@ fn json_str(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".to_string())
 }
 
-/// The page a person sees when they open the address in a browser by hand.
-const LAN_STUB_HTML: &str = "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>مساعد المحل</title></head><body style=\"font-family:system-ui;padding:24px;line-height:1.7\"><h1>ده كمبيوتر المتجر على شبكة Wi-Fi</h1><p>الخدمة مستنية على البورت {port}. مفيش قاعدة بيانات هنا، ومفيش صفحة ربط — الكمبيوتر بيعرض باركود الربط جوه التطبيق، والموبايل هو اللي بيفتح الكاميرا.</p><p>لو بتفتح العنوان ده بالمتصفح فده تشخيص بس: الربط بيتم من جوه التطبيق.</p></body></html>";
+fn lan_error(status: u16, error: &str) -> LanResponse {
+    LanResponse::json(
+        status,
+        format!("{{\"ok\":false,\"error\":{}}}", json_str(error)),
+    )
+}
 
-/// Answer one LAN request and say what it should remember (`ADR-042`).
-///
-/// Four routes and nothing else: `ping` to prove the wire, `hello` to register a
-/// phone, `intake` to hand a capture over, and `OPTIONS` because a WebView asks
-/// first. No route reads or writes the shop's data, so there is no session and no
-/// permission to check here — the pair code is the only thing a stranger on the
-/// Wi-Fi would need, and the desktop is the one that decides what to apply.
-pub fn handle_lan_request(req: &LanRequest, state: &LanState) -> (LanResponse, Option<LanEffect>) {
-    let path = req.path.split('?').next().unwrap_or("/").to_string();
-    let shop_json = serde_json::to_string(&state.shop).unwrap_or_else(|_| "\"\"".to_string());
-    let port = state.port;
-    if req.oversized {
-        return (
-            LanResponse::json(413, "{\"ok\":false,\"error\":\"body too large\"}"),
-            None,
-        );
+/// A storage failure on the LAN surface: answered generically (the phone
+/// learns nothing about the database), logged locally with the real cause.
+fn lan_storage_error<E: std::fmt::Display>(error: E) -> LanResponse {
+    eprintln!("companion LAN storage unavailable: {error}");
+    lan_error(503, "storage unavailable")
+}
+
+/// Origins allowed to read LAN answers: the app's own WebView origins and
+/// loopback development origins. Everything else gets no CORS header, so a
+/// random web page on the shop Wi-Fi cannot read the responder.
+fn allowed_cors_origin(origin: &str) -> Option<String> {
+    let origin = origin.trim();
+    if matches!(
+        origin,
+        "http://tauri.localhost" | "https://tauri.localhost" | "tauri://localhost"
+    ) {
+        return Some(origin.to_string());
     }
-    let answer = |status: u16, body: &str| -> (LanResponse, Option<LanEffect>) {
-        (LanResponse::json(status, body.to_string()), None)
+    for prefix in ["http://localhost:", "http://127.0.0.1:"] {
+        if let Some(port) = origin.strip_prefix(prefix) {
+            if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) {
+                return Some(origin.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// The page a person sees when they open the address in a browser by hand.
+/// It names no shop and no port: diagnostics, not an advertisement.
+const LAN_STUB_HTML: &str = "<!doctype html><html lang=\"ar\" dir=\"rtl\"><head><meta charset=\"utf-8\"><title>مساعد المحل</title></head><body style=\"font-family:system-ui;padding:24px;line-height:1.7\"><h1>ده كمبيوتر المتجر على شبكة Wi-Fi</h1><p>مفيش صفحة ربط هنا — الكمبيوتر بيعرض باركود الربط جوه التطبيق، والموبايل هو اللي بيفتح الكاميرا.</p><p>لو بتفتح العنوان ده بالمتصفح فده تشخيص بس: الربط بيتم من جوه التطبيق.</p></body></html>";
+
+/// Verify a signed request against the stored device row, inside the
+/// caller's transaction: device exists, not revoked, has a secret, timestamp
+/// inside the window, signature matches (constant-time), nonce unseen.
+/// On success the nonce is recorded in the same transaction as whatever the
+/// request goes on to do, so the two commit or fail together.
+async fn authenticate_device(
+    tx: &mut sqlx::SqliteConnection,
+    req: &LanRequest,
+    now_ms: i64,
+) -> Result<companion_repo::DeviceRow, LanResponse> {
+    let refused = || lan_error(401, "bad device credential");
+    if req.device_id.trim().is_empty()
+        || req.nonce.trim().is_empty()
+        || req.signature.trim().is_empty()
+        || !timestamp_within_window(now_ms, req.timestamp_ms)
+    {
+        return Err(refused());
+    }
+    let device = companion_repo::get_device(tx, req.device_id.trim())
+        .await
+        .map_err(lan_storage_error)?
+        .ok_or_else(refused)?;
+    if device.revoked_at.is_some() {
+        return Err(lan_error(403, "this phone was unpaired"));
+    }
+    let Some(secret_hash) = device.secret_hash.as_deref() else {
+        // A legacy name-only record: known, but it holds no credential and
+        // must scan a fresh pairing QR before it can push again.
+        return Err(lan_error(403, "this phone must pair again"));
     };
+    let Some(key) = hex_decode(secret_hash).and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    else {
+        return Err(refused());
+    };
+    let expected = signature_for(
+        &key,
+        &req.method,
+        &req.path,
+        req.timestamp_ms,
+        &req.nonce,
+        &req.body,
+    );
+    if !ct_eq(expected.as_bytes(), req.signature.trim().as_bytes()) {
+        return Err(refused());
+    }
+    let fresh = companion_repo::record_nonce_if_absent(tx, &device.id, &req.nonce, now_ms)
+        .await
+        .map_err(lan_storage_error)?;
+    if !fresh {
+        return Err(lan_error(401, "replayed request"));
+    }
+    let _ = companion_repo::prune_nonces(tx, now_ms - SIGNED_REQUEST_WINDOW_MS * 2).await;
+    Ok(device)
+}
+
+/// Answer one LAN request against the shop database.
+///
+/// Four routes and nothing else: `ping` (no shop name, no port), `hello`
+/// (pairing proof → per-device secret, or a signed hello from a paired
+/// phone), `intake` (signed; committed to SQLite before the 202), and
+/// `OPTIONS` for the app's own WebView origin. The shared pairing code
+/// authenticates nothing here by itself: it only opens the one pairing
+/// exchange, by proof, inside its expiry window.
+pub async fn handle_lan_request(pool: &SqlitePool, req: &LanRequest) -> LanResponse {
+    let now_ms = Timestamp::now().as_millis();
+    let mut response = handle_lan_request_at(pool, req, now_ms).await;
+    response.cors_origin = allowed_cors_origin(&req.origin);
+    response
+}
+
+/// The same, with the clock stated: rate limiting, expiry and replay windows
+/// are provable in tests without waiting for real time to pass.
+pub async fn handle_lan_request_at(
+    pool: &SqlitePool,
+    req: &LanRequest,
+    now_ms: i64,
+) -> LanResponse {
+    let path = req.path.split('?').next().unwrap_or("/").to_string();
+    if req.oversized {
+        return lan_error(413, "body too large");
+    }
     match (req.method.as_str(), path.as_str()) {
-        ("OPTIONS", _) => (LanResponse::json(204, String::new()), None),
-        ("GET", "/api/companion/ping") => (
-            LanResponse::json(
-                200,
-                format!(
-                    "{{\"ok\":true,\"service\":\"mobile-shop-companion\",\"shop\":{shop_json},\"port\":{port},\"stateless\":true}}",
-                ),
-            ),
-            None,
+        ("OPTIONS", _) => LanResponse::json(204, String::new()),
+        ("GET", "/api/companion/ping") => LanResponse::json(
+            200,
+            "{\"ok\":true,\"service\":\"companion\"}",
         ),
-        ("POST", "/api/companion/hello") => {
-            #[derive(serde::Deserialize, Default)]
-            #[serde(rename_all = "camelCase", default)]
-            struct Hello {
-                pair_code: String,
-                name: String,
-                model: String,
-            }
-            let Ok(hello) = serde_json::from_str::<Hello>(&req.body) else {
-                return answer(400, "{\"ok\":false,\"error\":\"bad json\"}");
-            };
-            if !state.accepts(&hello.pair_code) {
-                return answer(401, "{\"ok\":false,\"error\":\"bad pair code\"}");
-            }
-            let name = hello.name.trim().to_string();
-            if name.is_empty() {
-                return answer(400, "{\"ok\":false,\"error\":\"no device name\"}");
-            }
-            if state.is_blocked(&name) {
-                return answer(403, "{\"ok\":false,\"error\":\"this phone was unpaired\"}");
-            }
-            (
-                LanResponse::json(200, format!("{{\"ok\":true,\"shop\":{shop_json}}}")),
-                Some(LanEffect::Hello {
-                    name,
-                    model: hello.model.trim().to_string(),
-                }),
-            )
-        }
-        ("POST", "/api/companion/intake") => {
-            let Ok(draft) = serde_json::from_str::<CompanionIntakeDraft>(&req.body) else {
-                return answer(400, "{\"ok\":false,\"error\":\"bad json\"}");
-            };
-            if !state.accepts(&draft.pair_code) {
-                return answer(401, "{\"ok\":false,\"error\":\"bad pair code\"}");
-            }
-            if let Err(reason) = validate_intake_draft(&draft) {
-                return (
-                    LanResponse::json(
-                        400,
-                        format!("{{\"ok\":false,\"error\":{}}}", json_str(reason)),
-                    ),
-                    None,
-                );
-            }
-            if state.is_blocked(&draft.device_name) {
-                return answer(403, "{\"ok\":false,\"error\":\"this phone was unpaired\"}");
-            }
-            if state.staged >= MAX_INTAKE_QUEUE {
-                return answer(503, "{\"ok\":false,\"error\":\"inbox full\"}");
-            }
-            (
-                LanResponse::json(
-                    202,
-                    format!("{{\"ok\":true,\"queued\":{}}}", state.staged + 1),
-                ),
-                Some(LanEffect::Intake(draft)),
-            )
-        }
-        _ => (
-            LanResponse {
-                status: 200,
-                content_type: "text/html; charset=utf-8",
-                body: LAN_STUB_HTML.replace("{port}", &port.to_string()),
-            },
-            None,
-        ),
+        ("POST", "/api/companion/hello") => lan_hello_route(pool, req, now_ms).await,
+        ("POST", "/api/companion/intake") => lan_intake_route(pool, req, now_ms).await,
+        _ => LanResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: LAN_STUB_HTML.to_string(),
+            cors_origin: None,
+        },
     }
 }
 
-/// Read exactly one request off the socket: the header block, then the body the
-/// caller announced. A phone pushing two photos is a bigger frame than the first
-/// kilobyte, which is what this replaced (`ADR-042`).
-///
-/// Public so the framing can be driven over a real socket by a test rather than
-/// trusted: this is the one place where a half-written request becomes a draft.
+async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Hello {
+        name: String,
+        model: String,
+        /// Pairing exchange only: proof of the QR code, never the code.
+        timestamp_ms: i64,
+        nonce: String,
+        proof: String,
+    }
+    let Ok(hello) = serde_json::from_str::<Hello>(&req.body) else {
+        return lan_error(400, "bad json");
+    };
+    let name: String = hello.name.trim().chars().take(120).collect();
+    let model: String = hello.model.trim().chars().take(120).collect();
+    if name.is_empty() {
+        return lan_error(400, "no device name");
+    }
+    if rate_limited(&req.peer_ip, now_ms) {
+        return lan_error(429, "too many attempts — wait a few minutes");
+    }
+
+    // A signed hello: an already-paired phone saying it is here. The pairing
+    // code plays no part, and a revoked device is refused whatever name it
+    // now claims.
+    if !req.device_id.trim().is_empty() {
+        let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+            return lan_error(503, "storage unavailable");
+        };
+        let device = match authenticate_device(&mut tx, req, now_ms).await {
+            Ok(device) => device,
+            Err(response) => {
+                note_auth_failure(&req.peer_ip, now_ms);
+                return response;
+            }
+        };
+        let _ = companion_repo::touch_device(&mut tx, &device.id, &name, &model, now_ms).await;
+        if tx.commit().await.is_err() {
+            return lan_error(503, "storage unavailable");
+        }
+        note_auth_success(&req.peer_ip);
+        return LanResponse::json(200, "{\"ok\":true}");
+    }
+
+    // The pairing exchange: proof of the current, unexpired, unconsumed code.
+    if hello.proof.trim().is_empty()
+        || hello.nonce.trim().is_empty()
+        || !timestamp_within_window(now_ms, hello.timestamp_ms)
+    {
+        note_auth_failure(&req.peer_ip, now_ms);
+        return lan_error(401, "bad pair code");
+    }
+    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+        return lan_error(503, "storage unavailable");
+    };
+    let stored_code = repo::get(&mut tx, COMPANION_PAIR_CODE_KEY)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or_default();
+    let expires_at = repo::get(&mut tx, COMPANION_PAIR_CODE_EXPIRES_KEY)
+        .await
+        .ok()
+        .flatten()
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .unwrap_or(0);
+    let expected = if is_legacy_default_code(&stored_code) || expires_at <= now_ms {
+        String::new()
+    } else {
+        pairing_proof(
+            &stored_code,
+            hello.name.trim(),
+            hello.model.trim(),
+            hello.timestamp_ms,
+            &hello.nonce,
+        )
+    };
+    if expected.is_empty() || !ct_eq(expected.as_bytes(), hello.proof.trim().as_bytes()) {
+        note_auth_failure(&req.peer_ip, now_ms);
+        return lan_error(401, "bad pair code");
+    }
+    // One proof, one pairing: the nonce is consumed in the same transaction
+    // that issues the secret and consumes the code.
+    match companion_repo::record_nonce_if_absent(&mut tx, "pairing", &hello.nonce, now_ms).await {
+        Ok(true) => {}
+        Ok(false) => {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return lan_error(401, "replayed request");
+        }
+        Err(error) => return lan_storage_error(error),
+    }
+    let secret = match generate_device_secret() {
+        Ok(secret) => secret,
+        Err(_) => return lan_error(503, "storage unavailable"),
+    };
+    let (wrap_nonce, wrapped) = match wrap_device_secret(&stored_code, &secret) {
+        Ok(pair) => pair,
+        Err(_) => return lan_error(503, "storage unavailable"),
+    };
+    let device = companion_repo::DeviceRow {
+        id: Uuid::now_v7().to_string(),
+        name: name.clone(),
+        model: model.clone(),
+        secret_hash: device_signing_key(&secret).map(|key| hex_encode(&key)),
+        paired_at: now_ms,
+        last_seen_at: now_ms,
+        revoked_at: None,
+    };
+    if let Err(error) = companion_repo::insert_device_if_absent(&mut tx, &device).await {
+        return lan_storage_error(error);
+    }
+    // Single-use: the code that just paired a phone pairs no other. The next
+    // owner view of the QR mints a fresh window.
+    let _ = companion_repo::set_setting_system(&mut tx, COMPANION_PAIR_CODE_KEY, "", now_ms).await;
+    let _ =
+        companion_repo::set_setting_system(&mut tx, COMPANION_PAIR_CODE_EXPIRES_KEY, "0", now_ms)
+            .await;
+    if tx.commit().await.is_err() {
+        return lan_error(503, "storage unavailable");
+    }
+    note_auth_success(&req.peer_ip);
+    LanResponse::json(
+        200,
+        format!(
+            "{{\"ok\":true,\"deviceId\":{},\"wrapNonce\":{},\"wrappedSecret\":{}}}",
+            json_str(&device.id),
+            json_str(&wrap_nonce),
+            json_str(&wrapped)
+        ),
+    )
+}
+
+async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
+    let Ok(mut draft) = serde_json::from_str::<CompanionIntakeDraft>(&req.body) else {
+        return lan_error(400, "bad json");
+    };
+    if rate_limited(&req.peer_ip, now_ms) {
+        return lan_error(429, "too many attempts — wait a few minutes");
+    }
+    // The shared code alone is not a credential after pairing — and before
+    // pairing it only opens the hello exchange above. An unsigned intake,
+    // however correct its `pairCode` field, is refused.
+    if req.device_id.trim().is_empty() {
+        note_auth_failure(&req.peer_ip, now_ms);
+        return lan_error(401, "bad device credential");
+    }
+    if let Err(reason) = validate_intake_draft(&draft) {
+        return lan_error(400, reason);
+    }
+    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+        return lan_error(503, "storage unavailable");
+    };
+    let device = match authenticate_device(&mut tx, req, now_ms).await {
+        Ok(device) => device,
+        Err(response) => {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return response;
+        }
+    };
+    // Sanitize: nothing the client claims about identity or resolution is
+    // trusted. The product is resolved by the desktop (barcode or owner
+    // choice), the device name is the authenticated device's, and the
+    // pairing code is not stored with the draft.
+    draft.pair_code = String::new();
+    draft.product_id = None;
+    draft.receipt_id = None;
+    draft.pushed_at = None;
+    draft.push_error = None;
+    draft.note = None;
+    draft.device_name = device.name.clone();
+    let kind = match draft_kind(&draft) {
+        Some(DraftKind::Expense) => "expense",
+        _ => "product",
+    };
+    let payload = match serde_json::to_string(&draft) {
+        Ok(payload) => payload,
+        Err(_) => return lan_error(400, "bad draft"),
+    };
+    // The pending cap applies to new drafts only; a resend of a known id is
+    // answered as the same draft even when the inbox is full.
+    // A known id is a resend only from the device that first sent it. The
+    // same id from another paired phone is a collision or a probe: refuse
+    // it instead of acknowledging a draft that phone never owned, which
+    // would make it drop its own copy (external review P2).
+    let known = match companion_repo::get_intake(&mut tx, &draft.id).await {
+        Ok(Some(row)) => {
+            if row.device_id.as_deref() != Some(device.id.as_str()) {
+                note_auth_failure(&req.peer_ip, now_ms);
+                return lan_error(409, "draft id belongs to another device");
+            }
+            true
+        }
+        Ok(None) => false,
+        Err(error) => return lan_storage_error(error),
+    };
+    if !known {
+        match companion_repo::count_pending_intakes(&mut tx).await {
+            Ok(pending) if pending >= MAX_INTAKE_QUEUE as i64 => {
+                return lan_error(503, "inbox full");
+            }
+            Ok(_) => {}
+            Err(error) => return lan_storage_error(error),
+        }
+    }
+    let inserted = match companion_repo::insert_intake_if_absent(
+        &mut tx,
+        &companion_repo::IntakeRow {
+            id: draft.id.clone(),
+            device_id: Some(device.id.clone()),
+            kind: kind.to_string(),
+            status: "pending".to_string(),
+            intake_json: payload,
+            resolved_product_id: None,
+            received_at: now_ms,
+        },
+    )
+    .await
+    {
+        Ok(inserted) => inserted,
+        Err(error) => return lan_storage_error(error),
+    };
+    let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
+    // Durable before ACK: the 202 is sent only after this commit, so a PC
+    // restart between push and panel read loses nothing.
+    if tx.commit().await.is_err() {
+        return lan_error(503, "storage unavailable");
+    }
+    note_auth_success(&req.peer_ip);
+    LanResponse::json(
+        202,
+        format!("{{\"ok\":true,\"duplicate\":{}}}", !inserted),
+    )
+}
+
+/// Read exactly one request off the socket: the header block, then the body
+/// the caller announced. A phone pushing two photos is a bigger frame than
+/// the first kilobyte, which is what this replaced (`ADR-042`). The whole
+/// request shares one deadline, so a slow drip cannot hold a connection.
 pub fn read_lan_request(stream: &mut TcpStream) -> Option<LanRequest> {
-    stream
-        .set_read_timeout(Some(Duration::from_millis(3_000)))
-        .ok()?;
+    let deadline = Instant::now() + Duration::from_millis(10_000);
     let mut head: Vec<u8> = Vec::with_capacity(1024);
     let mut byte = [0u8; 1];
     let mut finished = false;
     while head.len() < 16 * 1024 {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(remaining)).ok()?;
         match stream.read(&mut byte) {
             Ok(0) | Err(_) => break,
             Ok(_) => {
@@ -388,120 +855,302 @@ pub fn read_lan_request(stream: &mut TcpStream) -> Option<LanRequest> {
     let mut words = lines.next().unwrap_or("").split_whitespace();
     let method = words.next()?.to_string();
     let path = words.next().unwrap_or("/").to_string();
+    let mut request = LanRequest {
+        method,
+        path,
+        ..Default::default()
+    };
     let mut announced = 0usize;
     for line in lines {
         if let Some((key, value)) = line.split_once(':') {
-            if key.trim().eq_ignore_ascii_case("content-length") {
-                announced = value.trim().parse().unwrap_or(usize::MAX);
+            let value = value.trim().to_string();
+            match key.trim().to_ascii_lowercase().as_str() {
+                "content-length" => announced = value.parse().unwrap_or(usize::MAX),
+                "origin" => request.origin = value,
+                "x-companion-device" => request.device_id = value,
+                "x-companion-timestamp" => {
+                    request.timestamp_ms = value.parse().unwrap_or(0)
+                }
+                "x-companion-nonce" => request.nonce = value,
+                "x-companion-signature" => request.signature = value,
+                _ => {}
             }
         }
     }
     if announced > crate::domain::companion::MAX_INTAKE_BODY_BYTES {
-        return Some(LanRequest {
-            method,
-            path,
-            body: String::new(),
-            oversized: true,
-        });
+        request.oversized = true;
+        return Some(request);
     }
     let mut body: Vec<u8> = Vec::new();
     while body.len() < announced {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        stream.set_read_timeout(Some(remaining)).ok()?;
         let mut chunk = [0u8; 16 * 1024];
         match stream.read(&mut chunk) {
             Ok(0) | Err(_) => break,
             Ok(read) => body.extend_from_slice(&chunk[..read]),
         }
     }
-    Some(LanRequest {
-        method,
-        path,
-        body: String::from_utf8_lossy(&body).to_string(),
-        oversized: false,
-    })
+    request.body = String::from_utf8_lossy(&body).to_string();
+    Some(request)
 }
 
 /// Start the shop-LAN responder on `0.0.0.0:port` (`ADR-037`, `ADR-042`).
 ///
-/// Called from the desktop's setup hook only: a phone does not host a link, it
-/// dials one. `lan_server_running` reports the bind, so a port already taken by
-/// another program shows up as a stopped server instead of a working one.
-/// What the socket loop does with one answer, kept out of the loop on purpose.
-///
-/// A refusal is counted where the wire saw it — the router stays a pure function of
-/// its request and state — and the effect that has to be persisted is staged for the
-/// desktop to drain on its next read. A test drives the same two lines without
-/// opening a socket or starting a second process, which is how "a knocked door is
-/// reported" is provable at all (`ADR-042`).
-pub fn note_lan_response(response: &LanResponse, effect: Option<LanEffect>) {
-    if response.status == 401 {
-        LAN_REJECTED_PUSHES.fetch_add(1, Ordering::Relaxed);
-    }
-    if let Some(effect) = effect {
-        stage_lan_effect(effect);
-    }
-}
-
-pub fn spawn_lan_companion_listener(port: u16) {
+/// Called from the desktop's setup hook only: a phone does not host a link,
+/// it dials one. Each connection runs on its own thread (capped), against
+/// the real pool, because the answer now depends on durable state: the
+/// draft must be committed before the 202, not staged in memory.
+pub fn spawn_lan_companion_listener(pool: SqlitePool, port: u16) {
     std::thread::spawn(move || {
         let Ok(listener) = TcpListener::bind(("0.0.0.0", port)) else {
             return;
         };
         LAN_BOUND_PORT.store(port, Ordering::SeqCst);
         for stream in listener.incoming().flatten() {
-            let mut stream = stream;
-            let Some(req) = read_lan_request(&mut stream) else {
+            if LAN_ACTIVE_CONNECTIONS.load(Ordering::SeqCst) >= MAX_LAN_CONNECTIONS {
                 continue;
-            };
-            let state = lan_state();
-            let (response, effect) = handle_lan_request(&req, &state);
-            note_lan_response(&response, effect);
-            let _ = stream.write_all(response.to_http().as_bytes());
-            let _ = stream.flush();
+            }
+            LAN_ACTIVE_CONNECTIONS.fetch_add(1, Ordering::SeqCst);
+            let pool = pool.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                let peer_ip = stream
+                    .peer_addr()
+                    .map(|addr| addr.ip().to_string())
+                    .unwrap_or_default();
+                if let Some(mut req) = read_lan_request(&mut stream) {
+                    req.peer_ip = peer_ip;
+                    let response =
+                        tauri::async_runtime::block_on(handle_lan_request(&pool, &req));
+                    let _ = stream.write_all(response.to_http().as_bytes());
+                    let _ = stream.flush();
+                }
+                LAN_ACTIVE_CONNECTIONS.fetch_sub(1, Ordering::SeqCst);
+            });
         }
     });
 }
 
-async fn build_status(
+// ---------------------------------------------------------------------------
+// Desktop side: status, pairing panel, inbox
+// ---------------------------------------------------------------------------
+
+/// Move pre-`0067` companion state out of `app_settings` JSON into the
+/// durable tables, once. Legacy devices become name-only rows (NULL secret
+/// hash: they must scan a fresh QR), legacy intakes become pending durable
+/// drafts with their desktop-resolved product preserved and any stored pair
+/// code cleared, and the name block-list is deleted — revocation is the
+/// device row now. Idempotent inserts + delete-after-success make a crash
+/// mid-migration harmless.
+async fn migrate_legacy_companion_state(
     conn: &mut sqlx::SqliteConnection,
     now_ms: i64,
-) -> Result<CompanionStatus, DomainError> {
-    let appearance = repo::load_appearance(conn)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
-    let pair_code = repo::get(conn, COMPANION_PAIR_CODE_KEY)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?
-        .unwrap_or_else(|| "PAIR-8787".to_string());
-    let devices: Vec<PairedDevice> = match repo::get(conn, COMPANION_DEVICES_KEY)
+) -> Result<(), DomainError> {
+    if let Some(raw) = repo::get(conn, COMPANION_DEVICES_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
     {
-        // A shop that has never paired a phone shows an empty list and the
-        // instructions, not a pair of invented handsets (`ADR-042`).
-        Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-        None => Vec::new(),
-    };
-    let devices: Vec<PairedDevice> = devices
+        let devices: Vec<PairedDevice> = serde_json::from_str(&raw).unwrap_or_default();
+        for device in devices {
+            if device.id.trim().is_empty() || device.name.trim().is_empty() {
+                continue;
+            }
+            companion_repo::insert_device_if_absent(
+                conn,
+                &companion_repo::DeviceRow {
+                    id: device.id,
+                    name: device.name.chars().take(120).collect(),
+                    model: device.model.chars().take(120).collect(),
+                    secret_hash: None,
+                    paired_at: if device.paired_at > 0 {
+                        device.paired_at
+                    } else {
+                        now_ms
+                    },
+                    last_seen_at: device.last_seen_at,
+                    revoked_at: None,
+                },
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        }
+        repo::delete(conn, COMPANION_DEVICES_KEY)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+    if let Some(raw) = repo::get(conn, COMPANION_INTAKES_KEY)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+    {
+        let drafts: Vec<CompanionIntakeDraft> = serde_json::from_str(&raw).unwrap_or_default();
+        for mut draft in drafts {
+            if draft.id.trim().is_empty() || draft.id.len() > 128 {
+                draft.id = Uuid::now_v7().to_string();
+            }
+            let resolved = draft.product_id.take();
+            draft.pair_code = String::new();
+            let kind = match draft_kind(&draft) {
+                Some(DraftKind::Expense) => "expense",
+                _ => "product",
+            };
+            let payload =
+                serde_json::to_string(&draft).map_err(|_| DomainError::StorageUnavailable)?;
+            companion_repo::insert_intake_if_absent(
+                conn,
+                &companion_repo::IntakeRow {
+                    id: draft.id.clone(),
+                    device_id: None,
+                    kind: kind.to_string(),
+                    status: "pending".to_string(),
+                    intake_json: payload,
+                    resolved_product_id: resolved,
+                    received_at: if draft.created_at > 0 {
+                        draft.created_at
+                    } else {
+                        now_ms
+                    },
+                },
+            )
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        }
+        repo::delete(conn, COMPANION_INTAKES_KEY)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+    }
+    // The name block-list has no meaning once revocation is the device row
+    // and the shared code authenticates nothing.
+    let _ = repo::delete(conn, COMPANION_BLOCKED_KEY).await;
+    Ok(())
+}
+
+/// The current pairing code for an owner view, minting a fresh CSPRNG window
+/// when none is live (first use, expired, consumed, or a legacy default
+/// still stored). A seller view mints nothing and learns nothing.
+async fn ensure_pair_code(
+    conn: &mut sqlx::SqliteConnection,
+    actor: &str,
+    is_manager: bool,
+    now_ms: i64,
+) -> Result<(String, Option<i64>), DomainError> {
+    if !is_manager {
+        return Ok((String::new(), None));
+    }
+    let stored = repo::get(conn, COMPANION_PAIR_CODE_KEY)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .unwrap_or_default();
+    let expires_at = repo::get(conn, COMPANION_PAIR_CODE_EXPIRES_KEY)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .unwrap_or(0);
+    if !stored.trim().is_empty() && !is_legacy_default_code(&stored) && expires_at > now_ms {
+        return Ok((stored, Some(expires_at)));
+    }
+    let code = generate_code("PAIR")?;
+    let expires_at = now_ms + PAIR_CODE_TTL_MS;
+    repo::set(conn, COMPANION_PAIR_CODE_KEY, &code, actor, now_ms)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    repo::set(
+        conn,
+        COMPANION_PAIR_CODE_EXPIRES_KEY,
+        &expires_at.to_string(),
+        actor,
+        now_ms,
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok((code, Some(expires_at)))
+}
+
+/// The remote follow-up code for an owner view, re-minted when missing,
+/// expired, or a legacy default. Sellers never see it.
+async fn ensure_remote_code(
+    conn: &mut sqlx::SqliteConnection,
+    actor: &str,
+    is_manager: bool,
+    now_ms: i64,
+) -> Result<String, DomainError> {
+    if !is_manager {
+        return Ok(String::new());
+    }
+    let stored = repo::get(conn, COMPANION_REMOTE_CODE_KEY)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .unwrap_or_default();
+    let expires_at = repo::get(conn, COMPANION_REMOTE_CODE_EXPIRES_KEY)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .unwrap_or(0);
+    if !stored.trim().is_empty() && !is_legacy_default_code(&stored) && expires_at > now_ms {
+        return Ok(stored);
+    }
+    let code = generate_code("RMT")?;
+    repo::set(conn, COMPANION_REMOTE_CODE_KEY, &code, actor, now_ms)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    repo::set(
+        conn,
+        COMPANION_REMOTE_CODE_EXPIRES_KEY,
+        &(now_ms + REMOTE_CODE_TTL_MS).to_string(),
+        actor,
+        now_ms,
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(code)
+}
+
+/// Build the status DTO for one viewer. The backend split is the security
+/// boundary: a seller's DTO carries no pair/remote code, no payloads and no
+/// pending intakes (which name costs), whatever the frontend chooses to show.
+async fn build_status(
+    conn: &mut sqlx::SqliteConnection,
+    actor: &str,
+    is_manager: bool,
+    now_ms: i64,
+) -> Result<CompanionStatus, DomainError> {
+    migrate_legacy_companion_state(conn, now_ms).await?;
+    let appearance = repo::load_appearance(conn)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let (pair_code, pair_code_expires_at) =
+        ensure_pair_code(conn, actor, is_manager, now_ms).await?;
+    let device_rows = companion_repo::list_active_devices(conn)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let last_seen = device_rows.iter().map(|d| d.last_seen_at).max().unwrap_or(0);
+    let devices: Vec<PairedDevice> = device_rows
         .into_iter()
-        .map(|mut device| {
-            device.online = is_online(device.last_seen_at, now_ms);
-            device
+        .map(|device| PairedDevice {
+            online: is_online(device.last_seen_at, now_ms),
+            id: device.id,
+            name: device.name,
+            model: device.model,
+            paired_at: device.paired_at,
+            last_seen_at: device.last_seen_at,
         })
         .collect();
-    if let Ok(raw) = repo::get(conn, COMPANION_BLOCKED_KEY).await {
-        set_blocked_devices(
-            raw.and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
-                .unwrap_or_default(),
-        );
-    }
-    let pending_intakes: Vec<CompanionIntakeDraft> =
-        match repo::get(conn, COMPANION_INTAKES_KEY)
+    let pending_intakes: Vec<CompanionIntakeDraft> = if is_manager {
+        companion_repo::list_pending_intakes(conn)
             .await
             .map_err(|_| DomainError::StorageUnavailable)?
-        {
-            Some(raw) => serde_json::from_str(&raw).unwrap_or_default(),
-            None => Vec::new(),
-        };
+            .into_iter()
+            .filter_map(|row| {
+                let mut draft: CompanionIntakeDraft =
+                    serde_json::from_str(&row.intake_json).ok()?;
+                draft.id = row.id;
+                draft.product_id = row.resolved_product_id;
+                Some(draft)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     let outbox: Vec<CompanionIntakeDraft> = match repo::get(conn, COMPANION_OUTBOX_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
@@ -522,29 +1171,37 @@ async fn build_status(
         .unwrap_or_default();
     let host_ip = detect_local_lan_ip();
     let port = DEFAULT_COMPANION_PORT;
-    let pair_payload = format_pair_payload(&appearance.shop_name, &host_ip, port, &pair_code);
+    let pair_payload = if is_manager {
+        format_pair_payload(&appearance.shop_name, &host_ip, port, &pair_code)
+    } else {
+        String::new()
+    };
     let remote_enabled = repo::get(conn, COMPANION_REMOTE_ENABLED_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
         .map(|v| v == "on")
         .unwrap_or(false);
-    let remote_code = repo::get(conn, COMPANION_REMOTE_CODE_KEY)
+    let remote_code = ensure_remote_code(conn, actor, is_manager, now_ms).await?;
+    let remote_payload = if is_manager {
+        format_remote_payload(&appearance.shop_name, &remote_code)
+    } else {
+        String::new()
+    };
+    let legacy_last_link = repo::get(conn, COMPANION_LAST_LINK_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
-        .unwrap_or_else(|| "RMT-9042".to_string());
-    let remote_payload = format_remote_payload(&appearance.shop_name, &remote_code);
-    // What the responder accepts is what this shop's own code is, so reading the
-    // status is also what keeps the wire guard honest (`ADR-042`).
-    set_lan_credentials(&appearance.shop_name, &pair_code);
-    let last_link_at = repo::get(conn, COMPANION_LAST_LINK_KEY)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?
-        .and_then(|raw| raw.parse::<i64>().ok());
+        .and_then(|raw| raw.parse::<i64>().ok())
+        .unwrap_or(0);
+    let last_link_at = match last_seen.max(legacy_last_link) {
+        0 => None,
+        value => Some(value),
+    };
     Ok(CompanionStatus {
         host_ip,
         port,
         pair_code,
         pair_payload,
+        pair_code_expires_at,
         running: lan_server_running(),
         paired_devices: devices,
         pending_scans: scans,
@@ -559,7 +1216,23 @@ async fn build_status(
     })
 }
 
-/// Read the LAN companion overview (paired devices, QR payload, pending scans).
+/// Owner view means a claimed manager account. The open till wears the
+/// manager role for routine selling, but pairing/remote codes, QR payloads
+/// and pending drafts (which name costs) are the owner's, so open mode
+/// reads the same codeless DTO a seller does (external review P1).
+fn is_manager(session: &Session) -> bool {
+    session.is_manager_account()
+}
+
+/// Admin operations on the link — pair/unpair/remote/rotate and deciding
+/// pending drafts — need the claimed owner, not merely ManageCatalog,
+/// which the open till also holds.
+fn require_companion_admin(session: &Session) -> Result<(), DomainError> {
+    session.authorize(Permission::ManageCatalog)?;
+    session.require_manager_account()
+}
+
+/// Read the LAN companion overview. Sellers get the codeless DTO.
 pub async fn overview(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -571,11 +1244,18 @@ pub async fn overview(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    flush_lan_state(&mut conn, &session.user_id().as_str(), now_ms).await?;
-    build_status(&mut conn, now_ms).await
+    build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await
 }
 
-/// Pair a new mobile phone with the shop computer (`Permission::ManageCatalog` — owner).
+/// Record a handset label by hand (`Permission::ManageCatalog` — owner).
+/// This issues **no credential**: a phone can push only after it scans the
+/// pairing QR and receives its own device secret (`0067`).
 pub async fn pair_device(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -583,103 +1263,59 @@ pub async fn pair_device(
     model: &str,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let current = build_status(&mut conn, now_ms).await?;
-    let mut devices = current.paired_devices;
-    let clean_name = name.trim();
-    let clean_model = model.trim();
-    devices.push(PairedDevice {
-        id: Uuid::now_v7().to_string(),
-        name: if clean_name.is_empty() {
-            "موبايل المحل".to_string()
-        } else {
-            clean_name.to_string()
-        },
-        model: if clean_model.is_empty() {
-            "مضاف يدويًا".to_string()
-        } else {
-            clean_model.to_string()
-        },
-        paired_at: now_ms,
-        // Nothing has arrived from this handset on the wire yet, so the honest
-        // answer is "not connected" until it says hello (`ADR-042`).
-        last_seen_at: 0,
-        online: false,
-    });
-    let json = serde_json::to_string(&devices).map_err(|_| DomainError::StorageUnavailable)?;
-    repo::set(
+    migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    let clean_name: String = name.trim().chars().take(120).collect();
+    let clean_model: String = model.trim().chars().take(120).collect();
+    companion_repo::insert_device_if_absent(
         &mut conn,
-        COMPANION_DEVICES_KEY,
-        &json,
-        &session.user_id().as_str(),
-        now_ms,
+        &companion_repo::DeviceRow {
+            id: Uuid::now_v7().to_string(),
+            name: if clean_name.is_empty() {
+                "موبايل المحل".to_string()
+            } else {
+                clean_name
+            },
+            model: if clean_model.is_empty() {
+                "مضاف يدويًا".to_string()
+            } else {
+                clean_model
+            },
+            secret_hash: None,
+            paired_at: now_ms,
+            last_seen_at: 0,
+            revoked_at: None,
+        },
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    build_status(&mut conn, now_ms).await
+    build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
 }
 
-/// Unpair a connected mobile phone (`Permission::ManageCatalog` — owner).
+/// Unpair a phone (`Permission::ManageCatalog` — owner): revoke its device
+/// credential. Renaming the handset does not bypass the revocation.
 pub async fn unpair_device(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     device_id: &str,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let current = build_status(&mut conn, now_ms).await?;
-    let removed: Vec<String> = current
-        .paired_devices
-        .iter()
-        .filter(|d| d.id == device_id)
-        .map(|d| d.name.clone())
-        .collect();
-    let devices: Vec<PairedDevice> = current
-        .paired_devices
-        .into_iter()
-        .filter(|d| d.id != device_id)
-        .collect();
-    let json = serde_json::to_string(&devices).map_err(|_| DomainError::StorageUnavailable)?;
-    repo::set(
-        &mut conn,
-        COMPANION_DEVICES_KEY,
-        &json,
-        &session.user_id().as_str(),
-        now_ms,
-    )
-    .await
-    .map_err(|_| DomainError::StorageUnavailable)?;
-    // Forgetting the record alone would be a decoration: the same handset says
-    // hello again and reappears. Its name goes on the block list as well, so
-    // "unpaired" means it has to be paired again by hand (`ADR-042`).
-    if !removed.is_empty() {
-        for name in &removed {
-            note_blocked_device(name);
-        }
-        let blocked: Vec<String> = lan(&LAN_BLOCKED).clone();
-        let blocked_json =
-            serde_json::to_string(&blocked).map_err(|_| DomainError::StorageUnavailable)?;
-        repo::set(
-            &mut conn,
-            COMPANION_BLOCKED_KEY,
-            &blocked_json,
-            &session.user_id().as_str(),
-            now_ms,
-        )
+    migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    companion_repo::revoke_device(&mut conn, device_id.trim(), now_ms)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    }
-    build_status(&mut conn, now_ms).await
+    build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
 }
 
 /// Push a barcode or 15-digit IMEI scanned on the companion phone to the desktop queue.
@@ -699,7 +1335,13 @@ pub async fn push_scan(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let current = build_status(&mut conn, now_ms).await?;
+    let current = build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await?;
     let mut scans = current.pending_scans;
     scans.push(CompanionScanItem {
         id: Uuid::now_v7().to_string(),
@@ -728,7 +1370,13 @@ pub async fn push_scan(
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    build_status(&mut conn, now_ms).await
+    build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await
 }
 
 /// Consume and clear queued companion scans for a given target (`"pos"` or `"receive"`).
@@ -744,7 +1392,13 @@ pub async fn consume_scans(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let current = build_status(&mut conn, now_ms).await?;
+    let current = build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await?;
     let mut matched = Vec::new();
     let mut remaining = Vec::new();
     for item in current.pending_scans {
@@ -767,14 +1421,16 @@ pub async fn consume_scans(
     Ok(matched)
 }
 
-/// Enable or disable the optional read-only remote follow-up relay for the owner (`ADR-038`).
+/// Enable or disable the optional read-only remote follow-up relay (`ADR-038`).
+/// Switching it on re-mints the remote code, so an old screenshot of the QR
+/// does not quietly become valid again.
 pub async fn set_remote_follow_up(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     enabled: bool,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -790,145 +1446,45 @@ pub async fn set_remote_follow_up(
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    build_status(&mut conn, now_ms).await
-}
-
-/// Move what the responder accepted off the wire into the shop's own settings.
-///
-/// The responder thread holds no database handle, so this is the moment a phone's
-/// capture becomes durable. A draft the inbox already carries is answered as a
-/// duplicate instead of queued twice, which is what lets the phone retry safely
-/// after the Wi-Fi dropped mid-push (`ADR-042`).
-async fn flush_lan_state(
-    conn: &mut sqlx::SqliteConnection,
-    actor: &str,
-    now_ms: i64,
-) -> Result<usize, DomainError> {
-    let hellos: Vec<(String, String, i64)> = {
-        let mut guard = lan(&LAN_HELLOS);
-        std::mem::take(&mut *guard)
-    };
-    let staged: Vec<CompanionIntakeDraft> = {
-        let mut guard = lan(&LAN_STAGED);
-        if guard.is_empty() && hellos.is_empty() {
-            return Ok(0);
-        }
-        std::mem::take(&mut *guard)
-    };
-    let mut touched = false;
-    let mut accepted = 0usize;
-
-    if !hellos.is_empty() {
-        let raw = repo::get(conn, COMPANION_DEVICES_KEY)
-            .await
-            .map_err(|_| DomainError::StorageUnavailable)?;
-        let mut devices: Vec<PairedDevice> = raw
-            .and_then(|value| serde_json::from_str::<Vec<PairedDevice>>(&value).ok())
-            .unwrap_or_default();
-        for (name, model, heard_at) in &hellos {
-            if is_blocked_device(name) {
-                continue;
-            }
-            match devices.iter_mut().find(|device| &device.name == name) {
-                Some(known) => {
-                    if *heard_at > known.last_seen_at {
-                        known.last_seen_at = *heard_at;
-                    }
-                    if !model.is_empty() && model != &known.model {
-                        known.model = model.clone();
-                    }
-                }
-                None => devices.push(PairedDevice {
-                    id: Uuid::now_v7().to_string(),
-                    name: name.clone(),
-                    model: if model.is_empty() {
-                        "موبايل على Wi-Fi المتجر".to_string()
-                    } else {
-                        model.clone()
-                    },
-                    paired_at: *heard_at,
-                    last_seen_at: *heard_at,
-                    online: true,
-                }),
-            }
-            touched = true;
-        }
-        let json = serde_json::to_string(&devices).map_err(|_| DomainError::StorageUnavailable)?;
-        repo::set(conn, COMPANION_DEVICES_KEY, &json, actor, now_ms)
-            .await
-            .map_err(|_| DomainError::StorageUnavailable)?;
-    }
-
-    if !staged.is_empty() {
-        let raw = repo::get(conn, COMPANION_INTAKES_KEY)
-            .await
-            .map_err(|_| DomainError::StorageUnavailable)?;
-        let mut queue: Vec<CompanionIntakeDraft> = raw
-            .and_then(|value| serde_json::from_str::<Vec<CompanionIntakeDraft>>(&value).ok())
-            .unwrap_or_default();
-        let mut overflow: Vec<CompanionIntakeDraft> = Vec::new();
-        for draft in staged {
-            if queue.iter().any(|queued| queued.id == draft.id) {
-                continue;
-            }
-            if queue.len() >= MAX_INTAKE_QUEUE {
-                overflow.push(draft);
-                continue;
-            }
-            queue.push(draft);
-            accepted += 1;
-        }
-        if accepted > 0 {
-            touched = true;
-            let json = serde_json::to_string(&queue).map_err(|_| DomainError::StorageUnavailable)?;
-            repo::set(conn, COMPANION_INTAKES_KEY, &json, actor, now_ms)
-                .await
-                .map_err(|_| DomainError::StorageUnavailable)?;
-        }
-        if !overflow.is_empty() {
-            lan(&LAN_STAGED).extend(overflow);
-        }
-    }
-
-    if touched {
+    if enabled {
+        let code = generate_code("RMT")?;
         repo::set(
-            conn,
-            COMPANION_LAST_LINK_KEY,
-            &now_ms.to_string(),
-            actor,
+            &mut conn,
+            COMPANION_REMOTE_CODE_KEY,
+            &code,
+            &session.user_id().as_str(),
+            now_ms,
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+        repo::set(
+            &mut conn,
+            COMPANION_REMOTE_CODE_EXPIRES_KEY,
+            &(now_ms + REMOTE_CODE_TTL_MS).to_string(),
+            &session.user_id().as_str(),
             now_ms,
         )
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     }
-    Ok(accepted)
+    build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
 }
 
-/// Give the shop a fresh pair code (`ADR-042`).
-///
-/// A phone that leaves the building keeps a saved address, and the only thing that
-/// stops it pushing to the shop afterwards is the code inside the QR. Rotating it
-/// means every handset currently configured has to scan the new one: that is the
-/// point, and the panel says so before it does it.
+/// Give the shop a fresh pairing window (`0067`). Rotating invalidates the
+/// old QR at once; already-paired phones keep working on their own device
+/// secret — to stop a phone, unpair it.
 pub async fn rotate_pair_code(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
 ) -> Result<CompanionStatus, DomainError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let suffix: String = Uuid::now_v7()
-        .simple()
-        .to_string()
-        .chars()
-        .filter(|c| c.is_ascii_hexdigit())
-        .take(8)
-        .collect();
-    let code = format!("PAIR-{}", suffix.to_uppercase());
+    let code = generate_code("PAIR")?;
     repo::set(
         &mut conn,
         COMPANION_PAIR_CODE_KEY,
@@ -938,31 +1494,36 @@ pub async fn rotate_pair_code(
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    let appearance = repo::load_appearance(&mut conn)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
-    set_lan_credentials(&appearance.shop_name, &code);
-    build_status(&mut conn, now_ms).await
+    repo::set(
+        &mut conn,
+        COMPANION_PAIR_CODE_EXPIRES_KEY,
+        &(now_ms + PAIR_CODE_TTL_MS).to_string(),
+        &session.user_id().as_str(),
+        now_ms,
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
 }
 
 // ---------------------------------------------------------------------------
-// The phone side of the link (`ADR-042`)
+// The phone side of the link (`ADR-042`, `0067`)
 //
-// Everything below this line is symmetric with the responder above: the desktop
-// stages what it receives, the phone keeps what it has not managed to send. The
-// HTTP client is hand-rolled for the same reason the server is — the shop LAN is
-// the only network either machine needs, and a dependency bought for it would be
-// a second way to be wrong.
+// The phone stores the computer's address and its own device credential —
+// never the shared pairing code after the exchange. Pushes are HMAC-signed
+// with the device secret; the desktop commits before it acknowledges, and
+// the phone keeps its copy until that acknowledgement arrives.
 // ---------------------------------------------------------------------------
 
-/// One HTTP hop to the shop computer. Blocking by design: the caller runs it on a
-/// blocking thread so a silent laptop never occupies the async executor.
+/// One HTTP hop to the shop computer. Blocking by design: the caller runs it
+/// on a blocking thread so a silent laptop never occupies the async executor.
 fn lan_http(
     host: &str,
     port: u16,
     method: &str,
     path: &str,
     body: Option<&str>,
+    headers: &[(String, String)],
 ) -> Result<(u16, String), String> {
     use std::net::ToSocketAddrs;
 
@@ -973,18 +1534,23 @@ fn lan_http(
     let address = addresses
         .next()
         .ok_or_else(|| "عنوان الكمبيوتر ناقص بورت".to_string())?;
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_millis(LAN_REQUEST_TIMEOUT_MS))
-        .map_err(|_| unreachable.to_string())?;
+    let mut stream =
+        TcpStream::connect_timeout(&address, Duration::from_millis(LAN_REQUEST_TIMEOUT_MS))
+            .map_err(|_| unreachable.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_millis(LAN_REQUEST_TIMEOUT_MS)))
         .ok();
+    let extra: String = headers
+        .iter()
+        .map(|(key, value)| format!("{key}: {value}\r\n"))
+        .collect();
     let request = match body {
         Some(payload) => format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nOrigin: http://{host}:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+            "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nContent-Type: application/json\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{payload}",
             payload.len()
         ),
         None => format!(
-            "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\nOrigin: http://{host}:{port}\r\nConnection: close\r\n\r\n"
+            "{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n{extra}Connection: close\r\n\r\n"
         ),
     };
     stream
@@ -1012,18 +1578,18 @@ fn lan_http(
     Ok((status, response_body.to_string()))
 }
 
-/// Pull the one field the responder explains itself with.
-fn lan_error_text(response: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(response)
-        .ok()
-        .and_then(|value| {
-            value
-                .get("error")
-                .and_then(|field| field.as_str())
-                .map(str::to_string)
-        })
-        .filter(|text| !text.is_empty())
-        .unwrap_or_else(|| "الكمبيوتر رفض من غير سبب".to_string())
+/// Arabic wording for a refused LAN call, by status — the wire error text is
+/// for logs, not for the person holding the phone.
+fn lan_refusal_text(status: u16, response: &str) -> String {
+    match status {
+        401 => "الكمبيوتر رفض الربط — امسح باركود الربط من جديد من شاشة الكمبيوتر".to_string(),
+        403 => "الموبايل ده اتفصل من الكمبيوتر — اربطه من جديد بباركود الربط".to_string(),
+        429 => "محاولات كتير غلط — استنى كام دقيقة وحاول تاني".to_string(),
+        _ => {
+            let _ = response;
+            "الكمبيوتر رفض من غير سبب واضح".to_string()
+        }
+    }
 }
 
 /// `ip:port` exactly as the pairing payload carries it.
@@ -1038,15 +1604,12 @@ pub fn split_host_address(value: &str) -> Option<(String, u16)> {
 }
 
 /// Ask the shop computer whether *this program* is answering (`ADR-042`).
-///
-/// Latency is reported because a slow answer and no answer are different problems
-/// for the person standing in the shop with a phone in their hand.
 pub fn lan_probe(host: &str, port: u16) -> CompanionProbe {
-    let started = std::time::Instant::now();
-    let outcome = lan_http(host, port, "GET", "/api/companion/ping", None);
+    let started = Instant::now();
+    let outcome = lan_http(host, port, "GET", "/api/companion/ping", None, &[]);
     let latency_ms = started.elapsed().as_millis() as u64;
     match outcome {
-        Ok((200, body)) if body.contains("mobile-shop-companion") => CompanionProbe {
+        Ok((200, body)) if body.contains("\"service\":\"companion\"") => CompanionProbe {
             ok: true,
             latency_ms,
             detail: "كمبيوتر المتجر رد".to_string(),
@@ -1069,110 +1632,210 @@ pub fn lan_probe(host: &str, port: u16) -> CompanionProbe {
     }
 }
 
-/// The one call a phone makes when it is told which computer it belongs to: prove
-/// the wire works, then introduce itself (`ADR-042`).
-///
-/// The address is saved on the phone whether or not the computer answers, because
-/// a shop owner pairs the handset in the morning with the PC still in a drawer, and
-/// the push is what has to wait. What the panel reports is the handshake, not hope.
+/// The one call a phone makes when it scans a pairing QR: prove the wire,
+/// then exchange proof of the code for its own device credential (`0067`).
+/// Returns the probe and, on success, `(device_id, device_secret)` for the
+/// phone to store; the pairing code itself is stored nowhere.
 pub fn lan_introduce(
     address: &str,
     pair_code: &str,
     device_name: &str,
     device_model: &str,
-) -> CompanionProbe {
+) -> (CompanionProbe, Option<(String, String)>) {
     let Some((host, port)) = split_host_address(address) else {
-        return CompanionProbe {
-            ok: false,
-            latency_ms: 0,
-            detail: "عنوان الكمبيوتر مكتوبش صح".to_string(),
-        };
+        return (
+            CompanionProbe {
+                ok: false,
+                latency_ms: 0,
+                detail: "عنوان الكمبيوتر مكتوبش صح".to_string(),
+            },
+            None,
+        );
     };
     let probe = lan_probe(&host, port);
     if !probe.ok {
-        return probe;
+        return (probe, None);
     }
-    match lan_hello(&host, port, pair_code, device_name, device_model) {
-        Ok(()) => CompanionProbe {
-            ok: true,
-            latency_ms: probe.latency_ms,
-            detail: format!("{} — والموبايل اتسجّل عنده", probe.detail),
-        },
-        Err(reason) => CompanionProbe {
-            ok: false,
-            latency_ms: probe.latency_ms,
-            detail: reason,
-        },
+    match lan_pair(&host, port, pair_code, device_name, device_model) {
+        Ok(credential) => (
+            CompanionProbe {
+                ok: true,
+                latency_ms: probe.latency_ms,
+                detail: format!("{} — والموبايل اتربط عنده", probe.detail),
+            },
+            Some(credential),
+        ),
+        Err(reason) => (
+            CompanionProbe {
+                ok: false,
+                latency_ms: probe.latency_ms,
+                detail: reason,
+            },
+            None,
+        ),
     }
 }
 
-/// Register this handset with the shop computer (`ADR-042`).
-///
-/// This is what puts a name on the desktop's connected list: a phone is paired
-/// because it spoke with the right code, not because somebody typed it in.
-pub fn lan_hello(host: &str, port: u16, pair_code: &str, name: &str, model: &str) -> Result<(), String> {
+/// The pairing exchange: HMAC proof of the QR code in, wrapped per-device
+/// secret out. The code never crosses the wire.
+fn lan_pair(
+    host: &str,
+    port: u16,
+    pair_code: &str,
+    name: &str,
+    model: &str,
+) -> Result<(String, String), String> {
+    let timestamp_ms = Timestamp::now().as_millis();
+    let nonce = generate_nonce();
+    let proof = pairing_proof(pair_code, name, model, timestamp_ms, &nonce);
     let body = serde_json::json!({
-        "pairCode": pair_code,
         "name": name,
         "model": model,
+        "timestampMs": timestamp_ms,
+        "nonce": nonce,
+        "proof": proof,
     })
     .to_string();
-    let (status, response) = lan_http(host, port, "POST", "/api/companion/hello", Some(&body))?;
+    let (status, response) = lan_http(host, port, "POST", "/api/companion/hello", Some(&body), &[])?;
+    if !(200..300).contains(&status) {
+        return Err(match status {
+            401 => "باركود الربط انتهى أو اتستخدم — افتح شاشة الربط على الكمبيوتر وامسح الباركود الجديد".to_string(),
+            429 => "محاولات كتير غلط — استنى كام دقيقة وحاول تاني".to_string(),
+            _ => lan_refusal_text(status, &response),
+        });
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&response).map_err(|_| "الكمبيوتر رد بحاجة مش مفهومة".to_string())?;
+    let device_id = value
+        .get("deviceId")
+        .and_then(|field| field.as_str())
+        .unwrap_or_default()
+        .to_string();
+    let wrap_nonce = value
+        .get("wrapNonce")
+        .and_then(|field| field.as_str())
+        .unwrap_or_default();
+    let wrapped = value
+        .get("wrappedSecret")
+        .and_then(|field| field.as_str())
+        .unwrap_or_default();
+    if device_id.is_empty() {
+        return Err("الكمبيوتر رد بحاجة مش مفهومة".to_string());
+    }
+    let secret = unwrap_device_secret(pair_code, wrap_nonce, wrapped)
+        .ok_or_else(|| "الكمبيوتر رد بحاجة مش مفهومة".to_string())?;
+    Ok((device_id, secret))
+}
+
+fn signed_headers(
+    device_id: &str,
+    device_secret: &str,
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Vec<(String, String)> {
+    let timestamp_ms = Timestamp::now().as_millis();
+    let nonce = generate_nonce();
+    let signature = device_signing_key(device_secret)
+        .map(|key| signature_for(&key, method, path, timestamp_ms, &nonce, body))
+        .unwrap_or_default();
+    vec![
+        ("X-Companion-Device".to_string(), device_id.to_string()),
+        ("X-Companion-Timestamp".to_string(), timestamp_ms.to_string()),
+        ("X-Companion-Nonce".to_string(), nonce),
+        ("X-Companion-Signature".to_string(), signature),
+    ]
+}
+
+/// A signed hello from an already-paired phone.
+pub fn lan_signed_hello(
+    host: &str,
+    port: u16,
+    device_id: &str,
+    device_secret: &str,
+    name: &str,
+    model: &str,
+) -> Result<(), String> {
+    let body = serde_json::json!({ "name": name, "model": model }).to_string();
+    let headers = signed_headers(device_id, device_secret, "POST", "/api/companion/hello", &body);
+    let (status, response) =
+        lan_http(host, port, "POST", "/api/companion/hello", Some(&body), &headers)?;
     if (200..300).contains(&status) {
         return Ok(());
     }
-    Err(lan_error_text(&response))
+    Err(lan_refusal_text(status, &response))
 }
 
-/// Hand one captured draft to the shop computer (`ADR-042`).
-fn lan_push_draft(host: &str, port: u16, draft: &CompanionIntakeDraft) -> Result<(), String> {
-    let body = serde_json::to_string(draft)
-        .map_err(|_| "المسودة ما اتكتبش بشكل سليم".to_string())?;
-    let (status, response) = lan_http(host, port, "POST", "/api/companion/intake", Some(&body))?;
+/// Hand one captured draft to the shop computer, HMAC-signed (`0067`). The
+/// shared code and any client-claimed product are cleared on the wire.
+fn lan_push_draft(
+    host: &str,
+    port: u16,
+    device_id: &str,
+    device_secret: &str,
+    draft: &CompanionIntakeDraft,
+) -> Result<(), String> {
+    let mut wire = draft.clone();
+    wire.pair_code = String::new();
+    wire.product_id = None;
+    wire.receipt_id = None;
+    let body =
+        serde_json::to_string(&wire).map_err(|_| "المسودة ما اتكتبش بشكل سليم".to_string())?;
+    let headers = signed_headers(
+        device_id,
+        device_secret,
+        "POST",
+        "/api/companion/intake",
+        &body,
+    );
+    let (status, response) =
+        lan_http(host, port, "POST", "/api/companion/intake", Some(&body), &headers)?;
     if (200..300).contains(&status) {
         return Ok(());
     }
-    Err(lan_error_text(&response))
+    Err(lan_refusal_text(status, &response))
 }
 
-/// What this phone is about to send: where to send it, and what is waiting.
+/// What this phone is about to send: where, as whom, and what is waiting.
 pub struct PendingPush {
     pub host: String,
     pub port: u16,
-    pub pair_code: String,
+    pub device_id: String,
+    pub device_secret: String,
     pub drafts: Vec<CompanionIntakeDraft>,
 }
 
-/// The code and address this phone was pointed at, or `None` when it never scanned
-/// a pairing QR (`ADR-042`).
+/// The address and device credential this phone holds, or `None` when it
+/// never scanned a pairing QR (`0067`).
 async fn host_target(
     conn: &mut sqlx::SqliteConnection,
-) -> Result<Option<(String, u16, String)>, DomainError> {
+) -> Result<Option<(String, u16, String, String)>, DomainError> {
     let Some(raw_host) = repo::get(conn, COMPANION_HOST_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
     else {
         return Ok(None);
     };
-    let pair_code = repo::get(conn, COMPANION_HOST_CODE_KEY)
+    let device_id = repo::get(conn, COMPANION_DEVICE_ID_KEY)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .unwrap_or_default();
+    let device_secret = repo::get(conn, COMPANION_DEVICE_SECRET_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
         .unwrap_or_default();
     let Some((host, port)) = split_host_address(&raw_host) else {
         return Ok(None);
     };
-    Ok(Some((host, port, pair_code)))
+    Ok(Some((host, port, device_id, device_secret)))
 }
 
-/// Remember which computer this phone sends its captures to (`ADR-042`).
-///
-/// `host` is the `ip:port` from the scanned payload, so the phone stores what it
-/// read rather than what a person retyped from a screen.
+/// Remember which computer this phone sends its captures to. The address
+/// only — a legacy stored pair code is deleted, never kept (`0067`).
 pub async fn save_host(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     host: &str,
-    pair_code: &str,
 ) -> Result<CompanionStatus, CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
@@ -1181,7 +1844,7 @@ pub async fn save_host(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    if split_host_address(host).is_none() || pair_code.trim().is_empty() {
+    if split_host_address(host).is_none() {
         return Err(CompanionLinkError::NoHostConfigured);
     }
     repo::set(
@@ -1193,18 +1856,54 @@ pub async fn save_host(
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
+    let _ = repo::delete(&mut conn, COMPANION_HOST_CODE_KEY).await;
+    build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await
+    .map_err(CompanionLinkError::from)
+}
+
+/// Store the device credential a successful pairing issued (`0067`).
+pub async fn save_device_credential(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    device_id: &str,
+    device_secret: &str,
+) -> Result<(), CompanionLinkError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    let now_ms = Timestamp::now().as_millis();
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    if device_id.trim().is_empty() || device_secret.trim().is_empty() {
+        return Err(CompanionLinkError::NotPaired);
+    }
     repo::set(
         &mut conn,
-        COMPANION_HOST_CODE_KEY,
-        pair_code.trim(),
+        COMPANION_DEVICE_ID_KEY,
+        device_id.trim(),
         &session.user_id().as_str(),
         now_ms,
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    build_status(&mut conn, now_ms)
-        .await
-        .map_err(CompanionLinkError::from)
+    repo::set(
+        &mut conn,
+        COMPANION_DEVICE_SECRET_KEY,
+        device_secret.trim(),
+        &session.user_id().as_str(),
+        now_ms,
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    let _ = repo::delete(&mut conn, COMPANION_HOST_CODE_KEY).await;
+    Ok(())
 }
 
 /// Check the operator may dial the shop computer, before any socket is opened.
@@ -1227,9 +1926,14 @@ pub async fn outbox_pending(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let Some((host, port, pair_code)) = host_target(&mut conn).await? else {
+    let Some((host, port, device_id, device_secret)) = host_target(&mut conn).await? else {
         return Err(CompanionLinkError::NoHostConfigured);
     };
+    if device_id.is_empty() || device_secret.is_empty() {
+        // Address known, credential missing: paired before `0067` or never
+        // finished pairing. One fresh QR scan fixes it.
+        return Err(CompanionLinkError::NotPaired);
+    }
     let raw = repo::get(&mut conn, COMPANION_OUTBOX_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
@@ -1238,12 +1942,6 @@ pub async fn outbox_pending(
         .unwrap_or_default()
         .into_iter()
         .filter(|draft| draft.pushed_at.is_none())
-        .map(|mut draft| {
-            // The stamp is the code the shop uses today, so rotating it and
-            // rescanning the QR fixes a whole waiting queue at once (`ADR-042`).
-            draft.pair_code = pair_code.clone();
-            draft
-        })
         .collect();
     if drafts.is_empty() {
         return Ok(None);
@@ -1251,7 +1949,8 @@ pub async fn outbox_pending(
     Ok(Some(PendingPush {
         host,
         port,
-        pair_code,
+        device_id,
+        device_secret,
         drafts,
     }))
 }
@@ -1261,22 +1960,19 @@ pub fn push_pending(pending: PendingPush) -> Vec<(String, Result<(), String>)> {
     let PendingPush {
         host,
         port,
-        pair_code: _pair_code,
+        device_id,
+        device_secret,
         drafts,
     } = pending;
     let mut results = Vec::with_capacity(drafts.len());
     for draft in drafts {
-        let outcome = lan_push_draft(&host, port, &draft);
+        let outcome = lan_push_draft(&host, port, &device_id, &device_secret, &draft);
         results.push((draft.id, outcome));
     }
     results
 }
 
 /// Write back what the wire said (`ADR-042`).
-///
-/// A delivered draft is marked with the time it left, not with a claim that it is
-/// in the ledger: the desktop decides that, and the phone has no business saying
-/// otherwise.
 pub async fn record_push_results(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -1334,16 +2030,17 @@ pub async fn record_push_results(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     }
-    build_status(&mut conn, now_ms)
-        .await
-        .map_err(CompanionLinkError::from)
+    build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await
+    .map_err(CompanionLinkError::from)
 }
 
 /// Put one capture into this device's outbox (`ADR-042`).
-///
-/// The phone never edits its own catalogue with a capture: the item only becomes
-/// real on the computer that owns the ledger. So this writes a queue row and
-/// nothing else, which is also why the helper needs no schema of its own.
 pub async fn save_capture(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -1351,7 +2048,6 @@ pub async fn save_capture(
 ) -> Result<CompanionStatus, CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
-    validate_intake_draft(draft).map_err(|_| CompanionLinkError::DraftRefused)?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -1367,6 +2063,8 @@ pub async fn save_capture(
     stored.product_id = None;
     stored.receipt_id = None;
     stored.note = None;
+    stored.pair_code = String::new();
+    validate_intake_draft(&stored).map_err(|_| CompanionLinkError::DraftRefused)?;
     let raw = repo::get(&mut conn, COMPANION_OUTBOX_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
@@ -1375,10 +2073,6 @@ pub async fn save_capture(
         .unwrap_or_default();
     queue.retain(|existing| existing.id != stored.id);
     queue.insert(0, stored);
-    // Captures the computer already took are history rather than a backlog: the
-    // newest ten stay so the list can be read after a push, while a queue whose
-    // *waiting* rows have grown past the limit is refused instead of trimmed —
-    // dropping an unsent capture would be the worse outcome (`ADR-042`).
     if queue
         .iter()
         .filter(|draft| draft.pushed_at.is_none())
@@ -1406,9 +2100,14 @@ pub async fn save_capture(
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    build_status(&mut conn, now_ms)
-        .await
-        .map_err(CompanionLinkError::from)
+    build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await
+    .map_err(CompanionLinkError::from)
 }
 
 /// Drop the delivered part of this phone's queue (`ADR-042`).
@@ -1442,25 +2141,27 @@ pub async fn clear_outbox(
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    build_status(&mut conn, now_ms)
-        .await
-        .map_err(CompanionLinkError::from)
+    build_status(
+        &mut conn,
+        &session.user_id().as_str(),
+        is_manager(&session),
+        now_ms,
+    )
+    .await
+    .map_err(CompanionLinkError::from)
 }
 
-/// The item a draft belongs to: the one it names, the one its barcode matches, or
-/// a new one — created with `Disposition` from the draft and no price, because a
-/// capture is not a price list (`ADR-042`).
+/// The item a draft belongs to: the desktop's own earlier resolution, the
+/// one its barcode matches, or a new one. A client-claimed `product_id` is
+/// never consulted (`0067`) — it was cleared at intake, and the only
+/// `resolved` value here is what the desktop itself wrote.
 async fn product_for_draft(
     catalog: &CatalogContext,
     session: &Session,
     draft: &CompanionIntakeDraft,
+    resolved: Option<&str>,
 ) -> Result<String, CompanionLinkError> {
-    if let Some(existing) = draft
-        .product_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-    {
+    if let Some(existing) = resolved.map(str::trim).filter(|value| !value.is_empty()) {
         return Ok(existing.to_string());
     }
     let barcode = draft.barcode.trim();
@@ -1485,11 +2186,6 @@ async fn product_for_draft(
     .await
     .map_err(|error| CompanionLinkError::Carried(error.code()))?;
     if !draft.imeis.is_empty() || disposition == Disposition::Serialized {
-        // A product created for a capture that carries IMEIs is serial-tracked from
-        // its first receipt. `products.tracking` defaults to `none`, and a receipt
-        // that names IMEIs against such a product is refused — the phone would be
-        // told its own capture is not receivable after the desk had already made
-        // the item. The shop's own used-phone creation sets the same mode.
         let mut conn = catalog
             .pool
             .acquire()
@@ -1506,12 +2202,36 @@ async fn product_for_draft(
     Ok(created.id.as_str())
 }
 
-/// Apply one inbox draft: the item, the receipt, the IMEIs, the cover photo.
-///
-/// The receive goes through `ADR-019`'s audited path rather than a companion one,
-/// so a phone capture cannot smuggle stock into the ledger without the ordinary
-/// checks. When the receipt fails the draft keeps the product it created, so a
-/// second attempt does not invent the item twice (`ADR-042`).
+/// Read one durable inbox row (migrating legacy state first).
+async fn read_intake(
+    pool: &SqlitePool,
+    intake_id: &str,
+    now_ms: i64,
+) -> Result<companion_repo::IntakeRow, CompanionLinkError> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    companion_repo::get_intake(&mut conn, intake_id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(CompanionLinkError::IntakeGone)
+}
+
+fn draft_from_row(row: &companion_repo::IntakeRow) -> Result<CompanionIntakeDraft, CompanionLinkError> {
+    let mut draft: CompanionIntakeDraft =
+        serde_json::from_str(&row.intake_json).map_err(|_| DomainError::StorageUnavailable)?;
+    draft.id = row.id.clone();
+    draft.product_id = row.resolved_product_id.clone();
+    Ok(draft)
+}
+
+/// Apply one inbox draft from the durable store: the item, the receipt, the
+/// IMEIs, the cover photo. Accepting an already-accepted draft is an
+/// idempotent success; a rejected one is gone. The receive goes through the
+/// audited purchase-document path with the draft id as request identity, so
+/// the carton lands once even across a crash (`0067`).
 pub async fn accept_intake(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -1520,32 +2240,27 @@ pub async fn accept_intake(
     intake_id: &str,
 ) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
     let actor = session.user_id().as_str();
 
-    // The queue read is its own connection, released before any other service is
-    // asked to work. An in-memory shop has exactly one connection to give, so a
-    // connection held across `create`/`receive_with_units` would make their first
-    // query wait for a slot that only this function could free — and the desk would
-    // be told "product not found" for a receipt that never ran (`ADR-042`).
-    let draft = {
+    let row = read_intake(pool, intake_id, now_ms).await?;
+    let draft = draft_from_row(&row)?;
+    if row.status == "accepted" {
         let mut conn = pool
             .acquire()
             .await
             .map_err(|_| DomainError::StorageUnavailable)?;
-        let raw = repo::get(&mut conn, COMPANION_INTAKES_KEY)
+        let status = build_status(&mut conn, &actor, true, now_ms)
             .await
-            .map_err(|_| DomainError::StorageUnavailable)?;
-        intake_queue(raw)
-            .into_iter()
-            .find(|draft| draft.id == intake_id)
-            .ok_or(CompanionLinkError::IntakeGone)?
-    };
-    // An expense draft is not stock and must never reach the receiving path
-    // (`ADR-043`). It applies through the same use case the expenses screen calls —
-    // owner permission, one write, one audit row — and then leaves the inbox like any
-    // other draft.
+            .map_err(CompanionLinkError::from)?;
+        let mut applied = draft;
+        applied.pushed_at = Some(now_ms);
+        return Ok((status, applied));
+    }
+    if row.status != "pending" {
+        return Err(CompanionLinkError::IntakeGone);
+    }
     if draft_kind(&draft) == Some(DraftKind::Expense) {
         return accept_expense_intake(pool, tokens, &draft, intake_id).await;
     }
@@ -1553,24 +2268,16 @@ pub async fn accept_intake(
         return Err(CompanionLinkError::IntakeNotReceivable);
     }
 
-    let product_id = product_for_draft(catalog, &session, &draft).await?;
-    // The item is written down before the receipt is attempted, so a stock refusal
-    // leaves a draft that names what it already created and a second try does not
-    // invent the item twice.
+    let product_id =
+        product_for_draft(catalog, &session, &draft, row.resolved_product_id.as_deref()).await?;
+    // The resolved item is written down before the receipt is attempted, so
+    // a stock refusal leaves a draft that names what it already created.
     {
         let mut conn = pool
             .acquire()
             .await
             .map_err(|_| DomainError::StorageUnavailable)?;
-        let raw = repo::get(&mut conn, COMPANION_INTAKES_KEY)
-            .await
-            .map_err(|_| DomainError::StorageUnavailable)?;
-        let mut queue = intake_queue(raw);
-        if let Some(row) = queue.iter_mut().find(|row| row.id == intake_id) {
-            row.product_id = Some(product_id.clone());
-        }
-        let json = serde_json::to_string(&queue).map_err(|_| DomainError::StorageUnavailable)?;
-        repo::set(&mut conn, COMPANION_INTAKES_KEY, &json, &actor, now_ms)
+        companion_repo::set_intake_resolved_product(&mut conn, intake_id, &product_id)
             .await
             .map_err(|_| DomainError::StorageUnavailable)?;
     }
@@ -1588,8 +2295,6 @@ pub async fn accept_intake(
             )
             .await
             {
-                // A photo is a bonus on a receipt. Failing the stock over it would
-                // be the worse lie, so the reason is written down instead.
                 note = Some(format!(
                     "الصورة ما اتخزنتش على الصنف — كود الخطأ: {}",
                     error.code()
@@ -1597,8 +2302,6 @@ pub async fn accept_intake(
             }
         }
         if photo_count > 1 {
-            // The number of leftovers is the phone's business; the shop only needs
-            // to know the cover took the first one and the rest stayed where they were.
             let extra =
                 "أول صورة بس هي اللي بتتخزن كغلاف على الكمبيوتر — الباقي فاضل على الموبايل".to_string();
             note = Some(match note {
@@ -1608,10 +2311,6 @@ pub async fn accept_intake(
         }
     }
 
-    // Through the same purchase-invoice door as the desk (`0060`/`0061`):
-    // one line, no merchant named by the phone, paid in full so no balance
-    // is invented, and the draft's own id as the request identity — if the
-    // desk accepts twice after a crash, the carton still lands once.
     let total_minor = draft
         .quantity
         .checked_mul(draft.unit_cost_minor)
@@ -1641,7 +2340,7 @@ pub async fn accept_intake(
     .map_err(|error| CompanionLinkError::Carried(error.code()))?;
 
     let mut applied = draft;
-    applied.product_id = Some(product_id);
+    applied.product_id = Some(product_id.clone());
     applied.note = note;
     applied.pushed_at = Some(now_ms);
 
@@ -1649,51 +2348,47 @@ pub async fn accept_intake(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let raw = repo::get(&mut conn, COMPANION_INTAKES_KEY)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
-    let mut queue = intake_queue(raw);
-    queue.retain(|row| row.id != intake_id);
-    let json = serde_json::to_string(&queue).map_err(|_| DomainError::StorageUnavailable)?;
-    repo::set(&mut conn, COMPANION_INTAKES_KEY, &json, &actor, now_ms)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
+    companion_repo::decide_intake(
+        &mut conn,
+        intake_id,
+        "accepted",
+        &actor,
+        now_ms,
+        Some(&product_id),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
     repo::set(&mut conn, COMPANION_LAST_LINK_KEY, &now_ms.to_string(), &actor, now_ms)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let status = build_status(&mut conn, now_ms)
+    let status = build_status(&mut conn, &actor, true, now_ms)
         .await
         .map_err(CompanionLinkError::from)?;
     Ok((status, applied))
 }
 
-/// Apply one expense draft from the phone (`ADR-043`).
-///
-/// The desktop is the only side that writes the ledger, so the phone's job ends at
-/// "the computer has it". The money rules are the section's own: a drawer expense
-/// needs an open shift and reduces its expected cash, an outside one names no shift.
-/// When the drawer is closed the refusal travels back as the same code the section
-/// shows, rather than the draft being attached to a till that is not there.
+/// Apply one expense draft from the phone (`ADR-043`, `0067`): idempotent by
+/// intake id, so a replay records the money once. A drawer expense with no
+/// open shift is refused and the draft stays pending.
 async fn accept_expense_intake(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     draft: &CompanionIntakeDraft,
     intake_id: &str,
 ) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
-    // Same authorization as the inbox itself: only the owner applies what arrived,
-    // and `record_shop_expense` checks it again on its own door.
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let actor = session.user_id().as_str();
     let now_ms = Timestamp::now().as_millis();
     let note = draft.expense_note.trim();
-    shift_use_cases::record_shop_expense(
+    let expense_id = shift_use_cases::record_shop_expense_for_intake(
         pool,
         tokens,
         &draft.expense_category,
         draft.expense_amount_minor,
         (!note.is_empty()).then_some(note),
         &draft.expense_paid_from,
+        intake_id,
     )
     .await
     .map_err(|error| CompanionLinkError::Carried(error.code()))?;
@@ -1708,67 +2403,45 @@ async fn accept_expense_intake(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let raw = repo::get(&mut conn, COMPANION_INTAKES_KEY)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
-    let mut queue = intake_queue(raw);
-    queue.retain(|row| row.id != intake_id);
-    let json = serde_json::to_string(&queue).map_err(|_| DomainError::StorageUnavailable)?;
-    repo::set(&mut conn, COMPANION_INTAKES_KEY, &json, &actor, now_ms)
-        .await
-        .map_err(|_| DomainError::StorageUnavailable)?;
+    companion_repo::decide_intake(
+        &mut conn,
+        intake_id,
+        "accepted",
+        &actor,
+        now_ms,
+        Some(&expense_id),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
     repo::set(&mut conn, COMPANION_LAST_LINK_KEY, &now_ms.to_string(), &actor, now_ms)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let status = build_status(&mut conn, now_ms)
+    let status = build_status(&mut conn, &actor, true, now_ms)
         .await
         .map_err(CompanionLinkError::from)?;
     Ok((status, applied))
 }
 
-/// Read the stored inbox back into drafts. A value that cannot be parsed is an
-/// empty queue, never a fabricated one.
-fn intake_queue(raw: Option<String>) -> Vec<CompanionIntakeDraft> {
-    raw.and_then(|value| serde_json::from_str::<Vec<CompanionIntakeDraft>>(&value).ok())
-        .unwrap_or_default()
-}
-
-/// Refuse one inbox draft without applying it (`ADR-042`).
-///
-/// The phone is not told: it already learned that the computer received the draft,
-/// which is the only thing its own queue can honestly record.
+/// Refuse one inbox draft without applying it. The decided row stays, so a
+/// resent copy of the same draft does not come back (`0067`).
 pub async fn reject_intake(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     intake_id: &str,
 ) -> Result<CompanionStatus, CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::ManageCatalog)?;
+    require_companion_admin(&session)?;
     let now_ms = Timestamp::now().as_millis();
+    let actor = session.user_id().as_str();
     let mut conn = pool
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let raw = repo::get(&mut conn, COMPANION_INTAKES_KEY)
+    migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    companion_repo::decide_intake(&mut conn, intake_id, "rejected", &actor, now_ms, None)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let queue: Vec<CompanionIntakeDraft> = raw
-        .and_then(|value| serde_json::from_str::<Vec<CompanionIntakeDraft>>(&value).ok())
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|draft| draft.id != intake_id)
-        .collect();
-    let json = serde_json::to_string(&queue).map_err(|_| DomainError::StorageUnavailable)?;
-    repo::set(
-        &mut conn,
-        COMPANION_INTAKES_KEY,
-        &json,
-        &session.user_id().as_str(),
-        now_ms,
-    )
-    .await
-    .map_err(|_| DomainError::StorageUnavailable)?;
-    build_status(&mut conn, now_ms)
+    build_status(&mut conn, &actor, true, now_ms)
         .await
         .map_err(CompanionLinkError::from)
 }

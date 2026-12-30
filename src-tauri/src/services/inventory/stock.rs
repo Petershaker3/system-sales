@@ -57,7 +57,8 @@ use crate::domain::costing::fifo::{FifoLayer, FifoPosition};
 use crate::domain::costing::moving_average::AveragePosition;
 use crate::domain::costing::CostError;
 use crate::domain::identity::{
-    DomainError, OwnerApproval, Permission, Sensitivity, Session, Timestamp, UserId,
+    approval_kind, ApprovalOperation, DomainError, OwnerApproval, Permission, Sensitivity,
+    Session, Timestamp, UserId,
 };
 use crate::domain::organisation::{CostMethod, DepartmentError, DepartmentId};
 use crate::domain::supplier::{SupplierError, SupplierName};
@@ -373,12 +374,27 @@ pub struct StockOutcome {
 async fn authorize(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
-    sensitivity: Sensitivity,
+    operation: Option<ApprovalOperation>,
 ) -> Result<(Session, Option<OwnerApproval>), StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    let approval = session.require_sensitivity(sensitivity, Timestamp::now())?;
+    let approval = match &operation {
+        Some(operation) => session.require_sensitivity_for(operation, Timestamp::now())?,
+        None => None,
+    };
     Ok((session, approval))
+}
+
+/// The approval a receipt needs: opening stock is sensitive and binds to
+/// `stock_opening_receive`; a supplier delivery is routine.
+fn receipt_operation(sensitivity: Sensitivity, amount_minor: i64) -> Option<ApprovalOperation> {
+    match sensitivity {
+        Sensitivity::Sensitive => Some(
+            ApprovalOperation::new(approval_kind::STOCK_OPENING_RECEIVE)
+                .with_amount(amount_minor),
+        ),
+        Sensitivity::Routine => None,
+    }
 }
 
 /// Refuse an unknown product before anything is read or written for it.
@@ -1002,7 +1018,11 @@ pub async fn receive_with_paperwork(
     let parsed_imeis = Imei::parse_batch(imeis)?;
     let paperwork = paperwork.trimmed();
 
-    let (session, approval) = authorize(pool, tokens, sensitivity).await?;
+    let amount_minor = quantity
+        .checked_mul(unit_cost_minor)
+        .ok_or(CostError::Overflow)?;
+    let (session, approval) =
+        authorize(pool, tokens, receipt_operation(sensitivity, amount_minor)).await?;
     let now = Timestamp::now();
 
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
@@ -1247,7 +1267,7 @@ pub async fn receive_document(
         ReceiptKind::Opening => Sensitivity::Sensitive,
         ReceiptKind::Supplier => Sensitivity::Routine,
     };
-    let (session, approval) = authorize(pool, tokens, sensitivity).await?;
+    let (session, approval) = authorize(pool, tokens, receipt_operation(sensitivity, total_minor)).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
 
@@ -1502,7 +1522,7 @@ pub async fn register_stock_unit(
     imei: &str,
     color: Option<&str>,
 ) -> Result<UnitRecord, StockServiceError> {
-    let (session, _) = authorize(pool, tokens, Sensitivity::Routine).await?;
+    let (session, _) = authorize(pool, tokens, None).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
     let imei = Imei::parse(imei)?;
@@ -1933,7 +1953,7 @@ pub async fn remove_with_reason(
             return Err(StockError::ReceiptNoteInvalid.into());
         }
     }
-    let (session, _) = authorize(pool, tokens, Sensitivity::Routine).await?;
+    let (session, _) = authorize(pool, tokens, None).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
 
@@ -2157,7 +2177,7 @@ pub async fn list_all_units_in_stock(
 ) -> Result<Vec<UnitRecord>, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
+    let can_view_cost = session.is_manager_account();
 
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
     let mut units = unit_repo::list_all_in_stock_for_active_products(&mut conn)
@@ -2191,9 +2211,7 @@ pub async fn list_stock_totals(
 ) -> Result<Vec<StockTotalView>, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    if !session.role().allows(Permission::ViewCostAndProfit) {
-        return Err(DomainError::PermissionDenied.into());
-    }
+    session.require_manager_account()?;
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
     let ids = repo::list_active_product_ids(&mut conn)
         .await
@@ -2319,7 +2337,7 @@ pub async fn list_receipts(
 ) -> Result<Vec<ReceiptRow>, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
+    let can_view_cost = session.is_manager_account();
     let limit = limit.clamp(1, 500);
 
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
@@ -2485,7 +2503,15 @@ pub async fn reconcile_stock_count_session(
     note: Option<&str>,
     session_items: &[StockCountSessionItem],
 ) -> Result<StockCountReconcileOutcome, StockServiceError> {
-    let (session, approval) = authorize(pool, tokens, Sensitivity::Sensitive).await?;
+    // Bound to the count session when there is one (the UI's main path);
+    // a session-less single adjustment binds kind only, exactly.
+    let count_operation = match session_id.map(str::trim).filter(|id| !id.is_empty()) {
+        Some(id) => {
+            ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE).with_target(id)
+        }
+        None => ApprovalOperation::new(approval_kind::STOCK_COUNT_RECONCILE),
+    };
+    let (session, approval) = authorize(pool, tokens, Some(count_operation)).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
 
@@ -2903,7 +2929,7 @@ pub async fn list_suppliers(
 ) -> Result<Vec<SupplierView>, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
+    let can_view_cost = session.is_manager_account();
 
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
     let rows = supplier_repo::list_supplier_summaries(&mut conn)
@@ -2937,7 +2963,7 @@ pub async fn create_supplier(
     let phone = clean_supplier_text(phone, 40)?;
     let note = clean_supplier_text(note, 300)?;
 
-    let (session, _) = authorize(pool, tokens, Sensitivity::Routine).await?;
+    let (session, _) = authorize(pool, tokens, None).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
     let name_key = supplier_name_key(name.as_str());
@@ -3064,7 +3090,7 @@ pub async fn list_purchase_invoices(
 ) -> Result<Vec<PurchaseInvoiceView>, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    let can_view_cost = session.role().allows(Permission::ViewCostAndProfit);
+    let can_view_cost = session.is_manager_account();
     let limit = limit.clamp(1, 500);
     let offset = offset.clamp(0, 1_000_000);
 
@@ -3167,7 +3193,7 @@ pub async fn record_supplier_payment(
     };
     let note = clean_supplier_text(note, RECEIPT_NOTE_MAX_CHARS)?;
 
-    let (session, _) = authorize(pool, tokens, Sensitivity::Routine).await?;
+    let (session, _) = authorize(pool, tokens, None).await?;
     let now = Timestamp::now();
     let actor = session.user_id();
 
@@ -3359,7 +3385,14 @@ pub async fn owner_edit_stock(
         return Err(StockError::SupplierConflict.into());
     }
 
-    let (session, approval) = authorize(pool, tokens, Sensitivity::Sensitive).await?;
+    let (session, approval) = authorize(
+        pool,
+        tokens,
+        Some(
+            ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(product_id),
+        ),
+    )
+    .await?;
     let now = Timestamp::now();
     let actor = session.user_id();
 

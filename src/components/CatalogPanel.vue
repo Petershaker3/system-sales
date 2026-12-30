@@ -466,7 +466,8 @@ async function submit(): Promise<void> {
             categoryId,
             clearCategory: categoryId === null,
           }),
-        `تعديل مخزون «${formName.value}»`
+        `تعديل مخزون «${formName.value}»`,
+        { kind: 'stock_owner_edit', target: productId }
       );
       if (outcome.status === 'cancelled') return;
       error.value = '';

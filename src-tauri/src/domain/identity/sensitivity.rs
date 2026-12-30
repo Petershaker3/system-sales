@@ -46,20 +46,128 @@ pub enum Sensitivity {
 /// not wait around for the next operation.
 pub const OWNER_APPROVAL_TTL_MS: i64 = 2 * 60 * 1000;
 
-/// An owner approval waiting on a session: who approved, and when.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The operation an approval was granted for: kind, and where the screen and
+/// the service both know them exactly, the target and the amount.
+///
+/// Binding is the point (security review §6): an approval the owner typed for
+/// a small return must not spend on a different sensitive operation inside
+/// its two minutes. The descriptor travels from the screen that asked
+/// (`withOwnerApproval`) through `approve_with_owner_pin` onto the session
+/// row; the service that spends it declares the descriptor it expects and
+/// [`ApprovalOperation::matches`] decides. Kind always binds. Amount and
+/// target bind whenever the spending service declares them — cash-out
+/// operations always declare the amount, invoice operations the invoice —
+/// so an approval granted without them cannot spend there either.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ApprovalOperation {
+    kind: String,
+    target: Option<String>,
+    amount_minor: Option<i64>,
+}
+
+impl ApprovalOperation {
+    pub fn new(kind: &str) -> Self {
+        Self { kind: kind.to_string(), target: None, amount_minor: None }
+    }
+
+    pub fn with_target(mut self, target: impl Into<String>) -> Self {
+        self.target = Some(target.into());
+        self
+    }
+
+    pub fn with_amount(mut self, amount_minor: i64) -> Self {
+        self.amount_minor = Some(amount_minor);
+        self
+    }
+
+    pub fn from_parts(kind: String, target: Option<String>, amount_minor: Option<i64>) -> Self {
+        Self { kind, target, amount_minor }
+    }
+
+    pub fn kind(&self) -> &str { &self.kind }
+    pub fn target(&self) -> Option<&str> { self.target.as_deref() }
+    pub fn amount_minor(&self) -> Option<i64> { self.amount_minor }
+
+    /// Whether this granted operation may spend on `expected`.
+    ///
+    /// Exact, fail-closed (external review P1): kind, target and amount must
+    /// all be identical, including absence. An incomplete descriptor — one
+    /// side naming a target/amount the other does not — never matches
+    /// loosely, so an approval granted for one invoice/amount cannot spend
+    /// on a service that forgot to declare its own, and vice versa.
+    pub fn matches(&self, expected: &ApprovalOperation) -> bool {
+        self.kind == expected.kind
+            && self.target == expected.target
+            && self.amount_minor == expected.amount_minor
+    }
+}
+
+/// Closed vocabulary of operation kinds an approval can bind to. The frontend
+/// mirrors these strings (`src/shell/approval.ts`); an unknown kind is refused
+/// at the command boundary rather than stamped.
+pub mod approval_kind {
+    pub const SALE_DISCOUNT: &str = "sale_discount";
+    pub const SALE_CANCEL: &str = "sale_cancel";
+    pub const SALE_RETURN: &str = "sale_return";
+    pub const SALE_EXCHANGE: &str = "sale_exchange";
+    pub const STOCK_OPENING_RECEIVE: &str = "stock_opening_receive";
+    pub const STOCK_COUNT_RECONCILE: &str = "stock_count_reconcile";
+    pub const STOCK_OWNER_EDIT: &str = "stock_owner_edit";
+    pub const USED_PHONE_OPENING: &str = "used_phone_opening";
+    pub const USED_PHONE_PAYOUT: &str = "used_phone_payout";
+    pub const WALLET_OPENING_EDIT: &str = "wallet_opening_edit";
+    pub const BACKUP_RESTORE_SAVED: &str = "backup_restore_saved";
+    pub const OWNER_DRAW: &str = "owner_draw";
+    pub const DRAWER_EXPENSE: &str = "drawer_expense";
+    pub const REPAIR_PART_DISPOSITION: &str = "repair_part_disposition";
+    pub const REPAIR_LEGACY_PARTS_ACK: &str = "repair_legacy_parts_ack";
+    pub const REPAIR_HISTORICAL_COST: &str = "repair_historical_cost";
+    pub const REPAIR_MANUAL_CANCELLATION_DATE: &str = "repair_manual_cancellation_date";
+    pub const REPAIR_STATUS: &str = "repair_status";
+    pub const REPAIR_PART_LINES_CONFIRM: &str = "repair_part_lines_confirm";
+    pub const REPAIR_DELIVER: &str = "repair_deliver";
+    pub const REPAIR_UPDATE: &str = "repair_update";
+    pub const REPAIR_CANCEL_REFUND: &str = "repair_cancel_refund";
+
+    pub const ALL: &[&str] = &[
+        SALE_DISCOUNT, SALE_CANCEL, SALE_RETURN, SALE_EXCHANGE,
+        STOCK_OPENING_RECEIVE, STOCK_COUNT_RECONCILE, STOCK_OWNER_EDIT,
+        USED_PHONE_OPENING, USED_PHONE_PAYOUT, WALLET_OPENING_EDIT,
+        BACKUP_RESTORE_SAVED, OWNER_DRAW, DRAWER_EXPENSE,
+        REPAIR_PART_DISPOSITION, REPAIR_LEGACY_PARTS_ACK, REPAIR_HISTORICAL_COST,
+        REPAIR_MANUAL_CANCELLATION_DATE, REPAIR_STATUS, REPAIR_PART_LINES_CONFIRM,
+        REPAIR_DELIVER, REPAIR_UPDATE, REPAIR_CANCEL_REFUND,
+    ];
+
+    pub fn is_known(kind: &str) -> bool { ALL.contains(&kind) }
+}
+
+/// An owner approval waiting on a session: who approved, when, and for what.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OwnerApproval {
     approved_by: UserId,
     approved_at: Timestamp,
+    operation: Option<ApprovalOperation>,
 }
 
 impl OwnerApproval {
-    /// Record an approval `approved_by` granted at `approved_at`.
+    /// Record an approval with no operation bound. Only a row written before
+    /// `0068` reads back this way; it can no longer spend on anything, because
+    /// every sensitive operation now declares what it expects.
     pub fn granted(approved_by: UserId, approved_at: Timestamp) -> Self {
-        Self {
-            approved_by,
-            approved_at,
-        }
+        Self { approved_by, approved_at, operation: None }
+    }
+
+    pub fn granted_for(
+        approved_by: UserId,
+        approved_at: Timestamp,
+        operation: ApprovalOperation,
+    ) -> Self {
+        Self { approved_by, approved_at, operation: Some(operation) }
+    }
+
+    pub fn operation(&self) -> Option<&ApprovalOperation> {
+        self.operation.as_ref()
     }
 
     /// The manager whose PIN was entered.
@@ -86,36 +194,59 @@ impl Session {
     /// The fourth authorization axis: the owner's approval for sensitive work.
     ///
     /// Consulted after `Session::authorize` has already approved role and
-    /// assurance. Routine work returns `Ok(None)`. Sensitive work returns the
-    /// approval it will spend, so the service can consume exactly that one
-    /// inside its transaction and name the approver in its audit row; without
-    /// a fresh approval it is refused with
-    /// [`DomainError::OwnerApprovalRequired`], whose remedy is always the same
-    /// — the owner enters the PIN.
-    ///
-    /// The one exception is the open shop (`ADR-039`): while the device has no
-    /// account, the approval has nothing to protect. It exists so a seller left
-    /// at an unattended till cannot cancel a sale or move stock; in an open shop
-    /// there is no seller, no second account and no PIN to type — only the owner,
-    /// standing at their own counter, who is already this session. So a sensitive
-    /// operation carries its own approval, and the audit names the open row as
-    /// both operator and approver, which is the truth.
+    /// assurance. Routine work returns `Ok(None)`. Sensitive work must declare
+    /// its operation through [`Session::require_sensitivity_for`]; this entry
+    /// point refuses it, so a call site that forgot to bind its operation
+    /// fails closed instead of spending an approval granted for something
+    /// else.
     pub fn require_sensitivity(
         &self,
         sensitivity: Sensitivity,
-        now: Timestamp,
+        _now: Timestamp,
     ) -> Result<Option<OwnerApproval>, DomainError> {
         match sensitivity {
             Sensitivity::Routine => Ok(None),
             Sensitivity::Sensitive if self.is_open_mode() => {
-                Ok(Some(OwnerApproval::granted(self.user_id(), now)))
+                Err(DomainError::OwnerAccountSetupRequired)
             }
-            Sensitivity::Sensitive => match self.owner_approval() {
-                Some(approval) if approval.is_fresh(now, OWNER_APPROVAL_TTL_MS) => {
-                    Ok(Some(approval))
-                }
-                _ => Err(DomainError::OwnerApprovalRequired),
-            },
+            Sensitivity::Sensitive => Err(DomainError::OwnerApprovalRequired),
         }
     }
+
+    /// Sensitive work, bound to the operation it is about to perform.
+    ///
+    /// Returns the approval it will spend, so the service can consume exactly
+    /// that one inside its transaction and name the approver in its audit
+    /// row. The approval must be fresh *and* granted for this operation
+    /// ([`ApprovalOperation::matches`]); anything else is
+    /// [`DomainError::OwnerApprovalRequired`], whose remedy is always the
+    /// same — the owner enters the PIN for this operation.
+    ///
+    /// The open shop (`ADR-039`) no longer approves itself. Routine selling
+    /// stays free without an account, but a sensitive operation is exactly
+    /// where "anyone at the till" stops being the owner: with no account and
+    /// no PIN there is nobody to approve, so the answer is
+    /// [`DomainError::OwnerAccountSetupRequired`] and the screen offers the
+    /// one-time claim (name, password, PIN) before retrying.
+    pub fn require_sensitivity_for(
+        &self,
+        operation: &ApprovalOperation,
+        now: Timestamp,
+    ) -> Result<Option<OwnerApproval>, DomainError> {
+        if self.is_open_mode() {
+            return Err(DomainError::OwnerAccountSetupRequired);
+        }
+        match self.owner_approval() {
+            Some(approval)
+                if approval.is_fresh(now, OWNER_APPROVAL_TTL_MS)
+                    && approval
+                        .operation()
+                        .map_or(false, |granted| granted.matches(operation)) =>
+            {
+                Ok(Some(approval.clone()))
+            }
+            _ => Err(DomainError::OwnerApprovalRequired),
+        }
+    }
+
 }

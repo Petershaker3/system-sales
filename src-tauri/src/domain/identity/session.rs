@@ -285,7 +285,38 @@ impl Session {
     /// spent by the operation's transaction, both in the database, never by
     /// mutating a `Session` value that could outlive the row it was read from.
     pub fn owner_approval(&self) -> Option<OwnerApproval> {
-        self.owner_approval
+        self.owner_approval.clone()
+    }
+
+    /// A claimed manager account — not the open till wearing the manager role.
+    ///
+    /// Cost, profit, wallet money and shop-wide reports key off this, never
+    /// off the bare role: the open row is a manager so routine work runs
+    /// without an account, and that must not widen into the owner's figures
+    /// before the owner has claimed the account and set a PIN.
+    pub fn is_manager_account(&self) -> bool {
+        self.role == Role::Manager && !self.open_mode
+    }
+
+    /// Refuse owner-only work while the shop has no account yet.
+    ///
+    /// The remedy is the one-time claim, so the error says exactly that
+    /// instead of a bare permission refusal the screen cannot act on.
+    pub fn require_owner_account(&self) -> Result<(), DomainError> {
+        if self.open_mode {
+            Err(DomainError::OwnerAccountSetupRequired)
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Owner-only work: a claimed manager, with the claim prompt while open.
+    pub fn require_manager_account(&self) -> Result<(), DomainError> {
+        self.require_owner_account()?;
+        if self.role != Role::Manager {
+            return Err(DomainError::PermissionDenied);
+        }
+        Ok(())
     }
 
     /// Whether the owner still owes a forced password change.
@@ -324,6 +355,13 @@ impl Session {
             return Err(DomainError::PermissionDenied);
         }
         if permission.requires_reauthenticated() && self.assurance != Assurance::Reauthenticated {
+            // Cost/profit, users and settings in an open shop are not a stale
+            // password — there is no password yet. Name the real remedy so
+            // the screen offers the one-time owner claim instead of a
+            // password field nobody can answer.
+            if self.open_mode {
+                return Err(DomainError::OwnerAccountSetupRequired);
+            }
             return Err(DomainError::ReauthenticationRequired);
         }
         Ok(())

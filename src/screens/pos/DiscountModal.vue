@@ -148,7 +148,8 @@ async function apply(): Promise<void> {
     busy.value = true;
     try {
       const approved = await requestOwnerApproval(
-        `خصم ${money(projectedTotalDiscountMinor.value)} (${effectivePctText.value}) فوق حد البيّاع (${limitPct.value}%)`
+        `خصم ${money(projectedTotalDiscountMinor.value)} (${effectivePctText.value}) فوق حد البيّاع (${limitPct.value}%)`,
+        { kind: 'sale_discount', amountMinor: projectedTotalDiscountMinor.value }
       );
       if (!approved) return;
     } finally {

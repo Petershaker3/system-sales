@@ -46,6 +46,31 @@ fn anything_else_is_refused() {
 }
 
 #[test]
+fn shell_metacharacters_are_refused_without_a_space_to_hide_behind() {
+    // The opener no longer goes through a shell, and the validator refuses
+    // the characters a shell would have tokenised anyway — belt and braces,
+    // because the URL is built from customer-typed text. The first case is
+    // the review's: no space, so the old whitespace rule never saw it.
+    assert!(!is_chat_link("https://wa.me/1?x=1&calc.exe"));
+    for bad in [
+        "https://wa.me/1?x=1|calc",
+        "https://wa.me/1?x=1^calc",
+        "https://wa.me/1?x=<calc>",
+        "https://wa.me/1?x=\"calc\"",
+        "https://wa.me/1?x='calc'",
+        "https://wa.me/1?x=`calc`",
+        "https://wa.me/1?x=%PATH%",
+        "https://wa.me/1?x=100%",
+    ] {
+        assert!(!is_chat_link(bad), "must refuse {bad}");
+    }
+    // Percent-encoding is how Arabic receipt text travels; it stays allowed.
+    assert!(is_chat_link(
+        "https://wa.me/201012345678?text=%D8%A7%D9%84%D9%81%D8%A7%D8%AA%D9%88%D8%B1%D8%A9"
+    ));
+}
+
+#[test]
 fn the_command_is_registered_and_named_for_what_it_does() {
     // An unregistered command compiles, tests, and silently does not exist for the
     // app — which is exactly how the WhatsApp button "did nothing" before.
@@ -58,4 +83,36 @@ fn the_command_is_registered_and_named_for_what_it_does() {
         lib.contains("commands::shell::restart_app"),
         "restart_app must stay registered in lib.rs"
     );
+}
+
+
+#[test]
+fn more_shell_metacharacters_and_fake_authorities_are_refused() {
+    for bad in [
+        "https://wa.me/1?x=$(calc)",
+        "https://wa.me/1?x=1;calc",
+        "https://wa.me/1?x=1\\calc",
+        "https://wa.me/1?x={calc}",
+        "https://wa.me:calc/2010",
+        "https://wa.me:/2010",
+        "https://user@wa.me/2010",
+    ] {
+        assert!(!is_chat_link(bad), "must refuse {bad}");
+    }
+}
+
+#[test]
+fn the_windows_opener_never_goes_through_a_shell() {
+    // Proven on the source because the Windows path cannot run here: the
+    // opener is rundll32 with the URL as one argument, and no `cmd` (or any
+    // shell) is spawned anywhere in the command (external review P1).
+    let source = include_str!("../../src/commands/shell.rs");
+    assert!(source.contains("rundll32"), "Windows opens via rundll32");
+    assert!(
+        source.contains(r#".args(["url.dll,FileProtocolHandler", url])"#),
+        "the URL travels as one argument"
+    );
+    for shell in ["Command::new(\"cmd\")", "Command::new(\"powershell\")", "Command::new(\"sh\")"] {
+        assert!(!source.contains(shell), "no shell spawn: {shell}");
+    }
 }

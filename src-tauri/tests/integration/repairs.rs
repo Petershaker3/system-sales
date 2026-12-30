@@ -6,7 +6,7 @@ use std::sync::Arc;
 use super::{fresh, PASSWORD};
 use mobile_shop_system_lib::domain::catalog::Disposition;
 use mobile_shop_system_lib::domain::customer::{NewCustomer, NewCustomerPayment};
-use mobile_shop_system_lib::domain::identity::{Role, Sensitivity, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Role, Sensitivity, UserId};
 use mobile_shop_system_lib::domain::sales::SalePaymentInput;
 use mobile_shop_system_lib::services::catalog::product::{self as catalog, NewProduct};
 use mobile_shop_system_lib::services::catalog::CatalogContext;
@@ -308,7 +308,7 @@ async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shif
     pin::set_own_pin(&pool, &manager_session, None, OWNER_PIN)
         .await
         .expect("set owner pin");
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::WALLET_OPENING_EDIT).with_target("vf").with_amount(1_000_000))
         .await
         .expect("owner approval for the opening balance");
     wallet_service::update_wallet(
@@ -537,7 +537,7 @@ async fn a_walk_in_ticket_needs_no_customer_name_or_phone() {
 const OWNER_PIN: &str = "2580";
 
 /// The signed-in owner approves the next sensitive operation with the PIN.
-async fn owner_approves(pool: &SqlitePool, tokens: &InMemoryTokenStore) {
+async fn owner_approves(pool: &SqlitePool, tokens: &InMemoryTokenStore, operation: ApprovalOperation) {
     let current = session::resolve(pool, tokens).await.expect("session");
     let owner = current.user_id();
     let holders = pin::pin_holders(pool).await.expect("PIN holders");
@@ -546,7 +546,7 @@ async fn owner_approves(pool: &SqlitePool, tokens: &InMemoryTokenStore) {
             .await
             .expect("the owner sets a PIN");
     }
-    approval::approve_with_owner_pin(pool, tokens, owner, OWNER_PIN)
+    approval::approve_with_owner_pin(pool, tokens, owner, OWNER_PIN, operation)
         .await
         .expect("the owner approves");
 }
@@ -601,7 +601,7 @@ async fn undoing_a_delivered_ticket_takes_its_money_back_out_of_the_drawer() {
         .expect("overview");
     assert_eq!(before.hardware.total_revenue_minor, 800_00);
 
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     let undone = repair_service::cancel_repair_with_cash_confirmation(
         &pool,
         tokens.as_ref(),
@@ -633,7 +633,7 @@ async fn undoing_a_delivered_ticket_takes_its_money_back_out_of_the_drawer() {
     );
 
     // A second undo would refund twice, so it is refused even with a fresh PIN.
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     let second = repair_service::cancel_repair(&pool, tokens.as_ref(), ticket.id.as_str(), None)
         .await
         .expect_err("a second undo must be refused");
@@ -656,7 +656,7 @@ async fn cash_repair_receipts_and_wholly_cash_cancellation_keep_event_shifts() {
     shift_service::close_shift(&pool, tokens.as_ref(), first.shift.id.as_str(), 200, None).await.expect("close");
     shift_service::configure_drawer(&pool, tokens.as_ref(), "r2", "Second", "r2-setup").await.expect("second drawer");
     let second = shift_service::open_shift(&pool, tokens.as_ref(), 200).await.expect("second shift");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     repair_service::cancel_repair_with_cash_confirmation(&pool, tokens.as_ref(), &ticket.id, Some("refund"), true).await.expect("cancel");
     let refund: (String,String,i64) = sqlx::query_as("SELECT shift_id,drawer_id,signed_minor FROM cash_source_postings WHERE source_kind='repair_cash_refund' AND source_id=?1").bind(&ticket.id).fetch_one(&pool).await.expect("refund posting");
     assert_eq!(refund, (second.shift.id.as_str().to_owned(),"r2".into(),-200));
@@ -681,7 +681,7 @@ async fn mixed_repair_cancellation_does_not_invent_a_cash_payout() {
         estimated_price_minor: 200, parts_cost_minor: None, part_name: None, part_supplier: None, deposit_minor: 50, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("deposit");
     repair_service::deliver_repair(&pool, tokens.as_ref(), DeliverRepairInput { refund_pay_method: None, refund_wallet_id: None, confirm_part_lines: None, customer_approval: None,  id: ticket.id.clone(), final_price_minor: 200, parts_cost_minor: None, pay_method: "vf".into(), pay_wallet_id: Some("vf".into()), technician_name: None, warranty_days: None, note: None }).await.expect("delivery");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     sqlx::query("CREATE TRIGGER reject_uncertain_refund BEFORE INSERT ON uncertain_repair_refunds BEGIN SELECT RAISE(ABORT,'test'); END").execute(&pool).await.expect("inject failure");
     assert!(repair_service::cancel_repair_with_cash_confirmation(&pool, tokens.as_ref(), &ticket.id, None, true).await.is_err());
     let status: String=sqlx::query_scalar("SELECT status FROM repairs WHERE id=?1").bind(&ticket.id).fetch_one(&pool).await.expect("status");
@@ -724,21 +724,21 @@ async fn cancelled_repair_parts_need_evidence_and_settle_stock_and_cost_once() {
         .bind(&product_id).fetch_one(&pool).await.expect("stock after issue");
     assert_eq!(on_hand, 7);
 
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     repair_service::cancel_repair(&pool, tokens.as_ref(), &ticket.id, None)
         .await.expect("cancel synthetic repair");
     assert!(repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &first.id,
         repair_service::RepairPartDisposition::Damaged, "manager inspected damaged housing").await.is_err(),
         "the disposition requires fresh owner approval");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_PART_DISPOSITION).with_target(&first.id)).await;
     repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &first.id,
         repair_service::RepairPartDisposition::Damaged, "manager inspected damaged housing")
         .await.expect("document damaged unit");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_PART_DISPOSITION).with_target(&second.id)).await;
     repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &second.id,
         repair_service::RepairPartDisposition::Consumed, "installed in the repair before cancellation")
         .await.expect("document consumed unit");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_PART_DISPOSITION).with_target(&third.id)).await;
     repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &third.id,
         repair_service::RepairPartDisposition::SellableReturn, "unopened, inspected and resealed")
         .await.expect("return intact unit");
@@ -841,7 +841,7 @@ async fn known_cash_collection_does_not_prove_physical_refund_without_confirmati
         service_kind:"hardware".into(), customer_name:"".into(), customer_phone:"".into(), device_name:"phone".into(), imei:None, device_lock:None, issue:"screen".into(), accessories:None, due_label:None,
         estimated_price_minor:200, parts_cost_minor:None, part_name:None, part_supplier:None, deposit_minor:0, pay_method:Some("cash".into()), pay_wallet_id:None, technician_name:Some("synthetic technician".into()), warranty_days:None, note:None, deliver_now:true,
     }).await.expect("cash collection");
-    owner_approves(&pool,tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     repair_service::cancel_repair(&pool,tokens.as_ref(),&ticket.id,None).await.expect("cancel without payout claim");
     let (outflow,gap):(i64,i64)=sqlx::query_as("SELECT (SELECT COUNT(*) FROM cash_source_postings WHERE source_kind='repair_cash_refund' AND source_id=?1),(SELECT COUNT(*) FROM uncertain_repair_refunds WHERE repair_id=?1)").bind(&ticket.id).fetch_one(&pool).await.expect("evidence");
     assert_eq!((outflow,gap),(0,1));
@@ -911,7 +911,7 @@ async fn undated_cancellation_is_excluded_until_owner_records_its_date() {
         service_kind: "hardware".into(), customer_name: "".into(), customer_phone: "".into(), device_name: "fixture phone".into(), imei: None, device_lock: None, issue: "fixture issue".into(), accessories: None, due_label: None,
         estimated_price_minor: 100, parts_cost_minor: Some(50), part_name: Some("legacy part entry".into()), part_supplier: None, deposit_minor: 20, pay_method: Some("cash".into()), pay_wallet_id: None, technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("synthetic cancellation intake");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&cancelled.id)).await;
     repair_service::cancel_repair(&pool, tokens.as_ref(), &cancelled.id, None).await.expect("cancel synthetic ticket");
 
     sqlx::query("UPDATE repairs SET cancelled_at = NULL WHERE id = ?1")
@@ -930,7 +930,7 @@ async fn undated_cancellation_is_excluded_until_owner_records_its_date() {
     let selected_local_date: String = sqlx::query_scalar(
         "SELECT date(?1/1000,'unixepoch','localtime')",
     ).bind(selected_date_at).fetch_one(&pool).await.expect("local calendar date");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_MANUAL_CANCELLATION_DATE).with_target(&cancelled.id)).await;
     assert!(repair_service::record_manual_cancellation_date(
         &pool, tokens.as_ref(), &cancelled.id, selected_date_at + 1_000, &selected_local_date,
     ).await.is_err(), "the submitted instant must anchor at local noon for the chosen calendar day");
@@ -1024,7 +1024,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
     )
     .await
     .expect("create legacy repair ticket");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&legacy_cancelled.id)).await;
     repair_service::cancel_repair(&pool, tokens.as_ref(), &legacy_cancelled.id, Some("cancelled"))
         .await
         .expect("cancel legacy repair");
@@ -1075,7 +1075,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
         "step-up approval is required before acknowledging legacy parts"
     );
 
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id))
         .await
         .expect("primary owner approves acting manager");
     sqlx::query(
@@ -1110,7 +1110,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
     assert_eq!(count_after_rollback, 0);
 
     // 3. Valid attestation stores distinct actor_id (acting manager) and approved_by (approving owner).
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id))
         .await
         .expect("primary owner re-approves acting manager");
     repair_service::acknowledge_legacy_repair_parts_used(
@@ -1187,7 +1187,7 @@ async fn acknowledge_legacy_repair_parts_used_records_append_only_review_without
     assert_eq!(after_overview.hardware.net_profit_minor, Some(-50));
 
     // 4. Duplicate acknowledgement is rejected even with fresh owner approval.
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_uid, OWNER_PIN, ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(&legacy_cancelled.id))
         .await
         .expect("fresh owner approval for duplicate check");
     assert!(
@@ -1229,7 +1229,7 @@ async fn historical_used_part_cost_requires_owner_evidence_audits_atomically_and
         part_supplier: None, deposit_minor: 0, pay_method: Some("cash".into()), pay_wallet_id: None,
         technician_name: None, warranty_days: None, note: None, deliver_now: false,
     }).await.expect("create legacy ticket");
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(&ticket.id)).await;
     repair_service::cancel_repair(&pool, tokens.as_ref(), &ticket.id, Some("historical cancellation"))
         .await.expect("cancel legacy ticket");
 
@@ -1254,7 +1254,7 @@ async fn historical_used_part_cost_requires_owner_evidence_audits_atomically_and
         &pool, tokens.as_ref(), &ticket.id, 1234, "invoice 2026-04",
     ).await.is_err(), "sensitive owner approval is required");
 
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_HISTORICAL_COST).with_target(&ticket.id).with_amount(1234)).await;
     sqlx::query("CREATE TRIGGER reject_historical_cost_audit BEFORE INSERT ON audit_events WHEN NEW.event_type='repair_historical_part_cost_recorded' BEGIN SELECT RAISE(ABORT,'test'); END")
         .execute(&pool).await.expect("inject audit failure");
     assert!(repair_service::record_historical_cancelled_repair_parts_cost(
@@ -1265,7 +1265,7 @@ async fn historical_used_part_cost_requires_owner_evidence_audits_atomically_and
         .bind(&ticket.id).fetch_one(&pool).await.expect("verify rollback");
     assert_eq!(after_rollback, (None, 0));
 
-    owner_approves(&pool, tokens.as_ref()).await;
+    owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_HISTORICAL_COST).with_target(&ticket.id).with_amount(1234)).await;
     repair_service::record_historical_cancelled_repair_parts_cost(
         &pool, tokens.as_ref(), &ticket.id, 1234, "invoice 2026-04",
     ).await.expect("record documented historical cost");

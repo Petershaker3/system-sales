@@ -62,6 +62,9 @@ pub struct CompanionStatus {
     pub port: u16,
     pub pair_code: String,
     pub pair_payload: String,
+    /// When the current pairing window closes (epoch ms). `None` for a seller
+    /// view, which is never shown a code at all (`0067`).
+    pub pair_code_expires_at: Option<i64>,
     /// True only while the responder really holds the port. A companion screen
     /// that claims the server is up without asking it is the bug `ADR-042` fixes.
     pub running: bool,
@@ -89,18 +92,25 @@ pub struct CompanionStatus {
 }
 
 /// Format the QR pairing payload scanned by the mobile companion app on shop Wi-Fi.
+/// The shop name as it may appear inside a QR payload. The pairing code is
+/// long now (CSPRNG, `0067`), so the name is truncated to keep the QR at a
+/// density a phone camera can still read in shop light; the full name is on
+/// the desktop screen beside the code, and the payload name is only a label.
+fn payload_shop_name(shop_name: &str) -> String {
+    let clean_name = shop_name.trim().replace('|', "-");
+    if clean_name.is_empty() {
+        return "موبايل ستور".to_string();
+    }
+    clean_name.chars().take(12).collect()
+}
+
 pub fn format_pair_payload(
     shop_name: &str,
     host_ip: &str,
     port: u16,
     pair_code: &str,
 ) -> String {
-    let clean_name = shop_name.trim().replace('|', "-");
-    let name = if clean_name.is_empty() {
-        "موبايل ستور"
-    } else {
-        clean_name.as_str()
-    };
+    let name = payload_shop_name(shop_name);
     format!("MSHOP-PAIR|v1|{name}|{host_ip}:{port}|{}", pair_code.trim())
 }
 
@@ -122,12 +132,7 @@ pub fn parse_pair_payload(payload: &str) -> Option<(String, String, u16, String)
 
 /// Format the Phase 4 read-only remote follow-up QR payload (`ADR-038`).
 pub fn format_remote_payload(shop_name: &str, remote_code: &str) -> String {
-    let clean_name = shop_name.trim().replace('|', "-");
-    let name = if clean_name.is_empty() {
-        "موبايل ستور"
-    } else {
-        clean_name.as_str()
-    };
+    let name = payload_shop_name(shop_name);
     format!("MSHOP-REMOTE|v1|{name}|{}", remote_code.trim())
 }
 
@@ -275,11 +280,11 @@ mod tests {
 
     #[test]
     fn remote_payload_round_trips() {
-        let payload = format_remote_payload("سنتر بيتر", "RMT-9042");
-        assert_eq!(payload, "MSHOP-REMOTE|v1|سنتر بيتر|RMT-9042");
+        let payload = format_remote_payload("سنتر بيتر", "RMT-7K2Q-9M4X-3T8P");
+        assert_eq!(payload, "MSHOP-REMOTE|v1|سنتر بيتر|RMT-7K2Q-9M4X-3T8P");
         let parsed = parse_remote_payload(&payload).expect("valid remote payload");
         assert_eq!(parsed.0, "سنتر بيتر");
-        assert_eq!(parsed.1, "RMT-9042");
+        assert_eq!(parsed.1, "RMT-7K2Q-9M4X-3T8P");
         assert!(parse_remote_payload("MSHOP-REMOTE|v1|Shop|").is_none());
     }
 
@@ -356,6 +361,15 @@ pub const COMPANION_HOST_KEY: &str = "companion.host";
 pub const COMPANION_HOST_CODE_KEY: &str = "companion.host_pair_code";
 pub const COMPANION_BLOCKED_KEY: &str = "companion.blocked_json";
 pub const COMPANION_LAST_LINK_KEY: &str = "companion.last_link_at";
+/// When the current pairing window closes (`0067`): the code is CSPRNG,
+/// single-use, and expires — there is no default code any more.
+pub const COMPANION_PAIR_CODE_EXPIRES_KEY: &str = "companion.pair_code_expires_at";
+pub const COMPANION_REMOTE_CODE_EXPIRES_KEY: &str = "companion.remote_code_expires_at";
+/// This phone's own credential after pairing (`0067`): the device id the
+/// desktop issued and the per-device secret only this handset holds. The
+/// shared pairing code is not stored after the exchange.
+pub const COMPANION_DEVICE_ID_KEY: &str = "companion.device_id";
+pub const COMPANION_DEVICE_SECRET_KEY: &str = "companion.device_secret";
 
 /// True while a phone has been heard from inside `ONLINE_WINDOW_MS`.
 ///
@@ -417,6 +431,12 @@ pub struct CompanionIntakeDraft {
 /// The phone enforces the same rules in `src/screens/mobile/companion.ts` so the
 /// form refuses locally; this is the wire guard behind it.
 pub fn validate_intake_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static str> {
+    // The id is the draft's idempotency identity in the durable inbox
+    // (`0067`): a resend is the same draft only because the id is stable,
+    // bounded, and always present.
+    if draft.id.trim().is_empty() || draft.id.len() > 128 {
+        return Err("draft carries no usable id");
+    }
     match draft_kind(draft) {
         Some(DraftKind::Expense) => validate_expense_draft(draft),
         Some(DraftKind::Product) => validate_product_draft(draft),
@@ -531,6 +551,9 @@ pub enum CompanionLinkError {
     Carried(&'static str),
     /// The phone has never scanned a pairing QR, so it has no computer to dial.
     NoHostConfigured,
+    /// The phone knows a computer but holds no device credential for it
+    /// (never paired, or paired before `0067`): it must scan a fresh QR.
+    NotPaired,
     /// The desktop refused the draft's shape or its code.
     DraftRefused,
     /// The inbox no longer holds that draft: it was applied or rejected already.
@@ -547,6 +570,7 @@ impl CompanionLinkError {
             CompanionLinkError::Domain(error) => error.code(),
             CompanionLinkError::Carried(code) => code,
             CompanionLinkError::NoHostConfigured => "COMPANION_NO_HOST",
+            CompanionLinkError::NotPaired => "COMPANION_NOT_PAIRED",
             CompanionLinkError::DraftRefused => "COMPANION_INTAKE_REFUSED",
             CompanionLinkError::IntakeGone => "COMPANION_INTAKE_GONE",
             CompanionLinkError::IntakeNotReceivable => "COMPANION_INTAKE_NOT_RECEIVABLE",
@@ -567,6 +591,9 @@ impl std::fmt::Display for CompanionLinkError {
             CompanionLinkError::Carried(code) => write!(f, "companion intake refused [{code}]"),
             CompanionLinkError::NoHostConfigured => {
                 write!(f, "no shop computer configured on this phone")
+            }
+            CompanionLinkError::NotPaired => {
+                write!(f, "this phone holds no device credential; scan a fresh pairing QR")
             }
             CompanionLinkError::DraftRefused => write!(f, "capture draft refused [COMPANION_INTAKE_REFUSED]"),
             CompanionLinkError::IntakeGone => write!(f, "capture draft is no longer in the inbox"),

@@ -8,7 +8,7 @@ use super::{fresh, PASSWORD};
 use mobile_shop_system_lib::data::repositories::sales as sales_repo;
 use mobile_shop_system_lib::domain::catalog::Disposition;
 use mobile_shop_system_lib::domain::customer::{NewCustomer, NewCustomerPayment};
-use mobile_shop_system_lib::domain::identity::{Role, Sensitivity};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Role, Sensitivity};
 use mobile_shop_system_lib::domain::sales::SalePaymentInput;
 use mobile_shop_system_lib::services::catalog::product::{self as catalog, NewProduct};
 use mobile_shop_system_lib::services::catalog::CatalogContext;
@@ -203,7 +203,7 @@ async fn split_sale_between_cash_and_wallet_reconciles_drawer_and_cancellation_r
         .await
         .expect("session")
         .user_id();
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_id, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_id, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&outcome.sale_id))
         .await
         .expect("approve cancel");
     sales::cancel_sale(&pool, tokens.as_ref(), &outcome.sale_id, "مرتجع")
@@ -392,7 +392,7 @@ async fn cancelling_a_credit_sale_restores_customer_balance() {
         .await
         .expect("session")
         .user_id();
-    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_id, OWNER_PIN)
+    approval::approve_with_owner_pin(&pool, tokens.as_ref(), manager_id, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id))
         .await
         .expect("approve cancel");
     sales::cancel_sale(&pool, tokens.as_ref(), &sale.sale_id, "إلغاء فاتورة آجل")

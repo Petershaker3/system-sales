@@ -66,20 +66,56 @@ export function openModeHint(state: OpenModeState = openMode.value): string {
   // The sentence ends on an Arabic word on purpose: `PIN` is LTR inside RTL
   // prose, and at 400px a line that closes with `…ولا PIN.` puts the token and
   // its full stop alone on the last line, which reads like a glitch.
-  return `السيستم شغال من غير حساب باسم «${who}». اعمل حساب المالك من الإعدادات لما تحب، وهيفضل شغال من غير قفل ولا PIN لحد ما تعمله.`;
+  return `تنبيه: السيستم شغال من غير حساب مالك باسم «${who}». البيع شغال عادي، بس أي حد واقف على الجهاز يقدر يعمل حساب المالك لنفسه — اعمله إنت الأول من هنا، والعمليات الحساسة مقفولة لحد ما يتعمل.`;
 }
 
 /**
  * Whether a screen may skip its "prove the password again" step.
  *
- * The three legacy panels ask for the password before user administration and
- * before wholesale figures, because `Permission::ManageUsers` and
- * `Permission::ViewCostAndProfit` require a freshly proven one. An open shop has
- * no password to prove yet — and Rust already holds its session at the top
- * assurance level — so the prompt would ask for something that does not exist and
- * then refuse the action for guessing. The rule is Rust's; this only stops the UI
- * from demanding a secret the shop has not got.
+ * Never, any more: the open session stands at normal assurance, so cost,
+ * users and settings answer with the owner-claim prompt instead of opening.
+ * Kept as a named answer so the panels that ask stay readable; Rust decides
+ * the authority either way.
  */
-export function skipsPasswordReauth(state: OpenModeState = openMode.value): boolean {
-  return state.active;
+export function skipsPasswordReauth(_state: OpenModeState = openMode.value): boolean {
+  return false;
+}
+
+/** Session-scoped dismissal of the owner-setup banner. */
+export const OWNER_BANNER_DISMISS_KEY = 'mshop.ownerBannerDismissed';
+
+/**
+ * The banner may be hidden for this app session only — never permanently:
+ * session storage dies with the window, so the next start warns again
+ * until the owner account exists. Residual risk, stated plainly: until
+ * the claim, whoever is physically at the till could claim the account;
+ * the banner and the setup-form warning are mitigation, not a lock.
+ */
+export function ownerBannerDismissed(
+  storage: Pick<Storage, 'getItem'> | null = defaultSessionStorage()
+): boolean {
+  try {
+    return storage?.getItem(OWNER_BANNER_DISMISS_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function dismissOwnerBanner(
+  storage: Pick<Storage, 'setItem'> | null = defaultSessionStorage()
+): void {
+  try {
+    storage?.setItem(OWNER_BANNER_DISMISS_KEY, '1');
+  } catch {
+    // A storage that refuses still leaves the banner dismissible in memory
+    // by the shell's own ref; failing to persist must not trap the till.
+  }
+}
+
+function defaultSessionStorage(): Storage | null {
+  try {
+    return typeof sessionStorage === 'undefined' ? null : sessionStorage;
+  } catch {
+    return null;
+  }
 }

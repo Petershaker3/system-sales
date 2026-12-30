@@ -195,7 +195,11 @@ async function saveWalletRow(
       company: row.company.trim() || null,
       sort: row.sort,
       hidden: row.hidden,
-    }), `تعديل الرصيد الافتتاحي لمحفظة ${row.name}`);
+    }), `تعديل الرصيد الافتتاحي لمحفظة ${row.name}`, {
+      kind: 'wallet_opening_edit',
+      target: row.id,
+      amountMinor: openingMinor,
+    });
     if (outcome.status === 'cancelled') return;
     await loadWallets();
     toast(msg, 'ok');

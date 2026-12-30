@@ -26,6 +26,8 @@ export const ErrorCode = {
   PIN_DOES_NOT_MEET_POLICY: 'PIN_DOES_NOT_MEET_POLICY',
   PIN_NOT_SET: 'PIN_NOT_SET',
   OWNER_APPROVAL_REQUIRED: 'OWNER_APPROVAL_REQUIRED',
+  OWNER_ACCOUNT_SETUP_REQUIRED: 'OWNER_ACCOUNT_SETUP_REQUIRED',
+  USED_PHONE_SELLER_IDENTITY_REQUIRED: 'USED_PHONE_SELLER_IDENTITY_REQUIRED',
   BOOTSTRAP_ALREADY_COMPLETED: 'BOOTSTRAP_ALREADY_COMPLETED',
   SESSION_IDLE_EXPIRED: 'SESSION_IDLE_EXPIRED',
   SESSION_LIFETIME_EXPIRED: 'SESSION_LIFETIME_EXPIRED',
@@ -302,6 +304,7 @@ export const ErrorCode = {
 
   // الربط بين الموبايل والكمبيوتر (`ADR-042`)
   COMPANION_NO_HOST: 'COMPANION_NO_HOST',
+  COMPANION_NOT_PAIRED: 'COMPANION_NOT_PAIRED',
   COMPANION_INTAKE_REFUSED: 'COMPANION_INTAKE_REFUSED',
   COMPANION_INTAKE_GONE: 'COMPANION_INTAKE_GONE',
   COMPANION_INTAKE_NOT_RECEIVABLE: 'COMPANION_INTAKE_NOT_RECEIVABLE',
@@ -349,6 +352,10 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
   [ErrorCode.PIN_DOES_NOT_MEET_POLICY]: 'الـPIN لازم يكون من 4 لـ6 أرقام.',
   [ErrorCode.PIN_NOT_SET]: 'الحساب ده لسه ماعندوش PIN. ادخل بكلمة السر وحطّ PIN.',
   [ErrorCode.OWNER_APPROVAL_REQUIRED]: 'العملية دي محتاجة موافقة المالك بالـPIN.',
+  [ErrorCode.OWNER_ACCOUNT_SETUP_REQUIRED]:
+    'العملية دي للمالك. اعمل حساب المالك والـPIN الأول من الإعدادات ← المستخدمين والصلاحيات، وبعدها كمّل.',
+  [ErrorCode.USED_PHONE_SELLER_IDENTITY_REQUIRED]:
+    'طالما الفلوس هتطلع من الدرج، اكتب اسم اللي بيبيع الموبايل ورقم تليفونه أو الرقم القومي.',
   [ErrorCode.BOOTSTRAP_ALREADY_COMPLETED]:
     'تم إعداد هذا الجهاز بالفعل ولا يمكن إنشاء حساب آخر.',
   [ErrorCode.SESSION_IDLE_EXPIRED]:
@@ -773,6 +780,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
   // الموبايل والكمبيوتر: أربع حالات تخص اللي ماسك الموبايل في إيده (`ADR-042`).
   [ErrorCode.COMPANION_NO_HOST]:
     'الموبايل لسه ما عرفش عنوان الكمبيوتر — امسح باركود الربط اللي على الكمبيوتر الأول.',
+  [ErrorCode.COMPANION_NOT_PAIRED]:
+    'الموبايل ده مش مربوط بالكمبيوتر بمفتاحه الخاص — امسح باركود ربط جديد من شاشة الكمبيوتر.',
   [ErrorCode.COMPANION_INTAKE_REFUSED]:
     'المسودة ما اتقبلتش: ناقصها اسم الصنف أو الكمية، أو كود الربط مش بتاع الكمبيوتر ده.',
   [ErrorCode.COMPANION_INTAKE_GONE]:

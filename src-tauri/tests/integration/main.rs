@@ -875,3 +875,7 @@ mod repairs_redesign;
 
 /// WhatsApp open-conversation log (`0066`).
 mod whatsapp;
+
+// Identity/seller security (review 2026-12-30 §§1,4,5,6,9): open-mode
+// sensitive refusals, seller shift redaction, bound PIN approval, cash-out.
+mod security_identity;

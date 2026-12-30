@@ -31,13 +31,16 @@ export const CHAT_HOSTS: readonly string[] = ['wa.me', 'api.whatsapp.com', 'web.
  */
 export function isChatUrl(url: string): boolean {
   if (url.length === 0 || url.length > 4096) return false;
-  if (/[\s\u0000-\u001f]/.test(url)) return false;
+  if (/[\s\u0000-\u001f&|^<>"'`$;\\(){}]/.test(url)) return false;
+  // `%` only as percent-encoding, as in Rust: a bare `%NAME%` is refused.
+  if (/%(?![0-9a-fA-F]{2})/.test(url)) return false;
   if (!url.startsWith('https://')) return false;
   const rest = url.slice('https://'.length);
   const authority = rest.split(/[/?#]/)[0] ?? '';
-  const afterAt = authority.includes('@') ? authority.slice(authority.lastIndexOf('@') + 1) : authority;
-  const host = afterAt.split(':')[0]?.toLowerCase() ?? '';
-  return CHAT_HOSTS.includes(host);
+  if (authority.includes('@')) return false;
+  const [hostRaw, port] = authority.split(':');
+  if (port !== undefined && !/^\d+$/.test(port)) return false;
+  return CHAT_HOSTS.includes((hostRaw ?? '').toLowerCase());
 }
 
 /** What actually happened when the link was handed over. */

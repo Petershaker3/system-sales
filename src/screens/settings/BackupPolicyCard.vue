@@ -185,6 +185,7 @@ async function onRestoreBackup(entry: SavedBackupEntry): Promise<void> {
     const outcome = await withOwnerApproval(
       () => restoreSavedBackup(entry.id),
       `استرجاع نسخة احتياطية (${entry.reason})`,
+      { kind: 'backup_restore_saved', target: entry.id }
     );
     if (outcome.status === 'cancelled') return;
     // The pool is closed now, exactly like a manual restore: force the

@@ -18,8 +18,8 @@ use crate::data::repositories::identity::credentials as credential_repo;
 use crate::data::repositories::identity::session as session_repo;
 use crate::data::repositories::identity::user as user_repo;
 use crate::domain::identity::{
-    is_locked, register_failure, register_success, DomainError, LockoutState, OwnerApproval,
-    Role, Session, Timestamp, UserId,
+    approval_kind, is_locked, register_failure, register_success, ApprovalOperation, DomainError,
+    LockoutState, OwnerApproval, Role, Session, Timestamp, UserId,
 };
 use crate::services::identity::crypto;
 use crate::services::identity::secure_store::SecureTokenStore;
@@ -46,7 +46,13 @@ pub async fn approve_with_owner_pin(
     tokens: &dyn SecureTokenStore,
     approver_id: UserId,
     pin: &str,
+    operation: ApprovalOperation,
 ) -> Result<(), DomainError> {
+    // The descriptor is part of the approval, not decoration: an unknown
+    // kind could never spend, and stamping it would only confuse the audit.
+    if !approval_kind::is_known(operation.kind()) {
+        return Err(DomainError::PermissionDenied);
+    }
     let session = identity_session::resolve(pool, tokens).await?;
     let token = tokens
         .get()
@@ -143,7 +149,7 @@ pub async fn approve_with_owner_pin(
     // while asking the pool for another deadlocks a single-connection pool,
     // which is how the in-memory test database is configured.
     drop(conn);
-    let approval = OwnerApproval::granted(approver.id, now);
+    let approval = OwnerApproval::granted_for(approver.id, now, operation.clone());
     let cleared = register_success();
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
     user_repo::update_lockout(
@@ -168,10 +174,16 @@ pub async fn approve_with_owner_pin(
         approver.id,
         audit::event::OWNER_APPROVAL_GRANTED,
         now,
-        Some(format!(
-            r#"{{"approver":"{}","for":"{}"}}"#,
-            approver.id, operator
-        )),
+        Some(
+            serde_json::json!({
+                "approver": approver.id.as_str(),
+                "for": operator.as_str(),
+                "operation_kind": operation.kind(),
+                "operation_target": operation.target(),
+                "operation_amount_minor": operation.amount_minor(),
+            })
+            .to_string(),
+        ),
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
@@ -198,11 +210,10 @@ pub async fn consume_in_tx(
         return Ok(None);
     };
     if session.is_open_mode() {
-        // The approval an open session carries was minted by the domain from the
-        // session itself, and there is no session row to clear (`ADR-039`) — the
-        // shop has no account yet, so nobody spent anything by approving. The
-        // approver named here is the open row, which is what the audit reads.
-        return Ok(Some(approval.approved_by()));
+        // No approval can exist here: an open shop has no account and no PIN,
+        // and `require_sensitivity_for` already answered with the claim
+        // prompt. Reaching consume with one means a caller skipped that gate.
+        return Err(DomainError::OwnerAccountSetupRequired);
     }
     let spent = session_repo::consume_owner_approval(conn, session.user_id(), &approval)
         .await

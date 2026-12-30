@@ -307,7 +307,8 @@ async fn seller_permission_and_unreconciled_close_are_enforced() {
     assert_eq!(latest.id, count.id);
     let closed = shift_service::close_shift(&pool, tokens.as_ref(), &first_id, 99_000, Some("عجز 10 ج فكة")).await.expect("operational close");
     assert_eq!(closed.shift.status.as_str(), "closed");
-    assert_eq!(closed.shift.counted_cash.unwrap().as_minor(), 99_000);
+    // Seller payload redacts closed-shift financials, including the count.
+    assert!(closed.shift.counted_cash.is_none());
     let dto: mobile_shop_system_lib::commands::shift::ShiftRecordDto = closed.shift.into();
     assert!(!dto.cash_reconciled);
     assert!(dto.expected_cash_minor.is_none() && dto.difference_minor.is_none());

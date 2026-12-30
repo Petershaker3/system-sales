@@ -912,7 +912,8 @@ async function payExactCash(): Promise<void> {
           discSummary.value.invoiceDiscountMinor,
           discSummary.value.surchargeMinor
         ),
-      'موافقة المالك على خصم الفاتورة'
+      'موافقة المالك على خصم الفاتورة',
+      { kind: 'sale_discount', amountMinor: discSummary.value.totalDiscountMinor }
     );
     if (approvalOutcome.status === 'cancelled') return;
     await onPaid(approvalOutcome.value);

@@ -14,7 +14,9 @@ use crate::data::repositories::repair::{
 };
 use crate::data::repositories::settings::app_settings;
 use crate::data::repositories::sales::{self as sales_repo, MovementRecord};
-use crate::domain::identity::{DomainError, Permission, Role, Sensitivity, Timestamp};
+use crate::domain::identity::{
+    approval_kind, ApprovalOperation, DomainError, Permission, Session, Timestamp,
+};
 use crate::domain::repair::{
     validate_customer, validate_default_text, validate_device_name, validate_issue,
     validate_money_minor, validate_optional_text, validate_warranty_days, RepairError,
@@ -433,9 +435,7 @@ pub async fn repair_damaged_stock(
 ) -> Result<Vec<repair_repo::RepairDamagedStockEntry>, RepairServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    if session.role() != Role::Manager {
-        return Err(DomainError::PermissionDenied.into());
-    }
+    session.require_manager_account()?;
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
     repair_repo::list_repair_damaged_stock(&mut conn)
         .await
@@ -457,7 +457,10 @@ pub async fn record_repair_part_disposition(
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_PART_DISPOSITION).with_target(issue_id),
+            now,
+        )?;
     let actor = session.user_id();
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
     let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval).await?
@@ -513,12 +516,13 @@ pub async fn acknowledge_legacy_repair_parts_used(
 ) -> Result<(), RepairServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    if session.role() != Role::Manager {
-        return Err(DomainError::PermissionDenied.into());
-    }
+    session.require_manager_account()?;
     let rid = RepairId::new(repair_id).ok_or(RepairError::NotFound)?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_LEGACY_PARTS_ACK).with_target(repair_id),
+            now,
+        )?;
     let actor = session.user_id();
     let mut tx = pool
         .begin()
@@ -591,12 +595,13 @@ pub async fn record_historical_cancelled_repair_parts_cost(
     }
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    if session.role() != Role::Manager {
-        return Err(DomainError::PermissionDenied.into());
-    }
+    session.require_manager_account()?;
     let rid = RepairId::new(repair_id).ok_or(RepairError::NotFound)?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_HISTORICAL_COST).with_target(repair_id).with_amount(cost_minor),
+            now,
+        )?;
     let actor = session.user_id();
     let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
     let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval)
@@ -630,10 +635,15 @@ pub async fn record_historical_cancelled_repair_parts_cost(
 
 async fn can_view_cost(
     conn: &mut sqlx::SqliteConnection,
-    role: Role,
+    session: &Session,
 ) -> Result<bool, DomainError> {
-    if role == Role::Manager {
+    if session.is_manager_account() {
         return Ok(true);
+    }
+    // The open till is not a seller the owner chose to trust with cost; it
+    // is nobody yet. The seller setting below never applies to it.
+    if session.is_open_mode() {
+        return Ok(false);
     }
     let val = app_settings::get(conn, "ui.seller_can_view_cost")
         .await
@@ -839,9 +849,7 @@ pub async fn reveal_repair_lock(
 ) -> Result<String, RepairServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
-    if session.role() != Role::Manager {
-        return Err(DomainError::PermissionDenied.into());
-    }
+    session.require_manager_account()?;
     let rid = RepairId::new(repair_id).ok_or(RepairError::NotFound)?;
     let now = Timestamp::now();
     let actor = session.user_id();
@@ -886,7 +894,7 @@ pub async fn repairs_overview(
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let include_cost = can_view_cost(&mut conn, session.role()).await?;
+    let include_cost = can_view_cost(&mut conn, &session).await?;
     ensure_fault_presets_seeded(
         &mut conn,
         &session.user_id().as_str(),
@@ -921,7 +929,10 @@ pub async fn record_manual_cancellation_date(
         return Err(RepairError::AmountInvalid.into());
     }
 
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_MANUAL_CANCELLATION_DATE).with_target(id),
+            now,
+        )?;
     let actor = session.user_id();
     let mut tx = pool
         .begin()
@@ -1101,7 +1112,7 @@ pub async fn create_repair(
         .begin()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let include_cost = can_view_cost(&mut tx, session.role()).await?;
+    let include_cost = can_view_cost(&mut tx, &session).await?;
     // A seller who may not view cost cannot set it either: typed cost is
     // ignored (never stored), so the counter flow still works and the
     // owner records the real cost later.
@@ -1319,7 +1330,7 @@ pub async fn update_repair_status(
         .begin()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let include_cost = can_view_cost(&mut tx, session.role()).await?;
+    let include_cost = can_view_cost(&mut tx, &session).await?;
 
     let existing = repair_repo::find_raw_by_id(&mut tx, rid.as_str())
         .await
@@ -1353,7 +1364,10 @@ pub async fn update_repair_status(
                 return Err(RepairError::CustomerApprovalRequired.into());
             }
         }
-        let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+        let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_STATUS).with_target(rid.as_str()),
+            now,
+        )?;
         approved_by = Some(
             approval_service::consume_in_tx(&mut tx, &session, approval)
                 .await?
@@ -1473,13 +1487,16 @@ pub async fn confirm_repair_part_lines(
     session.authorize(Permission::Sell)?;
     let rid = RepairId::new(repair_id).ok_or(RepairError::NotFound)?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_PART_LINES_CONFIRM).with_target(repair_id),
+            now,
+        )?;
     let actor = session.user_id();
     let mut tx = pool.begin().await.map_err(|_| storage_err())?;
     let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval)
         .await?
         .ok_or(DomainError::OwnerApprovalRequired)?;
-    let include_cost = can_view_cost(&mut tx, session.role()).await?;
+    let include_cost = can_view_cost(&mut tx, &session).await?;
     let existing = repair_repo::find_raw_by_id(&mut tx, rid.as_str())
         .await
         .map_err(|_| storage_err())?
@@ -1573,7 +1590,7 @@ pub async fn deliver_repair(
         .begin()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let include_cost = can_view_cost(&mut tx, session.role()).await?;
+    let include_cost = can_view_cost(&mut tx, &session).await?;
 
     let existing = repair_repo::find_raw_by_id(&mut tx, rid.as_str())
         .await
@@ -1626,7 +1643,10 @@ pub async fn deliver_repair(
             .as_ref()
             .is_some_and(|confirmations| !confirmations.is_empty())
     {
-        let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+        let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_DELIVER).with_target(rid.as_str()).with_amount(final_price_minor),
+            now,
+        )?;
         part_confirmation_approved_by = Some(
             approval_service::consume_in_tx(&mut tx, &session, approval)
                 .await?
@@ -1854,7 +1874,7 @@ pub async fn update_repair(
     let actor = session.user_id();
 
     let mut tx = pool.begin().await.map_err(|_| storage_err())?;
-    let include_cost = can_view_cost(&mut tx, session.role()).await?;
+    let include_cost = can_view_cost(&mut tx, &session).await?;
     let existing = repair_repo::find_raw_by_id(&mut tx, rid.as_str())
         .await
         .map_err(|_| storage_err())?
@@ -2195,7 +2215,10 @@ pub async fn update_repair(
     // patches stay atomic).
     let mut approved_by = None;
     if sensitive_changed {
-        match session.require_sensitivity(Sensitivity::Sensitive, now) {
+        match session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::REPAIR_UPDATE).with_target(rid.as_str()),
+            now,
+        ) {
             Ok(approval) => {
                 approved_by = Some(
                     approval_service::consume_in_tx(&mut tx, &session, approval)
@@ -2547,7 +2570,10 @@ pub async fn cancel_repair_with_refund_destination(
     // approval is spent inside the transaction, so a refused undo leaves it for
     // the retry instead of burning it.
     let now = Timestamp::now();
-    let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+    let approval = session.require_sensitivity_for(
+        &ApprovalOperation::new(approval_kind::REPAIR_CANCEL_REFUND).with_target(rid.as_str()),
+        now,
+    )?;
     let actor = session.user_id();
 
     let mut tx = pool
@@ -2557,7 +2583,7 @@ pub async fn cancel_repair_with_refund_destination(
     let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval)
         .await?
         .ok_or(DomainError::OwnerApprovalRequired)?;
-    let include_cost = can_view_cost(&mut tx, session.role()).await?;
+    let include_cost = can_view_cost(&mut tx, &session).await?;
 
     let existing = repair_repo::find_raw_by_id(&mut tx, rid.as_str())
         .await

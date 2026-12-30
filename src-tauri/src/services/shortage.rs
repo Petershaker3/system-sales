@@ -12,7 +12,7 @@ use sqlx::SqlitePool;
 
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::shortage::{self as shortage_repo, NewShortageRow};
-use crate::domain::identity::{DomainError, Permission, Role, Timestamp};
+use crate::domain::identity::{DomainError, Permission, Timestamp};
 use crate::domain::shortage::{
     normalize_shortage_name, validate_customer, validate_name, validate_note, validate_qty,
     ShortageEntry, ShortageError, ShortageId, ShortageStatus, ShortageSuggestion,
@@ -450,7 +450,7 @@ pub async fn delete_shortage(
         .map_err(|_| DomainError::StorageUnavailable)?
         .ok_or(ShortageError::NotFound)?;
 
-    let can_delete = session.role() == Role::Manager || existing.created_by == actor.as_str();
+    let can_delete = session.is_manager_account() || existing.created_by == actor.as_str();
     if !can_delete {
         return Err(ShortageError::DeleteForbidden.into());
     }

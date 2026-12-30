@@ -10,13 +10,23 @@
 import { onBeforeUnmount, onMounted, ref } from 'vue';
 
 import * as api from '../api/identity';
+import * as lifecycle from '../api/lifecycle';
 import { asCommandError, describeError, ErrorCode } from '../api/errors';
-import type { UserSummary } from '../api/identity';
+import type { ApprovalOperation, UserSummary } from '../api/identity';
+import { toLatinDigits } from '../ui/format';
 import Modal from '../ui/Modal.vue';
 import PinPad from '../ui/PinPad.vue';
+import { toast } from '../ui/toast';
 import { avatarColour } from './nav';
+import { readOpenMode } from './open-mode';
+import RecoveryCodeShow from './RecoveryCodeShow.vue';
 
-defineProps<{ label: string }>();
+const props = defineProps<{
+  label: string;
+  operation: ApprovalOperation;
+  /** No account yet: this prompt is the one-time owner claim + PIN. */
+  setup: boolean;
+}>();
 const emit = defineEmits<{ approved: []; cancel: [] }>();
 
 const demo = import.meta.env.VITE_DEMO === '1';
@@ -41,7 +51,7 @@ async function submit(pin: string): Promise<void> {
   busy.value = true;
   error.value = '';
   try {
-    await api.approveWithOwnerPin(approver.id, pin);
+    await api.approveWithOwnerPin(approver.id, pin, props.operation);
     emit('approved');
   } catch (err) {
     // This is an approval, not a sign-in: a wrong PIN is said as one.
@@ -50,6 +60,79 @@ async function submit(pin: string): Promise<void> {
     pad.value?.clear();
   } finally {
     busy.value = false;
+  }
+}
+
+// --- the one-time owner claim (`setup`) -------------------------------------
+// The shop sold freely without an account; this sensitive operation is the
+// first thing that needs an owner. One form: name, password, PIN — the same
+// claim الإعدادات offers — then the approval for the operation that asked.
+const setupName = ref('');
+const setupPassword = ref('');
+const setupConfirm = ref('');
+const setupPin = ref('');
+const setupPinAgain = ref('');
+const setupError = ref('');
+const recoveryCode = ref<string | null>(null);
+const claimedUserId = ref('');
+const claimedPin = ref('');
+
+async function submitSetup(): Promise<void> {
+  if (busy.value) return;
+  const pin = toLatinDigits(setupPin.value.trim());
+  if (setupName.value.trim() === '') {
+    setupError.value = 'اكتب اسم صاحب المحل.';
+    return;
+  }
+  if (setupPassword.value.length < 8) {
+    setupError.value = 'كلمة السر لازم تكون 8 أحرف على الأقل.';
+    return;
+  }
+  if (setupPassword.value !== setupConfirm.value) {
+    setupError.value = 'الكلمتان غير متطابقتين.';
+    return;
+  }
+  if (!/^[0-9]{4,6}$/.test(pin)) {
+    setupError.value = 'الـ PIN لازم يكون من 4 لـ6 أرقام.';
+    return;
+  }
+  if (pin !== toLatinDigits(setupPinAgain.value.trim())) {
+    setupError.value = 'رقما الـ PIN مش زي بعض. اكتبه تاني.';
+    return;
+  }
+  busy.value = true;
+  setupError.value = '';
+  try {
+    const session = await api.claimOpenAccount(setupName.value.trim(), setupPassword.value);
+    await lifecycle.setMyPin(pin, null);
+    claimedUserId.value = session.userId;
+    claimedPin.value = pin;
+    try {
+      readOpenMode(await api.bootstrapStatus());
+    } catch {
+      // The banner catches up on the next start-up; Rust already closed it.
+    }
+    try {
+      recoveryCode.value = (await lifecycle.createRecoveryCode(setupPassword.value)).code;
+    } catch {
+      toast('ما قدرناش نعمل كود الاسترجاع. اعمله من الإعدادات.', 'err');
+      await approveClaimed();
+    }
+  } catch (err) {
+    setupError.value = describeError(err);
+  } finally {
+    busy.value = false;
+  }
+}
+
+/** Approve the operation that asked, with the PIN just created. */
+async function approveClaimed(): Promise<void> {
+  try {
+    await api.approveWithOwnerPin(claimedUserId.value, claimedPin.value, props.operation);
+    emit('approved');
+  } catch (err) {
+    setupError.value = describeError(err);
+    recoveryCode.value = null;
   }
 }
 
@@ -64,6 +147,10 @@ function onKey(event: KeyboardEvent): void {
 }
 
 onMounted(async () => {
+  if (props.setup) {
+    loaded.value = true;
+    return;
+  }
   window.addEventListener('keydown', onKey, true);
   // The pad owns the keyboard; a focused search box must not take the digits.
   if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
@@ -81,9 +168,49 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true));
 </script>
 
 <template>
-  <Modal title="موافقة المالك" :sub="label" size="sm" @close="emit('cancel')">
+  <RecoveryCodeShow v-if="recoveryCode" :code="recoveryCode" @done="approveClaimed" />
+  <Modal
+    v-else
+    :title="setup ? 'اعمل حساب المالك' : 'موافقة المالك'"
+    :sub="label"
+    size="sm"
+    @close="emit('cancel')"
+  >
     <div class="approve">
-      <p v-if="!loaded" class="muted">لحظة واحدة…</p>
+      <form v-if="setup" class="stack setup-form" @submit.prevent="submitSetup">
+        <p class="muted">
+          البيع شغال من غير حساب عادي، بس العملية دي للمالك. اعمل حسابك والـ PIN
+          مرة واحدة، وبعدها العملية هتكمّل على طول.
+        </p>
+        <div class="note warn" role="alert" data-owner-setup-warning>
+          الخطوة دي للمالك بس: اللي يعمل الحساب هنا بيبقى هو صاحب السيستم. لو إنت
+          مش المالك، ارجع وما تكمّلش.
+        </div>
+        <div class="field">
+          <label for="setup-name">اسم صاحب المحل</label>
+          <input id="setup-name" v-model="setupName" class="in" data-autofocus />
+        </div>
+        <div class="field">
+          <label for="setup-password">كلمة السر (8 أحرف على الأقل)</label>
+          <input id="setup-password" v-model="setupPassword" class="in" type="password" autocomplete="new-password" />
+        </div>
+        <div class="field">
+          <label for="setup-confirm">اكتب كلمة السر تاني</label>
+          <input id="setup-confirm" v-model="setupConfirm" class="in" type="password" autocomplete="new-password" />
+        </div>
+        <div class="field">
+          <label for="setup-pin">PIN المالك (4 لـ6 أرقام)</label>
+          <input id="setup-pin" v-model="setupPin" class="in num" type="password" inputmode="numeric" maxlength="6" autocomplete="off" />
+        </div>
+        <div class="field">
+          <label for="setup-pin-again">اكتب الـ PIN تاني</label>
+          <input id="setup-pin-again" v-model="setupPinAgain" class="in num" type="password" inputmode="numeric" maxlength="6" autocomplete="off" />
+        </div>
+        <p v-if="setupError" class="err-msg" role="alert">{{ setupError }}</p>
+        <button type="submit" class="btn primary" :disabled="busy">اعمل الحساب وكمّل العملية</button>
+      </form>
+
+      <p v-else-if="!loaded" class="muted">لحظة واحدة…</p>
 
       <template v-else-if="chosen">
         <div v-if="approvers.length > 1" class="chips approvers" role="radiogroup" aria-label="مين هيوافق">
@@ -135,6 +262,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKey, true));
 
 <style scoped>
 .approve { text-align: center; }
+.setup-form { text-align: start; }
 .approvers { justify-content: center; margin-bottom: 12px; }
 .approver { justify-content: center; text-align: start; }
 .approver .t { flex: 0 1 auto; }
