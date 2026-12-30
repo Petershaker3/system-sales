@@ -250,8 +250,8 @@ async fn the_current_chain_applies_on_top_of_a_populated_earlier_database() {
 
     assert_eq!(
         ledger(&pool).await,
-        (1..=68).collect::<Vec<i64>>(),
-        "the pending migrations through 0068 must be applied, not the whole chain re-run"
+        (1..=69).collect::<Vec<i64>>(),
+        "the pending migrations through 0069 must be applied, not the whole chain re-run"
     );
 
 
@@ -304,7 +304,7 @@ async fn a_prior_release_database_survives_being_opened_twice() {
 
     for round in 1..=2 {
         let pool = db::open(&dir.path().join("shop.db")).await.expect("reopen");
-        assert_eq!(ledger(&pool).await.len(), 68, "round {round}: ledger complete through 0068");
+        assert_eq!(ledger(&pool).await.len(), 69, "round {round}: ledger complete through 0069");
         assert_intact(&pool, &format!("round {round}")).await;
     }
 
@@ -487,7 +487,7 @@ async fn populated_v38_upgrades_without_inventing_refund_allocations() {
         .execute(&pool).await.expect("legacy wallet assignment");
     pool.close().await;
     let upgraded = db::open(&path).await.expect("SQLx upgrade through v58");
-    assert_eq!(ledger(&upgraded).await.last().copied(), Some(68));
+    assert_eq!(ledger(&upgraded).await.last().copied(), Some(69));
     let payments: i64 = sqlx::query_scalar("SELECT SUM(amount_minor) FROM sale_payments WHERE id IN ('original','refund')").fetch_one(&upgraded).await.expect("payments preserved");
     assert_eq!(payments, 1300);
     let links: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM refund_payment_allocations").fetch_one(&upgraded).await.expect("links");
@@ -592,7 +592,7 @@ async fn populated_review_upgrade_preserves_evidence_and_original_payment() {
     let undated: (Option<i64>, Option<String>) = sqlx::query_as("SELECT cancelled_at, cancelled_parts_status FROM repairs WHERE id='cancelled-without-audit'")
         .fetch_one(&upgraded).await.expect("cancellation without evidence remains undated");
     assert_eq!(undated, (None, None));
-    assert_eq!(ledger(&upgraded).await.last().copied(), Some(68));
+    assert_eq!(ledger(&upgraded).await.last().copied(), Some(69));
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&upgraded).await.expect("integrity");
     assert_eq!(integrity, "ok");
     let foreign_keys: Vec<(String, i64, String, i64)> = sqlx::query_as("PRAGMA foreign_key_check")
@@ -602,7 +602,7 @@ async fn populated_review_upgrade_preserves_evidence_and_original_payment() {
 
 static EMBEDDED_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./src/data/migrations");
 
-const ALL_MIGRATIONS: [(i64, &str, &str); 68] = [
+const ALL_MIGRATIONS: [(i64, &str, &str); 69] = [
     (1, "identity", mobile_shop_system_lib::data::migrations::IDENTITY),
     (2, "catalog", mobile_shop_system_lib::data::migrations::CATALOG),
     (3, "identity lifecycle", mobile_shop_system_lib::data::migrations::IDENTITY_LIFECYCLE),
@@ -671,6 +671,7 @@ const ALL_MIGRATIONS: [(i64, &str, &str); 68] = [
     (66, "whatsapp open log", mobile_shop_system_lib::data::migrations::WHATSAPP_OPEN_LOG),
     (67, "companion security durability", mobile_shop_system_lib::data::migrations::COMPANION_SECURITY_DURABILITY),
     (68, "approval operation binding", mobile_shop_system_lib::data::migrations::APPROVAL_OPERATION_BINDING),
+    (69, "effective wallet materialised", mobile_shop_system_lib::data::migrations::EFFECTIVE_WALLET_MATERIALIZED),
 ];
 
 async fn at_real_migration_version(dir: &std::path::Path, max_version: i64) -> SqlitePool {
@@ -721,8 +722,8 @@ async fn forward_built_v38_v44_v55_v57_databases_upgrade_cleanly_to_v58() {
 
     let v38_upgraded = db::open(&v38_dir.path().join("shop.db"))
         .await
-        .expect("v38 upgrades through 0068");
-    assert_eq!(ledger(&v38_upgraded).await, (1..=68).collect::<Vec<i64>>());
+        .expect("v38 upgrades through 0069");
+    assert_eq!(ledger(&v38_upgraded).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v38_upgraded, "v38->v58").await;
     let v38_row: (i64, String, Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
         "SELECT parts_cost_minor, part_name, cancelled_at, cancelled_parts_status, cancelled_parts_cost_minor
@@ -741,7 +742,7 @@ async fn forward_built_v38_v44_v55_v57_databases_upgrade_cleanly_to_v58() {
     let v38_reopened = db::open(&v38_dir.path().join("shop.db"))
         .await
         .expect("v38->v58 survives second open");
-    assert_eq!(ledger(&v38_reopened).await, (1..=68).collect::<Vec<i64>>());
+    assert_eq!(ledger(&v38_reopened).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v38_reopened, "v38->v58 second open").await;
     v38_reopened.close().await;
 
@@ -754,14 +755,14 @@ async fn forward_built_v38_v44_v55_v57_databases_upgrade_cleanly_to_v58() {
 
     let v44_upgraded = db::open(&v44_dir.path().join("shop.db"))
         .await
-        .expect("v44 upgrades through 0068");
-    assert_eq!(ledger(&v44_upgraded).await, (1..=68).collect::<Vec<i64>>());
+        .expect("v44 upgrades through 0069");
+    assert_eq!(ledger(&v44_upgraded).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v44_upgraded, "v44->v58").await;
     v44_upgraded.close().await;
     let v44_reopened = db::open(&v44_dir.path().join("shop.db"))
         .await
         .expect("v44->v58 survives second open");
-    assert_eq!(ledger(&v44_reopened).await, (1..=68).collect::<Vec<i64>>());
+    assert_eq!(ledger(&v44_reopened).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v44_reopened, "v44->v58 second open").await;
     v44_reopened.close().await;
 
@@ -786,8 +787,8 @@ async fn forward_built_v38_v44_v55_v57_databases_upgrade_cleanly_to_v58() {
 
     let v55_upgraded = db::open(&v55_dir.path().join("shop.db"))
         .await
-        .expect("v55 upgrades through 0068");
-    assert_eq!(ledger(&v55_upgraded).await, (1..=68).collect::<Vec<i64>>());
+        .expect("v55 upgrades through 0069");
+    assert_eq!(ledger(&v55_upgraded).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v55_upgraded, "v55->v58").await;
     let v55_row: (i64, Option<String>) = sqlx::query_as(
         "SELECT parts_cost_minor, cancelled_parts_status FROM repairs WHERE id = 'rep-v55'",
@@ -800,7 +801,7 @@ async fn forward_built_v38_v44_v55_v57_databases_upgrade_cleanly_to_v58() {
     let v55_reopened = db::open(&v55_dir.path().join("shop.db"))
         .await
         .expect("v55->v58 survives second open");
-    assert_eq!(ledger(&v55_reopened).await, (1..=68).collect::<Vec<i64>>());
+    assert_eq!(ledger(&v55_reopened).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v55_reopened, "v55->v58 second open").await;
     let v55_row_reopened: (i64, Option<String>) = sqlx::query_as(
         "SELECT parts_cost_minor, cancelled_parts_status FROM repairs WHERE id = 'rep-v55'",
@@ -837,7 +838,7 @@ async fn forward_built_v38_v44_v55_v57_databases_upgrade_cleanly_to_v58() {
     let v57_upgraded = db::open(&v57_dir.path().join("shop.db"))
         .await
         .expect("v57 applies 0058 cleanly");
-    assert_eq!(ledger(&v57_upgraded).await, (1..=68).collect::<Vec<i64>>());
+    assert_eq!(ledger(&v57_upgraded).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v57_upgraded, "v57->v58").await;
     let v57_row: (i64, String, Option<i64>, Option<String>, Option<i64>) = sqlx::query_as(
         "SELECT parts_cost_minor, part_name, cancelled_at, cancelled_parts_status, cancelled_parts_cost_minor
@@ -861,7 +862,7 @@ async fn forward_built_v38_v44_v55_v57_databases_upgrade_cleanly_to_v58() {
     let v57_reopened = db::open(&v57_dir.path().join("shop.db"))
         .await
         .expect("v57->v58 survives second open");
-    assert_eq!(ledger(&v57_reopened).await, (1..=68).collect::<Vec<i64>>());
+    assert_eq!(ledger(&v57_reopened).await, (1..=69).collect::<Vec<i64>>());
     assert_intact(&v57_reopened, "v57->v58 second open").await;
 }
 
@@ -871,7 +872,7 @@ async fn migration_0058_enforces_attestation_constraints_and_append_only_trigger
     let pool = db::open(&dir.path().join("shop.db"))
         .await
         .expect("open fresh v58 database");
-    assert_eq!(ledger(&pool).await, (1..=68).collect::<Vec<i64>>());
+    assert_eq!(ledger(&pool).await, (1..=69).collect::<Vec<i64>>());
 
     sqlx::query(
         "INSERT INTO users

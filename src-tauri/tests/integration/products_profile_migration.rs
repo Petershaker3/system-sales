@@ -160,8 +160,8 @@ async fn all_migrations_apply_in_order_on_a_fresh_database() {
 
     assert_eq!(
         versions,
-        (1..=68).collect::<Vec<i64>>(),
-        "every migration must be recorded in order, with 0068 (approval operation binding) last"
+        (1..=69).collect::<Vec<i64>>(),
+        "every migration must be recorded in order, with 0069 (effective wallet materialised) last"
     );
 }
 
