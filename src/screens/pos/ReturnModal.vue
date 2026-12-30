@@ -407,7 +407,8 @@ async function submitCancel(): Promise<void> {
   try {
     const approval = await withOwnerApproval(
       () => cancelSale(info.saleId, reasonForRecord()),
-      `موافقة المالك على إلغاء فاتورة ${info.reference}`
+      `موافقة المالك على إلغاء فاتورة ${info.reference}`,
+      { kind: 'sale_cancel', target: info.saleId }
     );
     if (approval.status === 'cancelled') return;
     toast(
@@ -448,7 +449,8 @@ async function submitReturn(): Promise<void> {
           cleanReason,
           refundPayments
         ),
-      `موافقة المالك على مرتجع فاتورة ${info.reference}`
+      `موافقة المالك على مرتجع فاتورة ${info.reference}`,
+      { kind: 'sale_return', target: info.saleId }
     );
     if (approval.status === 'cancelled') return;
     const outcome = approval.value;
@@ -490,7 +492,8 @@ async function submitExchange(): Promise<void> {
           newPayments,
           props.cartCustomerId ?? info.customerId
         ),
-      `موافقة المالك على استبدال فاتورة ${info.reference}`
+      `موافقة المالك على استبدال فاتورة ${info.reference}`,
+      { kind: 'sale_exchange', target: info.saleId }
     );
     if (approval.status === 'cancelled') return;
     const outcome = approval.value;

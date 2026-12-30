@@ -58,6 +58,9 @@ pub enum UnitError {
     NationalIdInvalid,
     /// Used phone accessories, seller details, or intake note exceeds max length.
     NoteTooLong,
+    /// Money is leaving the drawer for a used phone and the person selling
+    /// it is not named (name plus phone or national id).
+    SellerIdentityRequired,
 }
 
 impl UnitError {
@@ -82,6 +85,7 @@ impl UnitError {
             UnitError::BatteryHealthInvalid => "UNIT_BATTERY_HEALTH_INVALID",
             UnitError::NationalIdInvalid => "UNIT_NATIONAL_ID_INVALID",
             UnitError::NoteTooLong => "UNIT_NOTE_TOO_LONG",
+            UnitError::SellerIdentityRequired => "USED_PHONE_SELLER_IDENTITY_REQUIRED",
         }
     }
 }

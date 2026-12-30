@@ -8,7 +8,9 @@ use sqlx::SqlitePool;
 
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::wallet as repo;
-use crate::domain::identity::{DomainError, Permission, Role, Sensitivity, Timestamp};
+use crate::domain::identity::{
+    approval_kind, ApprovalOperation, DomainError, Permission, Timestamp,
+};
 use crate::domain::wallet::{
     validate_customer_number, validate_non_negative_minor, validate_optional_note,
     validate_request_id, validate_void_reason, validate_wallet_color, validate_wallet_company,
@@ -198,7 +200,7 @@ pub async fn wallets_overview(
     // stay — that is cash in the seller's own hand — while the fee on each
     // op, and the drawer delta that encodes it, are hidden at the DTO (see
     // `hide_money`).
-    let hide_money = session.role() != Role::Manager;
+    let hide_money = !session.is_manager_account();
     if hide_money {
         for summary in &mut wallets {
             summary.balance_minor = 0;
@@ -238,7 +240,7 @@ pub async fn report_fee_events(
 ) -> Result<Vec<ReportWalletFeeEvent>, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
-    if session.role() != crate::domain::identity::Role::Manager {
+    if !session.is_manager_account() {
         return Err(DomainError::PermissionDenied.into());
     }
     if from_ms >= to_ms_exclusive { return Err(WalletError::ReportPeriodInvalid.into()); }
@@ -271,7 +273,7 @@ pub async fn wallet_fee_stats(
 ) -> Result<Vec<WalletFeeStat>, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
-    if session.role() != Role::Manager {
+    if !session.is_manager_account() {
         return Ok(Vec::new());
     }
     let mut conn = pool
@@ -349,7 +351,7 @@ pub async fn record_wallet_op(
     if let Some(existing) = existing_for_request(&mut tx, &request_id).await? {
         return Ok(RecordedWalletOp {
             op: existing,
-            hide_money: session.role() != Role::Manager,
+            hide_money: !session.is_manager_account(),
         });
     }
 
@@ -409,7 +411,7 @@ pub async fn record_wallet_op(
 
     Ok(RecordedWalletOp {
         op,
-        hide_money: session.role() != Role::Manager,
+        hide_money: !session.is_manager_account(),
     })
 }
 
@@ -499,7 +501,7 @@ pub async fn record_service_op(
     if let Some(existing) = existing_for_request(&mut tx, &request_id).await? {
         return Ok(RecordedWalletOp {
             op: existing,
-            hide_money: session.role() != Role::Manager,
+            hide_money: !session.is_manager_account(),
         });
     }
 
@@ -545,7 +547,7 @@ pub async fn record_service_op(
 
     Ok(RecordedWalletOp {
         op,
-        hide_money: session.role() != Role::Manager,
+        hide_money: !session.is_manager_account(),
     })
 }
 
@@ -565,6 +567,7 @@ pub async fn record_wallet_movement(
 ) -> Result<WalletOpRecord, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     let kind = WalletOpKind::parse(kind_raw)?;
     if !matches!(
@@ -687,6 +690,7 @@ pub async fn reconcile_wallet(
 ) -> Result<Option<WalletOpRecord>, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     if real_balance_minor < 0 {
         return Err(WalletError::WalletOpAmountInvalid.into());
@@ -778,6 +782,7 @@ pub async fn void_wallet_op(
 ) -> Result<WalletOpRecord, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     let reason = validate_void_reason(reason_raw)?;
     let actor = session.user_id();
@@ -834,6 +839,7 @@ pub async fn create_wallet(
 ) -> Result<WalletRecord, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     let name = WalletName::new(name_raw)?;
     let color = validate_wallet_color(color_raw)?;
@@ -997,6 +1003,7 @@ pub async fn update_wallet(
 ) -> Result<WalletRecord, WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
 
     let name = WalletName::new(&input.name)?;
     let number = validate_wallet_number(&input.number)?;
@@ -1049,7 +1056,12 @@ pub async fn update_wallet(
         // Reason first, then the PIN: a missing reason is the screen's to fix
         // without spending an approval, and a refused approval rolls the
         // whole update back, configuration edits included.
-        let approval = session.require_sensitivity(Sensitivity::Sensitive, now)?;
+        let approval = session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::WALLET_OPENING_EDIT)
+                .with_target(existing.id.as_str())
+                .with_amount(opening_balance_minor),
+            now,
+        )?;
         approval_service::consume_in_tx(&mut tx, &session, approval).await?;
         Some(WalletOpRecord {
             id: WalletOpId::generate(),
@@ -1128,6 +1140,7 @@ pub async fn delete_wallet(
 ) -> Result<(), WalletServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageCatalog)?;
+    session.require_owner_account()?;
     let actor = session.user_id();
     let now = Timestamp::now();
 

@@ -56,6 +56,10 @@ pub enum DomainError {
     /// remedy — the owner enters the PIN — and the audit log records which
     /// approvals were granted and which operation spent each one.
     OwnerApprovalRequired,
+    /// A sensitive or owner-only operation was attempted while the shop has
+    /// no claimed account (and therefore no owner PIN) yet. The remedy is
+    /// the one-time claim: name, password and PIN, then retry.
+    OwnerAccountSetupRequired,
     /// The requested username is already taken.
     UsernameAlreadyExists,
     /// The requested username violates the format rules.
@@ -137,6 +141,7 @@ impl DomainError {
             DomainError::AccountDisabled => "ACCOUNT_DISABLED",
             DomainError::PasswordChangeRequired => "PASSWORD_CHANGE_REQUIRED",
             DomainError::OwnerApprovalRequired => "OWNER_APPROVAL_REQUIRED",
+            DomainError::OwnerAccountSetupRequired => "OWNER_ACCOUNT_SETUP_REQUIRED",
             DomainError::UsernameAlreadyExists => "USERNAME_ALREADY_EXISTS",
             DomainError::UsernameInvalid => "USERNAME_INVALID",
             DomainError::DisplayNameRequired => "DISPLAY_NAME_REQUIRED",
@@ -191,6 +196,9 @@ impl fmt::Display for DomainError {
             }
             DomainError::OwnerApprovalRequired => {
                 write!(f, "this operation needs the owner's PIN approval")
+            }
+            DomainError::OwnerAccountSetupRequired => {
+                write!(f, "this operation needs an owner account and PIN first")
             }
             DomainError::UsernameAlreadyExists => write!(f, "username is already taken"),
             DomainError::UsernameInvalid => write!(f, "username is not valid"),

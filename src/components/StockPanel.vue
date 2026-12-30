@@ -677,7 +677,8 @@ async function receiveLines(lines: readonly PendingReceipt[]): Promise<string[]>
   if (first.mode === 'opening') {
     const approved = await withOwnerApproval(
       () => inventory.receiveDocument('opening', paperwork, inputs),
-      'تسجيل بضاعة أول المدة'
+      'تسجيل بضاعة أول المدة',
+      { kind: 'stock_opening_receive' }
     );
     if (approved.status === 'cancelled') return [];
     saved = approved.value;

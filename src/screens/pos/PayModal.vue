@@ -589,7 +589,13 @@ async function pay(): Promise<void> {
           props.invoiceDiscountMinor ?? 0,
           props.surchargeMinor ?? 0
         ),
-      'موافقة المالك على خصم الفاتورة'
+      'موافقة المالك على خصم الفاتورة',
+      {
+        kind: 'sale_discount',
+        amountMinor:
+          props.lines.reduce((sum, line) => sum + (line.discountMinor ?? 0), 0) +
+          (props.invoiceDiscountMinor ?? 0),
+      }
     );
     if (approvalOutcome.status === 'cancelled') {
       return;

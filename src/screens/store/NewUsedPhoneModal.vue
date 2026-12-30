@@ -424,19 +424,23 @@ async function submit(keepOpen: boolean): Promise<void> {
   busy.value = true;
   try {
     let registered: RegisteredUsedPhone;
-    if (isOpeningStock.value) {
-      const outcome = await withOwnerApproval(
-        () => createUsedPhone(payload),
-        'تسجيل موبايل مستعمل من رصيد بداية المدة'
-      );
-      if (outcome.status === 'cancelled') {
-        busy.value = false;
-        return;
-      }
-      registered = outcome.value;
-    } else {
-      registered = await createUsedPhone(payload);
+    // Opening stock always asks; a drawer payout asks only above the
+    // seller cash-out cap, and Rust decides — the wrapper prompts solely
+    // when Rust refuses without an approval.
+    const outcome = await withOwnerApproval(
+      () => createUsedPhone(payload),
+      isOpeningStock.value
+        ? 'تسجيل موبايل مستعمل من رصيد بداية المدة'
+        : 'صرف تمن موبايل مستعمل من الدرج',
+      isOpeningStock.value
+        ? { kind: 'used_phone_opening' }
+        : { kind: 'used_phone_payout', amountMinor: parsedCost }
+    );
+    if (outcome.status === 'cancelled') {
+      busy.value = false;
+      return;
     }
+    registered = outcome.value;
 
     toast(
       imeiLabel(registered.imei) === 'بدون IMEI'

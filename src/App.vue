@@ -359,6 +359,8 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey, true));
   <ApprovalPrompt
     v-if="pendingApproval && view === 'shell' && !locked"
     :label="pendingApproval.label"
+    :operation="pendingApproval.operation"
+    :setup="pendingApproval.setup"
     @approved="settleApproval(true)"
     @cancel="settleApproval(false)"
   />

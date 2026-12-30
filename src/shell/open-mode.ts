@@ -66,20 +66,17 @@ export function openModeHint(state: OpenModeState = openMode.value): string {
   // The sentence ends on an Arabic word on purpose: `PIN` is LTR inside RTL
   // prose, and at 400px a line that closes with `…ولا PIN.` puts the token and
   // its full stop alone on the last line, which reads like a glitch.
-  return `السيستم شغال من غير حساب باسم «${who}». اعمل حساب المالك من الإعدادات لما تحب، وهيفضل شغال من غير قفل ولا PIN لحد ما تعمله.`;
+  return `السيستم شغال من غير حساب باسم «${who}». البيع شغال عادي، والعمليات الحساسة هتطلب تعمل حساب المالك والـ PIN مرة واحدة.`;
 }
 
 /**
  * Whether a screen may skip its "prove the password again" step.
  *
- * The three legacy panels ask for the password before user administration and
- * before wholesale figures, because `Permission::ManageUsers` and
- * `Permission::ViewCostAndProfit` require a freshly proven one. An open shop has
- * no password to prove yet — and Rust already holds its session at the top
- * assurance level — so the prompt would ask for something that does not exist and
- * then refuse the action for guessing. The rule is Rust's; this only stops the UI
- * from demanding a secret the shop has not got.
+ * Never, any more: the open session stands at normal assurance, so cost,
+ * users and settings answer with the owner-claim prompt instead of opening.
+ * Kept as a named answer so the panels that ask stay readable; Rust decides
+ * the authority either way.
  */
-export function skipsPasswordReauth(state: OpenModeState = openMode.value): boolean {
-  return state.active;
+export function skipsPasswordReauth(_state: OpenModeState = openMode.value): boolean {
+  return false;
 }

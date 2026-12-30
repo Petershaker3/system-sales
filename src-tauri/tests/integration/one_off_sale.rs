@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use super::{fresh, PASSWORD};
 use mobile_shop_system_lib::domain::catalog::Disposition;
-use mobile_shop_system_lib::domain::identity::{DomainError, Role, Sensitivity, UserId};
+use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, DomainError, Role, Sensitivity, UserId};
 use mobile_shop_system_lib::domain::sales::{SaleError, SaleReturnLineInput};
 use mobile_shop_system_lib::services::catalog::product::{self as catalog, NewProduct};
 use mobile_shop_system_lib::services::catalog::CatalogContext;
@@ -164,7 +164,7 @@ async fn quick_service_sells_with_typed_cost_and_returns_without_restocking() {
         .expect("inspect");
     let line_id = info.lines[0].line_id.clone();
 
-    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN)
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&outcome.sale_id)), shop.manager, OWNER_PIN)
         .await
         .expect("owner approves return");
     let returned = sales::record_sale_return(
@@ -285,7 +285,7 @@ async fn cancelling_and_exchanging_a_service_never_touch_stock() {
     let outcome = sell(&shop, &[line(&service, 1)], &[Some(8_000)])
         .await
         .expect("sell service");
-    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN)
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&outcome.sale_id)), shop.manager, OWNER_PIN)
         .await
         .expect("owner approves cancel");
     let cancelled = sales::cancel_sale(
@@ -316,7 +316,7 @@ async fn cancelling_and_exchanging_a_service_never_touch_stock() {
         .await
         .expect("inspect");
     let replacement = quick(&shop, "تركيب جراب", 5_000).await;
-    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN)
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(&second.sale_id)), shop.manager, OWNER_PIN)
         .await
         .expect("owner approves exchange");
     let exchanged = sales::record_sale_exchange_with_extras(

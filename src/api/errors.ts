@@ -26,6 +26,8 @@ export const ErrorCode = {
   PIN_DOES_NOT_MEET_POLICY: 'PIN_DOES_NOT_MEET_POLICY',
   PIN_NOT_SET: 'PIN_NOT_SET',
   OWNER_APPROVAL_REQUIRED: 'OWNER_APPROVAL_REQUIRED',
+  OWNER_ACCOUNT_SETUP_REQUIRED: 'OWNER_ACCOUNT_SETUP_REQUIRED',
+  USED_PHONE_SELLER_IDENTITY_REQUIRED: 'USED_PHONE_SELLER_IDENTITY_REQUIRED',
   BOOTSTRAP_ALREADY_COMPLETED: 'BOOTSTRAP_ALREADY_COMPLETED',
   SESSION_IDLE_EXPIRED: 'SESSION_IDLE_EXPIRED',
   SESSION_LIFETIME_EXPIRED: 'SESSION_LIFETIME_EXPIRED',
@@ -349,6 +351,10 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
   [ErrorCode.PIN_DOES_NOT_MEET_POLICY]: 'الـPIN لازم يكون من 4 لـ6 أرقام.',
   [ErrorCode.PIN_NOT_SET]: 'الحساب ده لسه ماعندوش PIN. ادخل بكلمة السر وحطّ PIN.',
   [ErrorCode.OWNER_APPROVAL_REQUIRED]: 'العملية دي محتاجة موافقة المالك بالـPIN.',
+  [ErrorCode.OWNER_ACCOUNT_SETUP_REQUIRED]:
+    'العملية دي للمالك. اعمل حساب المالك والـPIN الأول من الإعدادات ← المستخدمين والصلاحيات، وبعدها كمّل.',
+  [ErrorCode.USED_PHONE_SELLER_IDENTITY_REQUIRED]:
+    'طالما الفلوس هتطلع من الدرج، اكتب اسم اللي بيبيع الموبايل ورقم تليفونه أو الرقم القومي.',
   [ErrorCode.BOOTSTRAP_ALREADY_COMPLETED]:
     'تم إعداد هذا الجهاز بالفعل ولا يمكن إنشاء حساب آخر.',
   [ErrorCode.SESSION_IDLE_EXPIRED]:

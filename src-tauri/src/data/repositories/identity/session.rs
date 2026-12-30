@@ -7,7 +7,9 @@ use sqlx::{Row, SqliteConnection};
 
 use crate::domain::identity::UserId;
 use crate::domain::identity::Role;
-use crate::domain::identity::{Assurance, OwnerApproval, SessionFacts, Timestamp};
+use crate::domain::identity::{
+    ApprovalOperation, Assurance, OwnerApproval, SessionFacts, Timestamp,
+};
 
 /// The digest that stands in for a token in the database.
 pub type TokenHash = String;
@@ -57,7 +59,8 @@ pub async fn find_by_token_hash(
 ) -> Result<Option<SessionRow>, sqlx::Error> {
 let row = sqlx::query(
         "SELECT token_hash, user_id, assurance, issued_at, last_seen_at, absolute_expires_at,
-                approved_by, approved_at
+                approved_by, approved_at, approved_operation_kind,
+                approved_operation_target, approved_operation_amount_minor
          FROM sessions WHERE token_hash = ?1",
     )
     .bind(token_hash)
@@ -83,6 +86,9 @@ let row = sqlx::query(
     // approval is spent (`consume_owner_approval`).
     let approved_by: Option<String> = row.get("approved_by");
     let approved_at: Option<i64> = row.get("approved_at");
+    let approved_kind: Option<String> = row.get("approved_operation_kind");
+    let approved_target: Option<String> = row.get("approved_operation_target");
+    let approved_amount: Option<i64> = row.get("approved_operation_amount_minor");
 
     // Account state is resolved from `users` and `user_credentials`, never from
     // the session row: `plan:151` requires Rust to read authority from the
@@ -154,7 +160,18 @@ let row = sqlx::query(
             // closed the same way instead of failing the whole session read.
             owner_approval: match (approved_by, approved_at) {
                 (Some(by), Some(at)) => by.parse::<uuid::Uuid>().ok().map(|uuid| {
-                    OwnerApproval::granted(UserId::from_uuid(uuid), Timestamp::from_millis(at))
+                    let approver = UserId::from_uuid(uuid);
+                    let when = Timestamp::from_millis(at);
+                    match approved_kind {
+                        // Bound to its operation (`0068`).
+                        Some(kind) => OwnerApproval::granted_for(
+                            approver,
+                            when,
+                            ApprovalOperation::from_parts(kind, approved_target, approved_amount),
+                        ),
+                        // A pre-0068 row: unbound, and therefore unspendable.
+                        None => OwnerApproval::granted(approver, when),
+                    }
                 }),
                 _ => None,
             },
@@ -246,13 +263,21 @@ pub async fn set_owner_approval(
     token_hash: &str,
     approval: &OwnerApproval,
 ) -> Result<u64, sqlx::Error> {
-    let result =
-        sqlx::query("UPDATE sessions SET approved_by = ?2, approved_at = ?3 WHERE token_hash = ?1")
-            .bind(token_hash)
-            .bind(approval.approved_by().as_str())
-            .bind(approval.approved_at().as_millis())
-            .execute(conn)
-            .await?;
+    let operation = approval.operation();
+    let result = sqlx::query(
+        "UPDATE sessions SET approved_by = ?2, approved_at = ?3,
+                approved_operation_kind = ?4, approved_operation_target = ?5,
+                approved_operation_amount_minor = ?6
+          WHERE token_hash = ?1",
+    )
+    .bind(token_hash)
+    .bind(approval.approved_by().as_str())
+    .bind(approval.approved_at().as_millis())
+    .bind(operation.map(|op| op.kind()))
+    .bind(operation.and_then(|op| op.target()))
+    .bind(operation.and_then(|op| op.amount_minor()))
+    .execute(conn)
+    .await?;
     Ok(result.rows_affected())
 }
 
@@ -271,11 +296,17 @@ pub async fn consume_owner_approval(
     user: UserId,
     approval: &OwnerApproval,
 ) -> Result<bool, sqlx::Error> {
+    let operation = approval.operation();
     let result = sqlx::query(
-        "UPDATE sessions SET approved_by = NULL, approved_at = NULL
+        "UPDATE sessions SET approved_by = NULL, approved_at = NULL,
+                approved_operation_kind = NULL, approved_operation_target = NULL,
+                approved_operation_amount_minor = NULL
           WHERE user_id = ?1
             AND approved_by = ?2
             AND approved_at = ?3
+            AND approved_operation_kind IS ?4
+            AND approved_operation_target IS ?5
+            AND approved_operation_amount_minor IS ?6
             AND EXISTS (
                 SELECT 1
                   FROM users AS u
@@ -289,6 +320,9 @@ pub async fn consume_owner_approval(
     .bind(user.as_str())
     .bind(approval.approved_by().as_str())
     .bind(approval.approved_at().as_millis())
+    .bind(operation.map(|op| op.kind()))
+    .bind(operation.and_then(|op| op.target()))
+    .bind(operation.and_then(|op| op.amount_minor()))
     .execute(conn)
     .await?;
     Ok(result.rows_affected() == 1)
@@ -303,7 +337,10 @@ pub async fn clear_approvals_granted_by(
     approver: UserId,
 ) -> Result<u64, sqlx::Error> {
     let result = sqlx::query(
-        "UPDATE sessions SET approved_by = NULL, approved_at = NULL WHERE approved_by = ?1",
+        "UPDATE sessions SET approved_by = NULL, approved_at = NULL,
+                approved_operation_kind = NULL, approved_operation_target = NULL,
+                approved_operation_amount_minor = NULL
+          WHERE approved_by = ?1",
     )
     .bind(approver.as_str())
     .execute(conn)
