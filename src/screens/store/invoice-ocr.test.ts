@@ -170,3 +170,91 @@ test('supplier table visual LTR order (value leftmost) parses the same row', () 
     assert.equal(doc.lines[0]!.lineValueMinor, 250000);
   }
 });
+
+// --- Generic merchant layouts: no fixed format (synthetic fixtures) ---
+
+test('layout 1 English LTR: Item|Qty|Unit Price|Amount, $ and footer tax/discount', () => {
+  const doc = parseInvoiceOcrDocument([
+    'Invoice No: INV-778', 'Supplier: Demo Trading Co', 'Date: 2026-12-30',
+    'Item | Qty | Unit Price | Amount',
+    'USB Cable 1m | 20 | $2.50 | $50.00',
+    'Phone Case A55 | 10 | $4.00 | $41.00',
+    'Subtotal $91.00', 'Discount $5.00', 'VAT $12.04', 'Grand Total $98.04',
+  ].join('\n'));
+  assert.equal(doc.header.documentRef, 'INV-778');
+  assert.equal(doc.header.supplierName, 'Demo Trading Co');
+  assert.equal(doc.lines.length, 2);
+  assert.deepEqual(doc.lines.map((l) => [l.name, l.quantity, l.unitCostMinor]),
+    [['USB Cable 1m', 20, 250], ['Phone Case A55', 10, 400]]);
+  assert.equal(doc.lines[0]!.confidence >= 0.75, true);
+  assert.equal(doc.lines[1]!.reviewed, false); // 10x4 != 41
+  assert.equal(doc.header.discountMinor, 500);
+  assert.equal(doc.header.taxMinor, 1204);
+  assert.equal(doc.header.grandTotalMinor, 9804);
+});
+
+test('layout 2 Arabic visual order: value first, بيان/عدد/ثمن synonyms', () => {
+  const doc = parseInvoiceOcrDocument([
+    'المبلغ | الثمن | العدد | البيان',
+    '٩٠٠,٠٠ | ٤٥,٠٠ | ٢٠ | كابل شحن سريع',
+    '١٢٥٠,٠٠ | ٢٥٠,٠٠ | ٥ | سماعة بلوتوث',
+    'الإجمالي ٢١٥٠,٠٠',
+  ].join('\n'));
+  assert.deepEqual(doc.lines.map((l) => [l.name, l.quantity, l.unitCostMinor, l.lineValueMinor]),
+    [['كابل شحن سريع', 20, 4500, 90000], ['سماعة بلوتوث', 5, 25000, 125000]]);
+  assert.equal(doc.header.grandTotalMinor, 215000);
+});
+
+test('layout 3 semicolons, European decimals, per-line discount % and tax', () => {
+  const doc = parseInvoiceOcrDocument([
+    'الصنف; الكمية; السعر; خصم; ضريبة; القيمة',
+    'شاحن سريع; 10; 1.250,00; 10%; 0; 11.250,00',
+    'جراب; 4; 50,00; 20,00; 25,20; 205,20',
+  ].join('\n'));
+  assert.equal(doc.lines.length, 2);
+  assert.equal(doc.lines[0]!.unitCostMinor, 125000);
+  assert.equal(doc.lines[0]!.discountMinor, 125000);
+  assert.equal(doc.lines[0]!.confidence >= 0.75, true);
+  assert.equal(doc.lines[1]!.confidence >= 0.75, true);
+});
+
+test('layout 4 no header, handwritten-style messy lines stay gated, footer captured', () => {
+  const doc = parseInvoiceOcrDocument([
+    'جراب سيليكون 10 × 45 جنيه',
+    'كابل ??? 20 35',
+    'سماعة بلوتوث ~ 3 × 250 ج.م',
+    'خصم 50', 'ضريبة 14', 'الإجمالي 1900',
+  ].join('\n'));
+  assert.equal(doc.lines.length, 3);
+  assert.equal(doc.lines[0]!.confidence >= 0.75, true);
+  assert.equal(doc.lines[1]!.reviewed, false);
+  assert.equal(doc.lines[2]!.reviewed, false);
+  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+  assert.equal(doc.header.discountMinor, 5000);
+  assert.equal(doc.header.taxMinor, 1400);
+  assert.equal(doc.header.grandTotalMinor, 190000);
+});
+
+test('layout 5 tabs, barcode column, Description/Units/Rate/Line Total', () => {
+  const doc = parseInvoiceOcrDocument([
+    'Barcode\tDescription\tUnits\tRate\tLine Total',
+    '6221234567890\tBluetooth Speaker X9\t6\t300.00\t1,800.00',
+    '6221234567891\tCharger 25W\t12\t180.50\t2,166.00',
+  ].join('\n'));
+  assert.deepEqual(doc.lines.map((l) => [l.barcode, l.name, l.quantity, l.unitCostMinor]),
+    [['6221234567890', 'Bluetooth Speaker X9', 6, 30000],
+     ['6221234567891', 'Charger 25W', 12, 18050]]);
+  assert.equal(doc.lines.every((l) => l.confidence >= 0.75), true);
+});
+
+test('layout 6 Arabic two-space columns, value-only derives gated price', () => {
+  const doc = parseInvoiceOcrDocument([
+    'البيان  الكمية  المبلغ',
+    'هولدر سيارة  8  640',
+    'رينج لايت  3  1000',
+  ].join('\n'));
+  assert.equal(doc.lines.length, 2);
+  assert.equal(doc.lines[0]!.unitCostMinor, 8000);
+  assert.equal(doc.lines[0]!.reviewed, false); // derived price needs owner eyes
+  assert.equal(doc.lines[1]!.unitCostMinor, 0);
+});
