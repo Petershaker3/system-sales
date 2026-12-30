@@ -250,6 +250,53 @@ pub async fn list_with_balances(
         .map_err(|_| DomainError::StorageUnavailable)?)
 }
 
+/// Save the number typed at receipt time onto the customer's record, so the
+/// next invoice does not ask for it again. Seller-open like creation: the
+/// person at the till is the one who was just handed the number. The number
+/// itself never enters the audit detail.
+pub async fn update_contact(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    id: &str,
+    contact: &str,
+) -> Result<Customer, CustomerServiceError> {
+    let session = authorize_seller(pool, tokens).await?;
+    let contact = contact.trim();
+    if contact.is_empty() || contact.chars().count() > crate::domain::customer::MAX_CONTACT_LEN {
+        return Err(CustomerError::ContactInvalid.into());
+    }
+    let now = Timestamp::now();
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let mut customer = repo::find_by_id(&mut tx, id)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(CustomerError::NotFound)?;
+    if customer.archived {
+        return Err(CustomerError::IsArchived.into());
+    }
+    repo::set_contact(&mut tx, id, contact, now)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    audit::append(
+        &mut tx,
+        session.user_id(),
+        audit::event::CUSTOMER_CONTACT_UPDATED,
+        now,
+        Some(serde_json::json!({ "customer_id": id }).to_string()),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    tx.commit()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    customer.contact = Some(contact.to_owned());
+    customer.updated_at = now;
+    Ok(customer)
+}
+
 /// Record a customer payment against their آجل balance (`ADR-020` §3).
 pub async fn record_payment(
     pool: &SqlitePool,

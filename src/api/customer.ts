@@ -86,3 +86,11 @@ export async function listCustomerLedger(
 }
 
 export type { CommandError };
+
+/** Save the WhatsApp number typed at receipt time onto the customer record. */
+export async function updateCustomerContact(
+  id: string,
+  contact: string,
+): Promise<Customer> {
+  return invoke<Customer>('update_customer_contact', { id, contact });
+}

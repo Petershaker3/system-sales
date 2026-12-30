@@ -5,9 +5,8 @@
  */
 
 import type { ShiftSummary } from '../../api/shift.ts';
-import { chatOpenNote, openChatUrl } from '../../ui/external.ts';
 import { money as egp } from '../../ui/format.ts';
-import { normalizeEgyptianPhone } from './receipt.ts';
+import { openWhatsAppChat } from '../../ui/whatsapp.ts';
 
 /** Standard Egyptian banknotes & coins counted at shift close (`docs/ui/mockup-v1/pos.js`). */
 export const EGYPTIAN_DENOMS = [200, 100, 50, 20, 10, 5, 1, 0.5] as const;
@@ -129,20 +128,27 @@ export function formatShiftWhatsAppReport(
   return lines.join('\n');
 }
 
-/** Build the `https://wa.me/...` URL and open it (or record it under WebDriver). */
-export function sendShiftReportViaWhatsApp(
+/**
+ * Open the shift report chat on the owner's own WhatsApp. Honest result:
+ * `ok` only when the conversation actually opened; a missing, invalid, or
+ * dummy owner number opens nothing and says «حط رقم واتساب المالك الحقيقي
+ * في الإعدادات» instead of the old `https://wa.me/?text=…` to nobody.
+ */
+export async function sendShiftReportViaWhatsApp(
   summary: ShiftSummary,
   shopName: string,
   ownerPhone: string,
   countedCashMinor: number,
   closeNote: string | null = null
-): { url: string; text: string; note: string } {
+): Promise<{ url: string; text: string; note: string; ok: boolean; phone: string }> {
   const text = formatShiftWhatsAppReport(summary, shopName, countedCashMinor, closeNote);
-  const local = normalizeEgyptianPhone(ownerPhone);
-  const intl = local ? `2${local}` : '';
-  const base = intl ? `https://wa.me/${intl}` : 'https://wa.me/';
-  const url = `${base}?text=${encodeURIComponent(text)}`;
-  let note = '';
+  const outcome = await openWhatsAppChat({
+    phone: ownerPhone,
+    message: text,
+    kind: 'shift',
+    reference: `وردية ${summary.shift.shiftNumber}`,
+    owner: true,
+  });
 
   if (typeof window !== 'undefined') {
     (
@@ -154,21 +160,27 @@ export function sendShiftReportViaWhatsApp(
           countedCashMinor: number;
           expectedCashMinor: number;
           differenceMinor: number;
+          ok: boolean;
+          phone: string;
         };
       }
     ).__lastShiftWhatsAppSent = {
-      url,
-      text,
+      url: outcome.url,
+      text: outcome.message,
       shiftNumber: summary.shift.shiftNumber,
       countedCashMinor,
       expectedCashMinor: summary.totals.expectedCashMinor,
       differenceMinor: countedCashMinor - summary.totals.expectedCashMinor,
+      ok: outcome.ok,
+      phone: outcome.phone,
     };
-
-    // One door out of the app, shared with the receipt and the repair messages:
-    // the OS opens the chat on the desktop, the browser does it in the demo.
-    note = chatOpenNote(openChatUrl(url));
   }
 
-  return { url, text, note };
+  return {
+    url: outcome.url,
+    text: outcome.message,
+    note: outcome.note,
+    ok: outcome.ok,
+    phone: outcome.phone,
+  };
 }

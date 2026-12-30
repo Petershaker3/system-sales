@@ -227,6 +227,8 @@ export interface Appearance {
   discountLimitPct: string;
   shopName: string;
   shopPhone: string;
+  /** Owner's own WhatsApp for owner reports (`ui.owner_whatsapp`); '' = not set. Never the shop phone. */
+  ownerWhatsapp: string;
   shopAddress: string;
   receiptFooter: string;
   waTemplate: string;
@@ -279,6 +281,7 @@ export const DEFAULT_APPEARANCE: Readonly<Appearance> = {
   discountLimitPct: DEFAULT_DISCOUNT_LIMIT_PCT,
   shopName: DEFAULT_SHOP_NAME,
   shopPhone: DEFAULT_SHOP_PHONE,
+  ownerWhatsapp: '',
   shopAddress: DEFAULT_SHOP_ADDRESS,
   receiptFooter: DEFAULT_RECEIPT_FOOTER,
   waTemplate: DEFAULT_WA_TEMPLATE,
@@ -395,6 +398,7 @@ export function normalizeAppearance(raw: unknown): Appearance {
     discountLimitPct: normalizeDiscountLimitPct(r['discountLimitPct']),
     shopName: normalizeText(r['shopName'], DEFAULT_SHOP_NAME, false, 120),
     shopPhone: normalizeText(r['shopPhone'], DEFAULT_SHOP_PHONE, true, 40),
+    ownerWhatsapp: normalizeText(r['ownerWhatsapp'], '', true, 40),
     shopAddress: normalizeText(r['shopAddress'], DEFAULT_SHOP_ADDRESS, true, 200),
     receiptFooter: normalizeText(r['receiptFooter'], DEFAULT_RECEIPT_FOOTER, true, 500),
     waTemplate: normalizeText(r['waTemplate'], DEFAULT_WA_TEMPLATE, false, 1000),
@@ -561,6 +565,7 @@ const KEYS: Record<keyof Appearance, AppearanceKey> = {
   discountLimitPct: 'ui.discount_limit_pct',
   shopName: 'ui.shop_name',
   shopPhone: 'ui.shop_phone',
+  ownerWhatsapp: 'ui.owner_whatsapp',
   shopAddress: 'ui.shop_address',
   receiptFooter: 'ui.receipt_footer',
   waTemplate: 'ui.wa_template',

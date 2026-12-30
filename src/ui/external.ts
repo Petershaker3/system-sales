@@ -42,14 +42,17 @@ export function isChatUrl(url: string): boolean {
 
 /** What actually happened when the link was handed over. */
 export type ChatOpenResult =
-  /** The operating system took the URL; the browser is about to show it. */
+  /** The operating system accepted the hand-off (spawn/intent succeeded).
+   * That proves the request reached the OS — not that a chat is on screen. */
   | 'native'
   /** A browser window/tab was opened by this document. */
   | 'window'
   /** The browser refused the window — no gesture, or a blocker. Needs a link. */
   | 'blocked'
   /** Not a chat link: nothing was handed to anyone. */
-  | 'refused';
+  | 'refused'
+  /** The operating system refused the hand-off (e.g. Android has no door). */
+  | 'failed';
 
 /**
  * Is this the packaged desktop app rather than a browser?
@@ -80,28 +83,36 @@ function isAutomated(): boolean {
 }
 
 /**
- * Open a WhatsApp chat now, synchronously, so the click is still a click.
+ * Open a WhatsApp chat now, so the click is still a click.
  *
- * Returns the outcome so the screen can tell the truth in its toast. On the
- * desktop the OS call is asynchronous but needs no gesture, so it is fired here
- * and reported as `'native'`.
+ * The browser door is clicked synchronously inside this call (an `async`
+ * body runs synchronously until its first `await`), so the popup blocker
+ * still sees the gesture. The native door is awaited: `'native'` is only
+ * returned after the OS accepted the hand-off, and a refusal comes back
+ * `'failed'` — success is never announced before the native result.
  *
  * The browser path clicks a real `<a target="_blank" rel="noopener">` instead of
  * calling `window.open`: a `window.open` with `noopener` always answers `null`
  * (so it cannot be told apart from a blocked popup), and an anchor click is what
  * a popup blocker treats as the person's own navigation.
  */
-export function openChatUrl(url: string, deps?: { readonly desktop?: boolean }): ChatOpenResult {
+export async function openChatUrl(
+  url: string,
+  deps?: {
+    readonly desktop?: boolean;
+    /** Test seam: the native hand-off itself. */
+    readonly openNative?: (url: string) => Promise<void>;
+  }
+): Promise<ChatOpenResult> {
   if (!isChatUrl(url)) return 'refused';
 
   if (deps?.desktop ?? isDesktopShell()) {
-    // Fire and forget: the browser outlives this click. If the OS refuses — the
-    // Android companion has no desktop browser to hand a URL to — the click falls
-    // back to a link, so the chat is still one tap away instead of a dead button.
-    void openExternalUrl(url).catch(() => {
-      clickLink(url);
-    });
-    return 'native';
+    try {
+      await (deps?.openNative ?? openExternalUrl)(url);
+      return 'native';
+    } catch {
+      return 'failed';
+    }
   }
 
   if (typeof document === 'undefined') {
@@ -147,11 +158,14 @@ function clickLink(url: string): boolean {
 export function chatOpenNote(result: ChatOpenResult): string {
   switch (result) {
     case 'native':
+      return 'النظام استلم طلب فتح واتساب — لو ظهرت المحادثة الصق صورة الإيصال (Ctrl+V) وابعت';
     case 'window':
       return 'الرسالة جاهزة في واتساب — الصق صورة الإيصال (Ctrl+V) وابعت';
     case 'blocked':
-      return 'المتصفح منع فتح واتساب — دوس «فتح محادثة واتساب» تحت، والصورة متنسخة';
+      return 'المتصفح منع فتح واتساب — ما اتبعتش حاجة. دوس «فتح محادثة واتساب» تحت';
     case 'refused':
       return 'الرابط مش رابط واتساب، فما اتفتحش';
+    case 'failed':
+      return 'النظام رفض فتح واتساب على الجهاز ده — ما اتفتحش حاجة';
   }
 }

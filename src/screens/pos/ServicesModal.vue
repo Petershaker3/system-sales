@@ -34,8 +34,9 @@ import {
   type WalletDirection,
   type WalletOpSnapshot,
 } from '../wallets/wallets';
-import { buildWhatsAppUrl, normalizeEgyptianPhone } from './receipt';
-import { openChatUrl } from '../../ui/external';
+import { normalizeEgyptianPhone } from './receipt';
+import { isDummyPhone } from '../../ui/phone';
+import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import { appearance } from '../../ui/appearance';
 import { money, moneyInputValue, moneyUnitWord, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
@@ -99,7 +100,7 @@ const cardFailed = ref(false);
 const billFailed = ref(false);
 // After a wallet op with a customer number: the receipt waits here instead of
 // the modal closing, so WhatsApp is one tap and «تمام» is the other.
-const receiptPanel = ref<{ number: string; url: string; text: string } | null>(null);
+const receiptPanel = ref<{ number: string; text: string; status: string } | null>(null);
 const svcAmtInput = ref<HTMLInputElement | null>(null);
 const svcFeeInput = ref<HTMLInputElement | null>(null);
 
@@ -461,13 +462,16 @@ async function submitWalletOp(): Promise<void> {
     emit('recorded');
     const receipt = walletReceiptFromServerOp(op, serverWalletName, appearance.shopName);
     const waNumber = normalizeEgyptianPhone(receipt?.number);
-    if (receipt && waNumber) {
+    if (receipt && waNumber && !isDummyPhone(receipt.number)) {
       receiptPanel.value = {
         number: waNumber,
-        url: buildWhatsAppUrl(waNumber, receipt.text),
         text: receipt.text,
+        status: '',
       };
     } else {
+      if (receipt && isDummyPhone(receipt.number)) {
+        toast('رقم العميل هو الرقم الافتراضي الوهمي (01000000000) — الإيصال ما اتفتحش واتساب', 'err', 5000);
+      }
       emit('close');
     }
   } catch (err) {
@@ -476,6 +480,26 @@ async function submitWalletOp(): Promise<void> {
   } finally {
     busy.value = false;
   }
+}
+
+async function sendServiceWhatsApp(): Promise<void> {
+  if (!receiptPanel.value) return;
+  const outcome = await openWhatsAppChat({
+    phone: receiptPanel.value.number,
+    message: receiptPanel.value.text,
+    kind: 'service',
+  });
+  receiptPanel.value.status = outcome.note;
+  toast(outcome.note, outcome.ok ? 'ok' : 'err', outcome.ok ? 3500 : 6000);
+}
+
+async function copyServiceMessage(): Promise<void> {
+  if (!receiptPanel.value) return;
+  const copied = await copyWhatsAppMessage(receiptPanel.value.text);
+  receiptPanel.value.status = copied
+    ? 'رسالة الإيصال اتنسخت، الصقها في واتساب وابعت.'
+    : 'الرسالة ما اتنسختش — انسخها يدويًا من الشاشة.';
+  toast(receiptPanel.value.status, copied ? 'ok' : 'err', 5000);
 }
 
 function pickCardVal(valEgp: number): void {
@@ -594,6 +618,9 @@ async function submitBillOp(): Promise<void> {
           </span>
         </div>
         <pre class="svc-receipt-text" style="white-space: pre-wrap; margin: 0">{{ receiptPanel.text }}</pre>
+        <p v-if="receiptPanel.status" class="hint" role="status" data-svc-receipt-status>
+          {{ receiptPanel.status }}
+        </p>
       </div>
       <template v-else>
       <div class="tabs" style="margin-bottom: 14px">
@@ -1044,11 +1071,14 @@ async function submitBillOp(): Promise<void> {
         <button type="button" class="btn ghost" data-svc-receipt-done @click="emit('close')">
           تمام
         </button>
+        <button type="button" class="btn" data-svc-receipt-copy @click="copyServiceMessage">
+          انسخ الرسالة
+        </button>
         <button
           type="button"
           class="btn primary lg"
           data-svc-receipt-wa
-          @click="openChatUrl(receiptPanel.url)"
+          @click="sendServiceWhatsApp"
         >
           <Icon name="message-circle" />
           <span>جاهز للإرسال واتساب</span>

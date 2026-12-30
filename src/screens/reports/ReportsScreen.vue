@@ -30,12 +30,11 @@ import {
   num,
   pcsWord,
 } from '../../ui/format';
-import { openChatUrl } from '../../ui/external';
+import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
 import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, recordedDayNet, repairNetProfitBlockers, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportSource, reportWindowHasReversals, salesEventProfit, sourceErrorParts, walletFeesInWindow, type ReportAvailabilityInput, type ReportAvailabilityIssue, type ReportWindow, type SourceState } from './report-availability';
 import { salesEventBreakdown } from './sales-event-breakdown';
 import { toast } from '../../ui/toast';
-import { buildWhatsAppUrl, normalizeEgyptianPhone } from '../pos/receipt';
 import {
   addDays,
   byMonth,
@@ -800,51 +799,49 @@ async function sendDailySummaryWhatsApp(): Promise<void> {
   if (!canSendDailySummary.value) return;
   showWaSummaryPreview.value = true;
   const msg = dailyWhatsAppSummaryText.value;
-  try {
-    if (
-      typeof navigator !== 'undefined' &&
-      navigator.clipboard &&
-      navigator.webdriver !== true
-    ) {
-      await navigator.clipboard.writeText(msg);
-    }
-  } catch {
-    // Non-blocking clipboard fallback
-  }
-  const ownerPhone = normalizeEgyptianPhone(appearance.shopPhone);
-  if (!ownerPhone) {
-    toast('المعاينة جاهزة. أضف رقم واتساب المالك في الإعدادات لفتح الرسالة.', 'info');
-    return;
-  }
-  const url = buildWhatsAppUrl(ownerPhone, msg);
-  if (!url) {
-    toast('تعذّر فتح واتساب. النص متاح في المعاينة للنسخ.', 'info');
-    return;
-  }
-  const openResult = openChatUrl(url);
-  if (openResult === 'blocked' || openResult === 'refused') {
-    toast('المعاينة جاهزة لكن تعذّر فتح واتساب تلقائياً. انسخ النص من المعاينة.', 'info');
-    return;
-  }
-  toast('اتفتح واتساب بمسودة ملخص اليوم؛ راجعها قبل الإرسال.', 'ok');
+  // Open first: the browser door is clicked synchronously inside the call,
+  // so the popup blocker still sees the click. The copy is awaited and its
+  // real result is what the toast claims — never «اتنسخ» on hope.
+  const outcomePromise = openWhatsAppChat({
+    phone: appearance.ownerWhatsapp,
+    message: msg,
+    kind: 'owner_summary',
+    reference: fmtLong(dayDate.value),
+    owner: true,
+  });
+  const copied = await copyWhatsAppMessage(msg);
+  const outcome = await outcomePromise;
+  const copyNote = copied
+    ? 'والنص الكامل اتنسخ للصق اليدوي.'
+    : 'والنص ما اتنسخش — انسخه يدويًا من المعاينة.';
+  toast(
+    outcome.ok
+      ? `ملخص اليوم للمالك: ${outcome.note}${outcome.truncated ? ' النص الكامل في المعاينة.' : ''} ${copyNote}`
+      : `${outcome.note} المعاينة جاهزة ${copyNote}`,
+    outcome.ok ? 'ok' : 'err',
+    outcome.ok ? 3500 : 6000
+  );
 }
 
-function sendOverdueRepairWhatsApp(customerName: string, customerPhone: string, deviceName: string, ticketNo: string, isReady: boolean): void {
-  const norm = normalizeEgyptianPhone(customerPhone);
+async function sendOverdueRepairWhatsApp(customerName: string, customerPhone: string, deviceName: string, ticketNo: string, isReady: boolean): Promise<void> {
   const msg = isReady
     ? `أهلاً ${customerName}، نذكرك إن جهازك (${deviceName} — تذكرة ${ticketNo}) جاهز للاستلام في ${appearance.shopName || 'المحل'}.`
     : `أهلاً ${customerName}، بخصوص جهازك (${deviceName} — تذكرة ${ticketNo}) في ${appearance.shopName || 'المحل'}، جاري استكمال الصيانة وهنبلغك فور انتهاء العمل.`;
-  if (!norm) {
-    toast(`رقم العميل ${customerName} مش صالح لواتساب — ما اتفتحش حاجة.`, 'info');
-    return;
-  }
-  const url = buildWhatsAppUrl(norm, msg);
-  const res = url ? openChatUrl(url) : 'refused';
-  if (!url || res === 'blocked' || res === 'refused') {
-    toast('تعذّر فتح واتساب — ما اتبعتش حاجة.', 'info');
-    return;
-  }
-  toast(`اتفتح واتساب بمسودة للعميل ${customerName}؛ راجعها قبل الإرسال.`, 'ok');
+  const outcome = await openWhatsAppChat({
+    phone: customerPhone,
+    message: msg,
+    kind: 'overdue',
+    reference: ticketNo,
+  });
+  // Success only when the conversation actually opened — an invalid number
+  // or a blocked window must never read as «العميل اتبلغ».
+  toast(
+    outcome.ok
+      ? `واتساب للعميل ${customerName}: ${outcome.note}`
+      : outcome.note,
+    outcome.ok ? 'ok' : 'err',
+    outcome.ok ? 2800 : 5000
+  );
 }
 
 function setReportMonth(d: Date): void {

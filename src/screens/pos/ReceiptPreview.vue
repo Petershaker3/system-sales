@@ -3,6 +3,7 @@
 // Used in «تم البيع» (PayModal) and in Settings («بيانات المحل» & «الإيصال والواتساب»).
 import { appearance, shopLogo } from '../../ui/appearance';
 import { dg, fmtDate, fmtTime, money, monthsTxt, num } from '../../ui/format';
+import { isDummyPhone } from '../../ui/phone';
 import { methodLabel } from './payments';
 import { addMonthsDate, type ReceiptData } from './receipt';
 
@@ -23,7 +24,7 @@ defineProps<{
       </div>
       <div class="rc-name">{{ appearance.shopName }}</div>
       <div v-if="appearance.shopAddress" class="s">{{ appearance.shopAddress }}</div>
-      <div v-if="appearance.shopPhone" class="s">
+      <div v-if="appearance.shopPhone && !isDummyPhone(appearance.shopPhone)" class="s">
         تليفون: <bdi dir="ltr">{{ appearance.shopPhone }}</bdi>
       </div>
     </div>

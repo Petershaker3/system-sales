@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import type { RepairTicket } from '../../api/repairs.ts';
 import {
   buildRepairWhatsAppUrl,
+  normalizeEgyptianWhatsAppPhone,
   filterRepairTickets,
   nextKanbanStatus,
   payMethodLabel,
@@ -209,4 +210,16 @@ test('software diagnosis skips waiting and goes straight to ready', () => {
   assert.equal(nextKanbanStatus('diagnosing', 'software'), 'ready');
   assert.equal(nextKanbanStatus('diagnosing', 'hardware'), 'waiting');
   assert.equal(nextKanbanStatus('waiting', 'software'), 'ready');
+});
+
+test('repair numbers use the one shared normalization rule', () => {
+  assert.equal(normalizeEgyptianWhatsAppPhone('٠١٠١٢٣٤٥٦٧٨'), '201012345678', 'Arabic digits');
+  assert.equal(normalizeEgyptianWhatsAppPhone('00201012345678'), '201012345678', '0020');
+  assert.equal(normalizeEgyptianWhatsAppPhone('+20 111 234 5678'), '201112345678', '+20');
+  assert.equal(normalizeEgyptianWhatsAppPhone('01312345678'), null, 'fake prefix');
+  assert.equal(
+    buildRepairWhatsAppUrl(sampleTicket({ customerPhone: '01000000000' }), 'محل النور', 'ready'),
+    null,
+    'the dummy placeholder is never a recipient'
+  );
 });
