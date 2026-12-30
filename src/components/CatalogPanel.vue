@@ -49,6 +49,7 @@ import CameraScanButton from '../ui/CameraScanButton.vue';
 import Modal from '../ui/Modal.vue';
 import { toast } from '../ui/toast';
 import { money, moneyInputValue, moneyUnitWord, num, parseCount, parseMoney } from '../ui/format';
+import { hiddenCount, LIST_PAGE, windowOf } from '../ui/list-window';
 import Icon from '../ui/Icon.vue';
 import type { IconName } from '../ui/icons';
 import type { ScanReading } from '../ui/scan';
@@ -522,6 +523,16 @@ const shownProducts = computed(() => {
   return sortProducts(filtered, sortBy.value, onHandById.value, categoryLabel);
 });
 
+/**
+ * Search/sort run over everything; only the rows in the DOM are capped,
+ * «اعرض … كمان» widens the window (the sales screen's 150 pattern).
+ */
+const productLimit = ref(LIST_PAGE);
+watch([search, categoryFilter, sortBy, filter], () => {
+  productLimit.value = LIST_PAGE;
+});
+const visibleProducts = computed(() => windowOf(shownProducts.value, productLimit.value));
+
 /** What the list is doing right now, said out loud above it. */
 const sortAnnouncement = computed(() => {
   const category =
@@ -809,7 +820,7 @@ onMounted(() => {
     <p v-if="notice" class="notice" role="status">{{ notice }}</p>
 
     <ul class="list">
-      <li v-for="product in shownProducts" :key="product.id" class="item">
+      <li v-for="product in visibleProducts" :key="product.id" class="item">
         <div style="display: flex; align-items: center; gap: 10px; min-width: 0; flex: 1">
           <button
             v-if="product.status === 'active'"
@@ -821,7 +832,7 @@ onMounted(() => {
             :title="imageMap[product.id] ? 'غيّر صورة الصنف' : 'ضيف صورة للصنف (اختياري)'"
             @click="openImagePicker(product)"
           >
-            <img v-if="imageMap[product.id]" :src="imageMap[product.id]!.dataUrl" alt="" />
+            <img v-if="imageMap[product.id]" :src="imageMap[product.id]!.dataUrl" alt="" loading="lazy" decoding="async" />
             <Icon v-else :name="productIcon(product)" />
             <span class="cam"><Icon name="camera" /></span>
           </button>
@@ -830,7 +841,7 @@ onMounted(() => {
             class="pic"
             :class="{ has: !!imageMap[product.id] }"
           >
-            <img v-if="imageMap[product.id]" :src="imageMap[product.id]!.dataUrl" alt="" />
+            <img v-if="imageMap[product.id]" :src="imageMap[product.id]!.dataUrl" alt="" loading="lazy" decoding="async" />
 
             <Icon v-else :name="productIcon(product)" />
           </span>
@@ -892,6 +903,15 @@ onMounted(() => {
       </li>
     </ul>
 
+    <button
+      v-if="shownProducts.length > visibleProducts.length"
+      type="button"
+      class="btn ghost sv-more"
+      data-catalog-more
+      @click="productLimit += LIST_PAGE"
+    >
+      اعرض {{ num(Math.min(LIST_PAGE, hiddenCount(shownProducts.length, visibleProducts.length))) }} صنف كمان (فاضل {{ num(hiddenCount(shownProducts.length, visibleProducts.length)) }})
+    </button>
 
     <p v-if="error" class="error" role="alert">{{ error }}</p>
   </section>

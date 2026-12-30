@@ -12,7 +12,7 @@
 // screen are a claim: Rust re-reads them inside the sale and refuses a total
 // that changed (SALE_PRICE_CHANGED), and this screen then reprices and asks
 // again.
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 
 import { type Customer, listCustomers } from '../../api/customer';
 import { describeError } from '../../api/errors';
@@ -27,6 +27,7 @@ import { addShortage } from '../../api/shortages';
 import { consumeCompanionScans } from '../../api/companion';
 import { withOwnerApproval } from '../../shell/approval';
 import { appearance, discountLimitPctNum, enabledPayMethods } from '../../ui/appearance';
+import { hiddenCount, LIST_PAGE, windowOf } from '../../ui/list-window';
 import { countWord, kindsWord, money, monthsTxt, num, pcsWord } from '../../ui/format';
 
 import Icon from '../../ui/Icon.vue';
@@ -52,6 +53,7 @@ import QtyModal from './QtyModal.vue';
 import ReturnModal from './ReturnModal.vue';
 import { isQuickActionShown, type PosQuickAction } from './quick-actions';
 import { buildIndex, looksLikeCode, search } from './search';
+import { posSnapshot, rememberPosSnapshot } from './pos-cache';
 import { isSellableInPos, posOnHand } from './sellable';
 import { holdPendingTradeIn, takePendingTradeIn } from './pendingTradeIn';
 import ServicesModal from './ServicesModal.vue';
@@ -134,15 +136,28 @@ const isOwner = computed(() => props.session.role === 'manager');
 // --- the catalogue ---------------------------------------------------------
 
 async function load(): Promise<void> {
+  // Back at the till: draw the last catalogue at once while the fresh one
+  // loads behind it (pos-cache.ts). Only on a fresh mount — a reload after a
+  // sale must never flash the pre-sale stock back on screen.
+  if (catalogue.value === null) {
+    const snapshot = posSnapshot();
+    if (snapshot !== null) {
+      catalogue.value = snapshot.catalog;
+      productImages.value = appearance.images === 'on' ? snapshot.images : [];
+      customers.value = snapshot.customers;
+    }
+  }
   try {
     const [loadedCatalog, loadedImages, loadedCustomers] = await Promise.all([
       posApi.posCatalog(),
-      listProductImages(),
+      // Tile images off in the look: do not read every image file at all.
+      appearance.images === 'on' ? listProductImages() : Promise.resolve([]),
       listCustomers(),
     ]);
     catalogue.value = loadedCatalog;
     productImages.value = loadedImages;
     customers.value = loadedCustomers;
+    rememberPosSnapshot(loadedCatalog, loadedImages, loadedCustomers);
     loadError.value = '';
     chip.value = keepSelection(tree.value, chip.value);
     const dropped = cart.reprice(state, sellable.value.map(asSellable));
@@ -286,6 +301,16 @@ const tileEntries = computed<PosTileEntry<PosProduct>[]>(() => {
     .sort((a, b) => b.soldRecently - a.soldRecently || a.name.localeCompare(b.name, 'ar'));
   return collapseFamilies(filtered, sellable.value);
 });
+
+/**
+ * «الكل» or a big category is every sellable product: cap how many tiles are
+ * in the DOM, «اعرض … كمان» widens it. Search above still covers everything.
+ */
+const tileLimit = ref(LIST_PAGE);
+watch(chip, () => {
+  tileLimit.value = LIST_PAGE;
+});
+const shownTileEntries = computed(() => windowOf(tileEntries.value, tileLimit.value));
 
 function freeOf(p: PosProduct): number {
   return cart.available(state, asSellable(p));
@@ -1260,7 +1285,7 @@ const KEYS: readonly [string, string][] = [
             @mouseenter="highlighted = at"
           >
             <div class="ico" :class="{ img: !!tileImage(p) }">
-              <img v-if="tileImage(p)" :src="tileImage(p)!" alt="" />
+              <img v-if="tileImage(p)" :src="tileImage(p)!" alt="" loading="lazy" decoding="async" />
               <Icon v-else :name="iconOf(p)" />
             </div>
             <div class="t">
@@ -1407,7 +1432,7 @@ const KEYS: readonly [string, string][] = [
               <Icon name="boxes" /> روح للمخزن
             </button>
           </div>
-          <template v-for="entry in tileEntries" :key="entry.key">
+          <template v-for="entry in shownTileEntries" :key="entry.key">
             <button
               v-if="entry.kind === 'product'"
               type="button"
@@ -1416,7 +1441,7 @@ const KEYS: readonly [string, string][] = [
               @click="pick(entry.product)"
             >
               <div class="ico" :class="{ img: !!tileImage(entry.product) }">
-                <img v-if="tileImage(entry.product)" :src="tileImage(entry.product)!" alt="" />
+                <img v-if="tileImage(entry.product)" :src="tileImage(entry.product)!" alt="" loading="lazy" decoding="async" />
                 <Icon v-else :name="iconOf(entry.product)" />
               </div>
               <div class="name"><bdi dir="rtl">{{ entry.product.name }}</bdi></div>
@@ -1449,7 +1474,7 @@ const KEYS: readonly [string, string][] = [
               @click="openFamily = entry"
             >
               <div class="ico" :class="{ img: !!familyImage(entry.variants) }">
-                <img v-if="familyImage(entry.variants)" :src="familyImage(entry.variants)!" alt="" />
+                <img v-if="familyImage(entry.variants)" :src="familyImage(entry.variants)!" alt="" loading="lazy" decoding="async" />
                 <Icon v-else :name="iconOf(entry.variants[0]!)" />
               </div>
               <span class="corner tag">
@@ -1476,6 +1501,17 @@ const KEYS: readonly [string, string][] = [
               </div>
             </button>
           </template>
+
+          <button
+            v-if="tileEntries.length > shownTileEntries.length"
+            type="button"
+            class="btn ghost sv-more"
+            style="grid-column: 1 / -1; justify-self: center"
+            data-pos-tiles-more
+            @click="tileLimit += LIST_PAGE"
+          >
+            اعرض {{ num(Math.min(LIST_PAGE, hiddenCount(tileEntries.length, shownTileEntries.length))) }} صنف كمان (فاضل {{ num(hiddenCount(tileEntries.length, shownTileEntries.length)) }})
+          </button>
 
           <div v-if="isOwner && notYetSellable > 0" class="note tiles-note">
             <Icon name="info" />

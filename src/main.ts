@@ -10,7 +10,8 @@
 
 import { createApp } from 'vue';
 
-import './styles/fonts.css';
+// Font faces are loaded per family by ui/fonts.ts (via startAppearance),
+// not declared all at once here.
 import './styles/tokens.css';
 import './styles/shell.css';
 import './styles/controls.css';

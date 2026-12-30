@@ -16,6 +16,7 @@ import { keptReasons } from '../screens/expenses/expenses.ts';
 import { hiddenButtonList } from '../screens/pos/quick-actions.ts';
 import { setBusinessDayStartHour, setExpensesDeductMode } from '../screens/sales/analytics.ts';
 import { setDigits, setMoneyUnit } from './format.ts';
+import { ensureFont } from './fonts.ts';
 import type { Digits, MoneyUnit } from './format.ts';
 import type { IconName } from './icons.ts';
 
@@ -525,6 +526,9 @@ export function applyAppearance(a: Appearance = appearance): void {
   root.dataset['theme'] = theme;
   root.dataset['look'] = a.look;
   root.dataset['font'] = a.font;
+  // Only the family in use is fetched (fonts.ts); the rest load when picked,
+  // or all together for the previews in Settings → الشكل.
+  void ensureFont(a.look, a.font);
   root.dataset['scale'] = a.scale;
   root.style.setProperty('--accent', a.accent);
   setDigits(a.digits);
@@ -636,4 +640,11 @@ export async function startAppearance(): Promise<void> {
   } catch {
     // The backend is not reachable yet: the defaults stay, which is a fine look.
   }
+  // The first frame waits for the shop's own family, so the till does not
+  // open in a fallback font and swap under the cashier. A slow or failed
+  // chunk must not hold the app shut, hence the short cap.
+  await Promise.race([
+    ensureFont(appearance.look, appearance.font),
+    new Promise((resolve) => setTimeout(resolve, 1500)),
+  ]);
 }
