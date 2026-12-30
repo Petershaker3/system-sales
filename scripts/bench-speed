@@ -1,0 +1,205 @@
+#!/usr/bin/env python3
+"""Reproducible speed benchmark for the 0069 materialised wallet + batched
+sales history (speed review).
+
+Usage:
+    python3 scripts/bench-speed [--payments 20000] [--wallets 10] [--keep]
+
+Builds a throwaway seeded SQLite database (all migrations applied, then
+year-size synthetic data: sales + lines + payments across wallets, plus
+historical payments with manager reviews and cash/NULL payments), then
+times, on the SAME data:
+
+  1. wallet balance, OLD reading (attribution view join, per wallet)
+  2. wallet balance, NEW reading (effective_wallet_id column + index)
+  3. sales-history details, OLD shape (2 queries per invoice, N+1)
+  4. sales-history details, NEW shape (2 batched queries for the page)
+
+and prints EXPLAIN QUERY PLAN for the old/new wallet queries. It also
+asserts old == new per wallet bucket, NULL (cash) included, so a fast
+but wrong reading fails the run. Synthetic data only; never point it at
+a shop database (it creates its own temp file).
+"""
+import argparse
+import glob
+import os
+import sqlite3
+import sys
+import tempfile
+import time
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+MIGRATIONS = os.path.join(ROOT, "src-tauri", "src", "data", "migrations")
+
+OLD_WALLET = """
+SELECT COALESCE(SUM(CASE WHEN s.kind='sale' THEN sp.amount_minor
+                         ELSE -sp.amount_minor END), 0)
+  FROM sale_payments sp
+  INNER JOIN sales s ON s.id = sp.sale_id
+  LEFT JOIN sale_effective_wallet_attribution e ON e.payment_id = sp.id
+ WHERE (CASE WHEN s.kind='sale' THEN COALESCE(e.wallet_id, sp.wallet_id)
+             ELSE sp.wallet_id END) IS ?
+"""
+NEW_WALLET = """
+SELECT COALESCE(SUM(CASE WHEN s.kind='sale' THEN sp.amount_minor
+                         ELSE -sp.amount_minor END), 0)
+  FROM sale_payments sp
+  INNER JOIN sales s ON s.id = sp.sale_id
+ WHERE sp.effective_wallet_id IS ?
+"""
+
+
+def seed(db, payments, wallets):
+    for path in sorted(glob.glob(os.path.join(MIGRATIONS, "0*.sql"))):
+        with open(path, encoding="utf-8") as fh:
+            db.executescript(fh.read())
+    db.execute(
+        "INSERT INTO users(id,display_name,role,verifier,failed_attempts,"
+        "created_at,updated_at,provisional) VALUES('owner','Owner','manager','x',0,0,0,0)"
+    )
+    for i in range(wallets):
+        db.execute(
+            "INSERT INTO wallets(id,name,number,color,opening_balance_minor,"
+            "min_alert_minor,max_limit_minor,daily_limit_minor,pay_method,sort,"
+            "hidden,is_custom,created_at,monthly_limit_minor) "
+            "VALUES(?,?, '01000000000','#123456',0,0,0,0,'vf',?,0,1,0,0)",
+            (f"w{i}", f"w{i}", i),
+        )
+    db.execute(
+        "INSERT INTO products(id,name,disposition,status,created_by,updated_by,"
+        "created_at,updated_at) VALUES('prod','Widget','quantity','active',"
+        "'owner','owner',0,0)"
+    )
+    # Historical payments have no provenance row: drop the trigger for the
+    # seed's historical slice, exactly the pre-0043 shape.
+    db.execute("DROP TRIGGER sale_wallet_provenance_on_insert")
+    sales = payments // 2
+    for i in range(sales):
+        at = 1_700_000_000_000 + i * 60_000
+        db.execute(
+            "INSERT INTO sales(id,reference,occurred_at,sold_by,kind,total_minor,"
+            "cost_total_minor,discount_minor,surcharge_minor) "
+            "VALUES(?,?,?,?, 'sale',20000,9000,0,0)",
+            (f"s{i}", f"s{i}", at, "owner"),
+        )
+        db.execute(
+            "INSERT INTO sale_lines(id,sale_id,line_no,product_id,product_name,"
+            "disposition,quantity,unit_selling_price_minor,line_total_minor,"
+            "line_cost_minor,cost_method) VALUES(?,?,1,'prod','Widget','quantity',"
+            "1,20000,20000,9000,'moving_average')",
+            (f"s{i}-l1", f"s{i}"),
+        )
+        wallet = f"w{i % wallets}"
+        # payment 1: electronic; every 10th is historical+reviewed to the
+        # next wallet, the rest recorded (provenance trigger is dropped, so
+        # re-add provenance rows for recorded ones below in bulk).
+        db.execute(
+            "INSERT INTO sale_payments(id,sale_id,payment_no,method,amount_minor,"
+            "occurred_at,wallet_id) VALUES(?,?,1,'vf',12000,?,?)",
+            (f"s{i}-p1", f"s{i}", at, wallet),
+        )
+        if i % 10 == 0:
+            db.execute(
+                "INSERT INTO sale_wallet_reviews(payment_id,wallet_id,action,reason,"
+                "evidence,actor_id,occurred_at,request_id) VALUES(?,?,'confirm',"
+                "'checked','statement','owner',?,?)",
+                (f"s{i}-p1", f"w{(i + 1) % wallets}", at, f"r{i}"),
+            )
+        else:
+            db.execute(
+                "INSERT INTO sale_wallet_provenance(payment_id,wallet_id,kind) VALUES(?,?,'recorded_on_sale')",
+                (f"s{i}-p1", wallet),
+            )
+        # payment 2: cash (NULL bucket).
+        db.execute(
+            "INSERT INTO sale_payments(id,sale_id,payment_no,method,amount_minor,"
+            "occurred_at,wallet_id) VALUES(?,?,2,'cash',8000,?,NULL)",
+            (f"s{i}-p2", f"s{i}", at),
+        )
+    db.commit()
+
+
+def timed(label, fn, rounds=3):
+    best = None
+    result = None
+    for _ in range(rounds):
+        start = time.perf_counter()
+        result = fn()
+        elapsed = (time.perf_counter() - start) * 1000
+        best = elapsed if best is None else min(best, elapsed)
+    print(f"{label:<52} {best:9.2f} ms   -> {result}")
+    return best, result
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--payments", type=int, default=20000)
+    ap.add_argument("--wallets", type=int, default=10)
+    ap.add_argument("--keep", action="store_true", help="keep the seeded db file")
+    args = ap.parse_args()
+
+    fd, path = tempfile.mkstemp(prefix="bench-speed-", suffix=".db")
+    os.close(fd)
+    os.unlink(path)
+    db = sqlite3.connect(path)
+    try:
+        start = time.perf_counter()
+        seed(db, args.payments, args.wallets)
+        print(f"seeded {args.payments} payments / {args.wallets} wallets "
+              f"in {(time.perf_counter()-start)*1000:.0f} ms -> {path}")
+
+        buckets = [f"w{i}" for i in range(args.wallets)] + [None]
+        old = {b: db.execute(OLD_WALLET, (b,)).fetchone()[0] for b in buckets}
+        new = {b: db.execute(NEW_WALLET, (b,)).fetchone()[0] for b in buckets}
+        assert old == new, f"old/new wallet readings differ: {old} vs {new}"
+        print(f"reconciliation old == new for {len(buckets)} buckets (NULL incl.): OK")
+
+        timed("wallet balance OLD (view), all wallets",
+              lambda: sum(db.execute(OLD_WALLET, (b,)).fetchone()[0] for b in buckets))
+        timed("wallet balance NEW (column), all wallets",
+              lambda: sum(db.execute(NEW_WALLET, (b,)).fetchone()[0] for b in buckets))
+
+        page = [r[0] for r in db.execute(
+            "SELECT id FROM sales WHERE kind='sale' ORDER BY occurred_at, id LIMIT 500")]
+
+        def n_plus_1():
+            total = 0
+            for sale_id in page:
+                total += len(db.execute(
+                    "SELECT id FROM sale_lines WHERE sale_id=? ORDER BY line_no",
+                    (sale_id,)).fetchall())
+                total += len(db.execute(
+                    "SELECT id FROM sale_payments WHERE sale_id=? ORDER BY payment_no",
+                    (sale_id,)).fetchall())
+            return total
+
+        def batched():
+            marks = ",".join("?" * len(page))
+            lines = db.execute(
+                f"SELECT sale_id FROM sale_lines WHERE sale_id IN ({marks}) "
+                "ORDER BY sale_id, line_no", page).fetchall()
+            pays = db.execute(
+                f"SELECT sale_id FROM sale_payments WHERE sale_id IN ({marks}) "
+                "ORDER BY sale_id, payment_no", page).fetchall()
+            return len(lines) + len(pays)
+
+        timed(f"sales history details OLD N+1 ({len(page)} invoices)", n_plus_1)
+        timed(f"sales history details NEW batched ({len(page)} invoices)", batched)
+
+        for label, sql in [("OLD wallet", OLD_WALLET), ("NEW wallet", NEW_WALLET)]:
+            print(f"\nEXPLAIN QUERY PLAN ({label}, wallet w0):")
+            for row in db.execute("EXPLAIN QUERY PLAN " + sql, ("w0",)):
+                print("   ", row[-1])
+    finally:
+        db.close()
+        if not args.keep:
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    os.unlink(path + suffix)
+                except FileNotFoundError:
+                    pass
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

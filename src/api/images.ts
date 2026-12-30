@@ -9,6 +9,8 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
+import { createImageCache } from './images-cache.ts';
+
 export interface ProductImage {
   readonly productId: string;
   readonly file: string;
@@ -30,47 +32,28 @@ export interface ProductImage {
  * through the LAN service without this frontend ever seeing the write.
  */
 const IMAGES_TTL_MS = 60_000;
-let cachedImages: ProductImage[] | null = null;
-let cachedImagesAt = 0;
-let imagesInFlight: Promise<ProductImage[]> | null = null;
+const imageCache = createImageCache<ProductImage>(
+  () => invoke<ProductImage[]>('list_product_images'),
+  IMAGES_TTL_MS,
+);
 
 /** List all stored product images for the store, sales screen, and settings. */
 export function listProductImages(): Promise<ProductImage[]> {
-  if (cachedImages !== null && Date.now() - cachedImagesAt < IMAGES_TTL_MS) {
-    return Promise.resolve(cachedImages);
-  }
-  imagesInFlight ??= invoke<ProductImage[]>('list_product_images').then(
-    (images) => {
-      cachedImages = images;
-      cachedImagesAt = Date.now();
-      imagesInFlight = null;
-      return images;
-    },
-    (err: unknown) => {
-      imagesInFlight = null;
-      throw err;
-    }
-  );
-  return imagesInFlight;
+  return imageCache.list();
 }
 
 /** Store or replace a product's 192×192 JPEG thumbnail. */
-export async function setProductImage(productId: string, dataUrl: string): Promise<ProductImage> {
-  const saved = await invoke<ProductImage>('set_product_image', { productId, dataUrl });
-  if (cachedImages !== null) {
-    cachedImages = [...cachedImages.filter((img) => img.productId !== productId), saved];
-    cachedImagesAt = Date.now();
-  }
-  return saved;
+export function setProductImage(productId: string, dataUrl: string): Promise<ProductImage> {
+  return imageCache.set(productId, () =>
+    invoke<ProductImage>('set_product_image', { productId, dataUrl }),
+  );
 }
 
 /** Remove a product's stored 192×192 JPEG thumbnail. */
-export async function removeProductImage(productId: string): Promise<void> {
-  await invoke<void>('remove_product_image', { productId });
-  if (cachedImages !== null) {
-    cachedImages = cachedImages.filter((img) => img.productId !== productId);
-    cachedImagesAt = Date.now();
-  }
+export function removeProductImage(productId: string): Promise<void> {
+  return imageCache.remove(productId, () =>
+    invoke<void>('remove_product_image', { productId }),
+  );
 }
 
 /** Read the optional 192×192 JPEG shop logo data URL, or `null` if none is stored (`ADR-022` §2.2). */
