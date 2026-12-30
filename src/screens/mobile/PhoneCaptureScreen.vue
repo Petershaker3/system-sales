@@ -530,6 +530,10 @@ async function saveCapture(): Promise<void> {
     expenseNote: '',
     invoiceLinesJson: '',
     invoicePaidMinor: 0,
+    invoiceDocumentRef: '',
+    invoiceNoNumber: false,
+    invoiceReviewedBy: null,
+    invoiceReviewedAt: null,
   };
   saving.value = true;
   try {
@@ -591,6 +595,10 @@ async function saveExpense(): Promise<void> {
     expenseNote: expenseNote.value.trim(),
     invoiceLinesJson: '',
     invoicePaidMinor: 0,
+    invoiceDocumentRef: '',
+    invoiceNoNumber: false,
+    invoiceReviewedBy: null,
+    invoiceReviewedAt: null,
   };
   expenseSaving.value = true;
   try {

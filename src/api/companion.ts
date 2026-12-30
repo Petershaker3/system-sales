@@ -112,6 +112,12 @@ export interface CompanionIntakeDraft {
   /** Invoice-OCR drafts: JSON reviewed lines + paid piastres (`ADR-063`). */
   readonly invoiceLinesJson: string;
   readonly invoicePaidMinor: number;
+  /** Supplier's own invoice number; empty only with explicit no-number. */
+  readonly invoiceDocumentRef: string;
+  readonly invoiceNoNumber: boolean;
+  /** Server-stamped owner review on the PC; phone claims are cleared. */
+  readonly invoiceReviewedBy: string | null;
+  readonly invoiceReviewedAt: number | null;
 }
 
 /** What a connection test actually measured (`ADR-042`). */

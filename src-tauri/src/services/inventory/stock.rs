@@ -150,6 +150,10 @@ pub enum StockError {
     PurchasePaidInvalid,
     /// No purchase invoice carries this id (`0061`).
     PurchaseInvoiceNotFound,
+    /// Same merchant + same supplier invoice number already received: the
+    /// same paper invoice must never land in stock twice, however new the
+    /// draft/request id presenting it is.
+    DuplicateSupplierInvoice,
 }
 
 impl StockError {
@@ -174,6 +178,7 @@ impl StockError {
             Self::SupplierContactInvalid => "SUPPLIER_CONTACT_INVALID",
             Self::PurchasePaidInvalid => "PURCHASE_PAID_INVALID",
             Self::PurchaseInvoiceNotFound => "PURCHASE_INVOICE_NOT_FOUND",
+            Self::DuplicateSupplierInvoice => "PURCHASE_INVOICE_DUPLICATE",
         }
     }
 }
@@ -226,6 +231,9 @@ impl fmt::Display for StockError {
             }
             Self::PurchaseInvoiceNotFound => {
                 write!(f, "no purchase invoice with this id")
+            }
+            Self::DuplicateSupplierInvoice => {
+                write!(f, "this supplier invoice number was already received from this merchant")
             }
         }
     }
@@ -1271,7 +1279,13 @@ pub async fn receive_document(
     let now = Timestamp::now();
     let actor = session.user_id();
 
-    let mut tx = pool.begin().await.map_err(|_| DomainError::StorageUnavailable)?;
+    // BEGIN IMMEDIATE serializes receiving writers, so the duplicate
+    // supplier-invoice check below and the insert it guards cannot race
+    // two concurrent accepts of the same paper invoice past each other.
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
 
     // Idempotent retry (`0061`): this draft already landed — the program
     // died after the commit, before the draft was cleared. Answer with the
@@ -1300,9 +1314,6 @@ pub async fn receive_document(
         }
     }
 
-    // One approval for the whole document, spent inside its transaction.
-    let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval).await?;
-
     let document_id = paperwork
         .document_id
         .clone()
@@ -1325,6 +1336,29 @@ pub async fn receive_document(
         .as_ref()
         .map(|record| SupplierName::parse(&record.name))
         .transpose()?;
+    // Same merchant + same supplier number = same paper invoice, even
+    // under a brand-new draft id. Refused whole, before any stock moves
+    // and before an owner approval is spent. The idempotent-retry replay
+    // above already returned for the original request, so this only
+    // catches a genuinely second receiving.
+    if let (Some(record), Some(document_ref)) =
+        (merchant.as_ref(), paperwork.document_ref.as_deref())
+    {
+        if supplier_repo::find_purchase_invoice_by_supplier_ref(
+            &mut tx,
+            &record.id,
+            document_ref,
+        )
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .is_some()
+        {
+            return Err(StockError::DuplicateSupplierInvoice.into());
+        }
+    }
+    // One approval for the whole document, spent inside its transaction,
+    // after every refusal that must not cost the owner a PIN.
+    let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval).await?;
     let purchase_invoice_id = match receipt_kind {
         ReceiptKind::Supplier => {
             let invoice = supplier_repo::PurchaseInvoiceRecord {

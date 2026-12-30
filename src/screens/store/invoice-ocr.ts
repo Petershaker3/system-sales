@@ -127,7 +127,10 @@ export function matchOcrLines(
       : undefined;
     const byName = catalog.find((p) => normName(p.name) === normName(line.name));
     const hit = byBarcode ?? byName;
-    return hit ? { ...line, matchedProductId: hit.id, confidence: Math.max(line.confidence, 0.9), reviewed: true } : line;
+    // A catalog hit only suggests which product this is. It says nothing
+    // about whether OCR read the quantity/cost correctly, so it must never
+    // raise confidence or mark the line reviewed (review P1).
+    return hit ? { ...line, matchedProductId: hit.id } : line;
   });
 }
 
@@ -144,4 +147,22 @@ export function ocrReviewProblem(lines: readonly OcrLine[]): string {
     }
   }
   return '';
+}
+
+/**
+ * Apply an owner edit to one OCR line. Any content edit (name, quantity,
+ * cost, barcode, catalog match) resets `reviewed`: the owner reviewed the
+ * old values, not these. Only an explicit reviewed-only patch can set it.
+ */
+export function patchOcrLine(
+  lines: readonly OcrLine[],
+  key: string,
+  patch: Partial<OcrLine>,
+): OcrLine[] {
+  const contentEdit = Object.keys(patch).some((field) => field !== 'reviewed');
+  return lines.map((line) =>
+    line.key === key
+      ? { ...line, ...patch, reviewed: contentEdit ? false : (patch.reviewed ?? line.reviewed) }
+      : line,
+  );
 }

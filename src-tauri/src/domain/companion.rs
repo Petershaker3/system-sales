@@ -486,11 +486,20 @@ pub struct CompanionIntakeDraft {
     /// or the reason a step was skipped. Shown verbatim so neither side pretends
     /// a partial apply was a complete one (`ADR-042`).
     pub note: Option<String>,
-    /// Invoice-OCR drafts only (`ADR-063`): JSON lines the owner reviewed on
-    /// the phone. The desktop re-validates every line before receiving.
+    /// Invoice-OCR drafts only (`ADR-063`): JSON lines read from the paper.
+    /// Any `reviewed` claim inside is phone-supplied and proves nothing;
+    /// the owner's approval on the PC is the review stamp.
     pub invoice_lines_json: String,
     /// Invoice-OCR drafts only: what was paid against the invoice, piastres.
     pub invoice_paid_minor: i64,
+    /// Supplier's own invoice number. Empty is allowed only when
+    /// `invoice_no_number` is an explicit true — silence is not a choice.
+    pub invoice_document_ref: String,
+    pub invoice_no_number: bool,
+    /// Server-stamped owner review (PC approval). Cleared on LAN intake so
+    /// a phone can never claim the owner already reviewed its draft.
+    pub invoice_reviewed_by: Option<String>,
+    pub invoice_reviewed_at: Option<i64>,
 }
 
 /// Why the responder refuses a draft before it queues anything.
@@ -561,7 +570,8 @@ fn validate_expense_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static s
 
 /// The product half of the same rules, unchanged from `ADR-042`.
 
-/// One reviewed OCR line as it travels from the phone (`ADR-063`).
+/// One OCR line as it travels from the phone (`ADR-063`). `reviewed` is
+/// carried for shape compatibility only and is never trusted.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct InvoiceOcrLine {
@@ -573,11 +583,15 @@ pub struct InvoiceOcrLine {
     pub reviewed: bool,
 }
 
-/// Parse + validate the reviewed lines. Every line must be marked reviewed:
-/// an unreviewed OCR line never reaches stock, however it arrived.
+/// Parse + validate the OCR lines. The phone's `reviewed` flag is ignored
+/// (normalized to false): lines reach stock only after the owner reviews
+/// and approves them on the PC, which stamps the review server-side.
 pub fn parse_invoice_ocr_lines(draft: &CompanionIntakeDraft) -> Result<Vec<InvoiceOcrLine>, &'static str> {
-    let lines: Vec<InvoiceOcrLine> =
+    let mut lines: Vec<InvoiceOcrLine> =
         serde_json::from_str(&draft.invoice_lines_json).map_err(|_| "invoice lines unreadable")?;
+    for line in &mut lines {
+        line.reviewed = false;
+    }
     if lines.is_empty() || lines.len() > 100 {
         return Err("invoice must carry 1..100 lines");
     }
@@ -588,9 +602,6 @@ pub fn parse_invoice_ocr_lines(draft: &CompanionIntakeDraft) -> Result<Vec<Invoi
         }
         if line.quantity < 1 || line.quantity > 100_000 || line.unit_cost_minor < 0 {
             return Err("invoice line quantity/cost invalid");
-        }
-        if !line.reviewed {
-            return Err("invoice line not reviewed");
         }
         total = total
             .checked_add(line.quantity.checked_mul(line.unit_cost_minor).ok_or("invoice total overflow")?)
@@ -605,6 +616,19 @@ pub fn parse_invoice_ocr_lines(draft: &CompanionIntakeDraft) -> Result<Vec<Invoi
 fn validate_invoice_ocr_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static str> {
     if draft.device_name.trim().is_empty() {
         return Err("draft carries no device name");
+    }
+    let document_ref = draft.invoice_document_ref.trim();
+    if document_ref.chars().count() > 60 {
+        return Err("supplier invoice number too long");
+    }
+    // Explicit choice only: a number, or a stated «من غير رقم». Both or
+    // neither is refused, so a second copy of the same paper invoice can
+    // always be detected by merchant + number when a number exists.
+    if document_ref.is_empty() == !draft.invoice_no_number {
+        return Err("invoice must carry its supplier number or explicit no-number");
+    }
+    if !document_ref.is_empty() && draft.product_name.trim().is_empty() {
+        return Err("supplier invoice number needs its merchant");
     }
     if draft.photos.len() > MAX_INTAKE_PHOTOS {
         return Err("too many photos in one draft");
@@ -682,6 +706,9 @@ pub enum CompanionLinkError {
     IntakeGone,
     /// Nothing in the draft can become a stock receipt.
     IntakeNotReceivable,
+    /// Receiving may have committed, but the independent DB confirmation
+    /// (invoice + movements + stock) did not verify. Never a success.
+    InvoiceConfirmationFailed,
 }
 
 impl CompanionLinkError {
@@ -696,6 +723,7 @@ impl CompanionLinkError {
             CompanionLinkError::DraftRefused => "COMPANION_INTAKE_REFUSED",
             CompanionLinkError::IntakeGone => "COMPANION_INTAKE_GONE",
             CompanionLinkError::IntakeNotReceivable => "COMPANION_INTAKE_NOT_RECEIVABLE",
+            CompanionLinkError::InvoiceConfirmationFailed => "COMPANION_INVOICE_CONFIRMATION_FAILED",
         }
     }
 }
@@ -721,6 +749,9 @@ impl std::fmt::Display for CompanionLinkError {
             CompanionLinkError::IntakeGone => write!(f, "capture draft is no longer in the inbox"),
             CompanionLinkError::IntakeNotReceivable => {
                 write!(f, "capture draft cannot become a stock receipt")
+            }
+            CompanionLinkError::InvoiceConfirmationFailed => {
+                write!(f, "invoice stock confirmation did not verify in the database")
             }
         }
     }

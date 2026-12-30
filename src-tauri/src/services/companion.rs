@@ -1377,6 +1377,9 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
     draft.pushed_at = None;
     draft.push_error = None;
     draft.note = None;
+    // Owner review is stamped by the PC on approval, never claimed by phone.
+    draft.invoice_reviewed_by = None;
+    draft.invoice_reviewed_at = None;
     draft.device_name = device.name.clone();
     let kind = match draft_kind(&draft) {
         Some(DraftKind::Expense) => "expense",
@@ -3302,6 +3305,31 @@ pub async fn accept_intake(
     let row = read_intake(pool, intake_id, now_ms).await?;
     let draft = draft_from_row(&row)?;
     if row.status == "accepted" {
+        let mut applied = draft;
+        if draft_kind(&applied) == Some(DraftKind::InvoiceOcr) {
+            // Re-accept is a success only with the same independent DB
+            // confirmation and the original owner-review stamp.
+            let mut conn = pool
+                .acquire()
+                .await
+                .map_err(|_| CompanionLinkError::InvoiceConfirmationFailed)?;
+            let stamp = companion_repo::intake_decision_stamp(&mut conn, intake_id)
+                .await
+                .map_err(|_| CompanionLinkError::InvoiceConfirmationFailed)?;
+            let Some((_, by, at, Some(invoice_id))) = stamp else {
+                return Err(CompanionLinkError::InvoiceConfirmationFailed);
+            };
+            drop(conn);
+            confirm_invoice_in_stock(pool, &applied, &invoice_id).await?;
+            let (line_count, quantity, _) = invoice_expected(&applied)?;
+            applied.receipt_id = Some(invoice_id.clone());
+            applied.invoice_reviewed_by = by;
+            applied.invoice_reviewed_at = at;
+            applied.note = Some(format!(
+                "اتسجل في المخزن — فاتورة شراء {} · {} سطر · {} قطعة",
+                invoice_id, line_count, quantity
+            ));
+        }
         let mut conn = pool
             .acquire()
             .await
@@ -3309,7 +3337,6 @@ pub async fn accept_intake(
         let status = build_status(&mut conn, &actor, true, now_ms)
             .await
             .map_err(CompanionLinkError::from)?;
-        let mut applied = draft;
         applied.pushed_at = Some(now_ms);
         return Ok((status, applied));
     }
@@ -3481,10 +3508,70 @@ async fn accept_expense_intake(
 }
 
 
+/// Expected totals for one paper-invoice draft, from its own lines.
+fn invoice_expected(
+    draft: &CompanionIntakeDraft,
+) -> Result<(usize, i64, i64), CompanionLinkError> {
+    let lines = parse_invoice_ocr_lines(draft)
+        .map_err(|_| CompanionLinkError::IntakeNotReceivable)?;
+    let quantity: i64 = lines.iter().map(|l| l.quantity).sum();
+    let total: i64 = lines
+        .iter()
+        .map(|l| l.quantity.saturating_mul(l.unit_cost_minor))
+        .sum();
+    Ok((lines.len(), quantity, total))
+}
+
+/// Independent DB confirmation (`ADR-063`): re-read the purchase invoice,
+/// its receipt movements and the stock rows on a fresh connection and
+/// compare against the draft. «اتسجل في المخزن» may be said only when
+/// this verifies — the receiving call's own return value is not proof.
+async fn confirm_invoice_in_stock(
+    pool: &SqlitePool,
+    draft: &CompanionIntakeDraft,
+    invoice_id: &str,
+) -> Result<(), CompanionLinkError> {
+    let (line_count, quantity, total) = invoice_expected(draft)?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| CompanionLinkError::InvoiceConfirmationFailed)?;
+    let facts = companion_repo::invoice_confirmation_facts(&mut conn, invoice_id)
+        .await
+        .map_err(|_| CompanionLinkError::InvoiceConfirmationFailed)?
+        .ok_or(CompanionLinkError::InvoiceConfirmationFailed)?;
+    let expected_ref = if draft.invoice_no_number {
+        None
+    } else {
+        Some(draft.invoice_document_ref.trim())
+    };
+    let ref_matches = match (expected_ref, facts.document_ref.as_deref()) {
+        (None, None) => true,
+        (Some(want), Some(got)) => {
+            crate::data::repositories::inventory::supplier::normalize_document_ref(want)
+                == crate::data::repositories::inventory::supplier::normalize_document_ref(got)
+        }
+        _ => false,
+    };
+    if facts.total_minor != total
+        || facts.paid_minor != draft.invoice_paid_minor
+        || facts.movement_count != line_count as i64
+        || facts.movement_quantity != quantity
+        || facts.movement_cost_minor != total
+        || facts.stock_mismatches != 0
+        || !ref_matches
+    {
+        return Err(CompanionLinkError::InvoiceConfirmationFailed);
+    }
+    Ok(())
+}
+
 /// Phone asks: did my draft land in stock yet? Signed, own drafts only.
 /// «اتسجل في المخزن» may be shown only from this answer: accepted status
-/// plus the purchase invoice id and stock-after per line, read back from
-/// SQLite after the atomic receiving committed (`ADR-063`).
+/// plus a confirmation re-read from SQLite (invoice + movements + stock)
+/// after the atomic receiving committed (`ADR-063`). Accepted without a
+/// verifying confirmation is its own `confirmation_failed` state — never
+/// silently folded into pending or success.
 async fn lan_intake_status_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
     #[derive(serde::Deserialize, Default)]
     #[serde(rename_all = "camelCase", default)]
@@ -3504,32 +3591,64 @@ async fn lan_intake_status_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
         Ok(_) => return lan_error(404, "draft not found"),
         Err(e) => return lan_storage_error(e),
     };
+    let stamp = companion_repo::intake_decision_stamp(&mut tx, &body.intake_id)
+        .await
+        .ok()
+        .flatten();
+    let _ = tx.commit().await;
+
     let mut confirmation = serde_json::Value::Null;
+    let mut confirmation_state = match row.status.as_str() {
+        "accepted" => "confirmation_failed",
+        "rejected" => "rejected",
+        _ => "pending",
+    };
     if row.status == "accepted" {
-        if let Some(invoice_id) = &row.resolved_product_id {
-            let lines = companion_repo::invoice_confirmation_lines(&mut tx, invoice_id)
-                .await
-                .unwrap_or_default();
-            if !lines.is_empty() {
-                confirmation = serde_json::json!({
-                    "purchaseInvoiceId": invoice_id,
-                    "lines": lines.iter().map(|(name, qty, after)| serde_json::json!({
-                        "name": name, "quantity": qty, "stockAfter": after,
-                    })).collect::<Vec<_>>(),
-                });
+        let draft = serde_json::from_str::<CompanionIntakeDraft>(&row.intake_json).ok();
+        let invoice_id = stamp
+            .as_ref()
+            .and_then(|(_, _, _, applied)| applied.clone())
+            .or_else(|| row.resolved_product_id.clone());
+        if let (Some(draft), Some(invoice_id)) = (draft, invoice_id) {
+            if confirm_invoice_in_stock(pool, &draft, &invoice_id).await.is_ok() {
+                let lines = match pool.acquire().await {
+                    Ok(mut conn) => companion_repo::invoice_confirmation_lines(
+                        &mut conn,
+                        &invoice_id,
+                    )
+                    .await
+                    .unwrap_or_default(),
+                    Err(_) => Vec::new(),
+                };
+                if !lines.is_empty() {
+                    confirmation_state = "confirmed";
+                    confirmation = serde_json::json!({
+                        "purchaseInvoiceId": invoice_id,
+                        "reviewedBy": stamp.as_ref().and_then(|(_, by, _, _)| by.clone()),
+                        "reviewedAt": stamp.as_ref().and_then(|(_, _, at, _)| *at),
+                        "lines": lines.iter().map(|(name, qty, after)| serde_json::json!({
+                            "name": name, "quantity": qty, "stockAfter": after,
+                        })).collect::<Vec<_>>(),
+                    });
+                }
             }
         }
     }
-    let _ = tx.commit().await;
     LanResponse::json(200, serde_json::json!({
-        "ok": true, "status": row.status, "confirmation": confirmation,
+        "ok": true, "status": row.status,
+        "confirmationState": confirmation_state,
+        "confirmation": confirmation,
     }).to_string())
 }
 
-/// Accept a reviewed paper-invoice draft: all lines receive atomically as one
-/// purchase invoice (request id = draft id, so a retry after a crash returns
-/// the same invoice and never doubles stock). Any failure leaves the draft
-/// pending and explicit — partial receiving is impossible (`ADR-063`).
+/// Accept a paper-invoice draft after the owner reviews it on the PC:
+/// all lines receive atomically as one purchase invoice (request id =
+/// draft id, so a retry after a crash returns the same invoice and never
+/// doubles stock; same merchant + supplier number under a new draft id is
+/// refused by receiving). Success is announced only after an independent
+/// DB confirmation re-read; the owner-review stamp (decided_by/at +
+/// audit) is written server-side in the decision transaction. Any
+/// failure leaves the draft pending and explicit (`ADR-063`).
 async fn accept_invoice_ocr_intake(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -3567,25 +3686,66 @@ async fn accept_invoice_ocr_intake(
         Some(draft.invoice_paid_minor),
         &inventory_stock::ReceiptPaperwork {
             request_id: Some(draft.id.clone()),
-            note: Some("فاتورة ورقية مصورة من الموبايل — اتراجعت قبل الحفظ".to_string()),
+            document_ref: (!draft.invoice_no_number)
+                .then(|| draft.invoice_document_ref.trim().to_string()),
+            note: Some("فاتورة ورقية مصورة من الموبايل — المالك راجعها على الكمبيوتر قبل الحفظ".to_string()),
             ..Default::default()
         },
         &document_lines,
     ).await.map_err(|e| CompanionLinkError::Carried(e.code()))?;
     let invoice_id = received.purchase_invoice_id.clone()
-        .ok_or(CompanionLinkError::IntakeNotReceivable)?;
+        .ok_or(CompanionLinkError::InvoiceConfirmationFailed)?;
+
+    // Independent confirmation before any success wording or decision.
+    confirm_invoice_in_stock(pool, draft, &invoice_id).await?;
+
+    // Decision + owner-review audit stamp in one transaction. Concurrent
+    // accepts: receiving replayed the same invoice, exactly one decision
+    // wins, the loser reads the winner's stamp and reports the same fact.
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let decided = companion_repo::decide_intake(
+        &mut tx, intake_id, "accepted", &actor, now_ms, Some(&invoice_id),
+    ).await.map_err(|_| DomainError::StorageUnavailable)?;
+    let (reviewed_by, reviewed_at) = if decided {
+        audit::append(
+            &mut tx,
+            session.user_id(),
+            audit::event::INVOICE_OCR_OWNER_REVIEWED,
+            Timestamp::from_millis(now_ms),
+            Some(format!(
+                "{{\"intake\":\"{}\",\"purchase_invoice\":\"{}\"}}",
+                intake_id, invoice_id
+            )),
+        ).await.map_err(|_| DomainError::StorageUnavailable)?;
+        repo::set(&mut tx, COMPANION_LAST_LINK_KEY, &now_ms.to_string(), &actor, now_ms)
+            .await.map_err(|_| DomainError::StorageUnavailable)?;
+        (Some(actor.clone()), Some(now_ms))
+    } else {
+        let stamp = companion_repo::intake_decision_stamp(&mut tx, intake_id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        match stamp {
+            Some((status, by, at, applied))
+                if status == "accepted" && applied.as_deref() == Some(invoice_id.as_str()) =>
+            {
+                (by, at)
+            }
+            _ => return Err(CompanionLinkError::InvoiceConfirmationFailed),
+        }
+    };
+    tx.commit().await.map_err(|_| DomainError::StorageUnavailable)?;
+
     let mut applied = draft.clone();
     applied.receipt_id = Some(invoice_id.clone());
+    applied.invoice_reviewed_by = reviewed_by;
+    applied.invoice_reviewed_at = reviewed_at;
     applied.note = Some(format!(
         "اتسجل في المخزن — فاتورة شراء {} · {} سطر · {} قطعة",
         invoice_id, lines.len(), received.total_quantity()));
     applied.pushed_at = Some(now_ms);
     let mut conn = pool.acquire().await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    companion_repo::decide_intake(&mut conn, intake_id, "accepted", &actor, now_ms,
-        Some(&invoice_id)).await.map_err(|_| DomainError::StorageUnavailable)?;
-    repo::set(&mut conn, COMPANION_LAST_LINK_KEY, &now_ms.to_string(), &actor, now_ms)
-        .await.map_err(|_| DomainError::StorageUnavailable)?;
     let status = build_status(&mut conn, &actor, true, now_ms).await
         .map_err(CompanionLinkError::from)?;
     Ok((status, applied))

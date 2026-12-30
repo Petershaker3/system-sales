@@ -51,6 +51,7 @@ import {
   LOW_CONFIDENCE,
   matchOcrLines,
   ocrReviewProblem,
+  patchOcrLine as patchOcrLineValue,
   parseInvoiceOcrText,
   type OcrLine,
 } from './invoice-ocr';
@@ -319,6 +320,7 @@ const ocrOpen = ref(false);
 const ocrImage = ref('');
 const ocrText = ref('');
 const ocrLines = ref<OcrLine[]>([]);
+const ocrNoNumber = ref(false);
 
 async function onOcrImage(event: Event): Promise<void> {
   const files = [...((event.target as HTMLInputElement).files ?? [])];
@@ -348,13 +350,22 @@ function readOcrText(): void {
 }
 
 function patchOcrLine(key: string, patch: Partial<OcrLine>): void {
-  ocrLines.value = ocrLines.value.map((l) => (l.key === key ? { ...l, ...patch } : l));
+  // Content edits reset reviewed inside the helper (review P1).
+  ocrLines.value = patchOcrLineValue(ocrLines.value, key, patch);
 }
 
 /** Reviewed OCR lines join this invoice; saving stays the ordinary path. */
 function acceptOcrLines(): void {
   const problem = ocrReviewProblem(ocrLines.value);
   if (problem !== '') { error.value = problem; return; }
+  if (draft.value.documentRef.trim() === '' && !ocrNoNumber.value) {
+    error.value = 'اكتب رقم فاتورة التاجر فوق، أو علّم «الفاتورة دي من غير رقم» بنفسك.';
+    return;
+  }
+  if (draft.value.documentRef.trim() !== '' && draft.value.supplierId === null) {
+    error.value = 'رقم الفاتورة لازم معاه التاجر، عشان نفس الفاتورة ما تتسجلش مرتين.';
+    return;
+  }
   let lines = draft.value.lines;
   for (const ocr of ocrLines.value) {
     const matched = ocr.matchedProductId
@@ -381,6 +392,7 @@ function acceptOcrLines(): void {
   };
   ocrLines.value = [];
   ocrText.value = '';
+  ocrNoNumber.value = false;
   error.value = '';
   toast('سطور الفاتورة الورقية دخلت الفاتورة — راجع الإجمالي قبل الحفظ', 'info');
 }
@@ -897,6 +909,11 @@ onMounted(async () => {
               </label>
             </div>
             <button type="button" class="btn soft" data-wiz-ocr-read @click="readOcrText">اقرأ السطور</button>
+            <label class="field">
+              <span class="label">رقم فاتورة التاجر مكتوب فوق — أو:</span>
+              <span><input type="checkbox" v-model="ocrNoNumber" data-wiz-ocr-no-number
+                :disabled="draft.documentRef.trim() !== ''" /> الفاتورة دي من غير رقم</span>
+            </label>
             <div v-if="ocrLines.length" class="table-wrap">
               <table class="t" data-wiz-ocr-lines>
                 <thead><tr><th>الصنف</th><th class="ta-n">الكمية</th><th class="ta-n">سعر الجملة</th><th>الحالة</th><th>راجعتها</th></tr></thead>

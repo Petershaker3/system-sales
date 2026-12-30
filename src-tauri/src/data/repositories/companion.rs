@@ -630,3 +630,85 @@ pub async fn invoice_confirmation_lines(
     .fetch_all(&mut *conn)
     .await
 }
+
+
+/// Independent confirmation facts for an accepted paper invoice, read back
+/// from SQLite after receiving committed (`ADR-063`): the invoice header,
+/// its receipt movements, and whether every moved product's stock row
+/// agrees with its full movement ledger. The accept path compares these
+/// against the draft before «اتسجل في المخزن» may be said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceConfirmationFacts {
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    pub document_ref: Option<String>,
+    pub movement_count: i64,
+    pub movement_quantity: i64,
+    pub movement_cost_minor: i64,
+    /// Products whose stock row is missing or disagrees with the ledger.
+    pub stock_mismatches: i64,
+}
+
+pub async fn invoice_confirmation_facts(
+    conn: &mut SqliteConnection,
+    purchase_invoice_id: &str,
+) -> Result<Option<InvoiceConfirmationFacts>, sqlx::Error> {
+    let header: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT total_minor, paid_minor, document_ref FROM purchase_invoices WHERE id = ?1",
+    )
+    .bind(purchase_invoice_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((total_minor, paid_minor, document_ref)) = header else {
+        return Ok(None);
+    };
+    let (movement_count, movement_quantity, movement_cost_minor): (i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(quantity_delta), 0), \
+                    COALESCE(SUM(cost_delta_minor), 0) \
+             FROM stock_movements WHERE purchase_invoice_id = ?1",
+        )
+        .bind(purchase_invoice_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let stock_mismatches: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ( \
+             SELECT DISTINCT m.product_id FROM stock_movements m \
+             WHERE m.purchase_invoice_id = ?1 \
+         ) moved \
+         LEFT JOIN stock_levels s ON s.product_id = moved.product_id \
+         WHERE s.product_id IS NULL \
+            OR s.quantity <> ( \
+                SELECT COALESCE(SUM(all_m.quantity_delta), 0) \
+                FROM stock_movements all_m \
+                WHERE all_m.product_id = moved.product_id \
+            )",
+    )
+    .bind(purchase_invoice_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Some(InvoiceConfirmationFacts {
+        total_minor,
+        paid_minor,
+        document_ref,
+        movement_count,
+        movement_quantity,
+        movement_cost_minor,
+        stock_mismatches,
+    }))
+}
+
+/// The server-side owner-review stamp for a decided intake: who decided
+/// on the PC and when, plus the applied reference. Never phone-supplied.
+pub async fn intake_decision_stamp(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<(String, Option<String>, Option<i64>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT status, decided_by, decided_at, applied_ref \
+         FROM companion_intakes WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
+}

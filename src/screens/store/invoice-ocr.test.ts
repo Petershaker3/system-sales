@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { matchOcrLines, ocrReviewProblem, parseInvoiceOcrText } from './invoice-ocr.ts';
+import { matchOcrLines, ocrReviewProblem, parseInvoiceOcrText, patchOcrLine } from './invoice-ocr.ts';
 
 const SAMPLE = `فاتورة شراء رقم ٤٥١
 جراب سيليكون 10 × 45
@@ -64,4 +64,26 @@ test('mixed invoice: Arabic names, English models, both digit sets together', ()
 test('garbage and totals produce no lines', () => {
   assert.equal(parseInvoiceOcrText('الإجمالي 500\n---\nشكرا').length, 0);
   assert.match(ocrReviewProblem([]), /مفيش سطور/);
+});
+
+test('catalog match never raises confidence or reviews a low-confidence line', () => {
+  const parsed = parseInvoiceOcrText('جراب سيليكون 10 45 999');
+  assert.equal(parsed[0]!.confidence < 0.75, true);
+  assert.equal(parsed[0]!.reviewed, false);
+  const matched = matchOcrLines(parsed, [{ id: 'p2', name: 'جراب سيليكون', barcode: null }]);
+  assert.equal(matched[0]!.matchedProductId, 'p2');
+  assert.equal(matched[0]!.confidence, parsed[0]!.confidence);
+  assert.equal(matched[0]!.reviewed, false);
+  assert.match(ocrReviewProblem(matched), /راجع السطور/);
+});
+
+test('editing a reviewed OCR line resets reviewed until owner reviews again', () => {
+  const lines = parseInvoiceOcrText('جراب 10 45 999');
+  const reviewed = patchOcrLine(lines, lines[0]!.key, { reviewed: true });
+  assert.equal(ocrReviewProblem(reviewed), '');
+  const edited = patchOcrLine(reviewed, lines[0]!.key, { quantity: 11 });
+  assert.equal(edited[0]!.reviewed, false);
+  assert.match(ocrReviewProblem(edited), /راجع السطور/);
+  const editedWithReviewed = patchOcrLine(reviewed, lines[0]!.key, { unitCostMinor: 4600, reviewed: true });
+  assert.equal(editedWithReviewed[0]!.reviewed, false);
 });

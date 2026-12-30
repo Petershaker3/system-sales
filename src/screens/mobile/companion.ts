@@ -781,14 +781,58 @@ export interface InvoiceConfirmation {
 export function invoiceConfirmationLabel(
   status: string,
   confirmation: InvoiceConfirmation | null,
+  confirmationState?: string,
 ): string {
   if (status !== 'accepted' || !confirmation || confirmation.lines.length === 0) {
-    return status === 'rejected'
-      ? 'الكمبيوتر رفض المسودة — ما اتسجلش حاجة في المخزن'
-      : 'لسه ما اتسجلش في المخزن — مستني تأكيد الكمبيوتر';
+    if (status === 'rejected') {
+      return 'الكمبيوتر رفض المسودة — ما اتسجلش حاجة في المخزن';
+    }
+    if (status === 'accepted' || confirmationState === 'confirmation_failed') {
+      return 'الكمبيوتر قبلها بس تأكيد المخزن ما وصلش — ما تعتبرهاش اتسجلت، راجع على الكمبيوتر';
+    }
+    return 'لسه ما اتسجلش في المخزن — مستني تأكيد الكمبيوتر';
   }
   const lines = confirmation.lines
     .map((l) => `${l.name}: +${l.quantity} (المخزن دلوقتي ${l.stockAfter})`)
     .join(' · ');
   return `اتسجل في المخزن — فاتورة شراء ${confirmation.purchaseInvoiceId} · ${lines}`;
+}
+
+
+/** One paper-invoice line as shown to the owner on the PC before approval. */
+export interface InvoiceDraftLine {
+  readonly name: string;
+  readonly quantity: number;
+  readonly unitCostMinor: number;
+}
+
+/**
+ * Parse a phone-sent invoice draft for owner review on the PC. The phone's
+ * `reviewed` claim is deliberately dropped: only the owner's approval on
+ * the PC stamps review (review P1). Malformed lines yield no summary, and
+ * the backend refuses the draft anyway.
+ */
+export function invoiceDraftLines(invoiceLinesJson: string): InvoiceDraftLine[] {
+  try {
+    const parsed: unknown = JSON.parse(invoiceLinesJson);
+    if (!Array.isArray(parsed)) return [];
+    const lines: InvoiceDraftLine[] = [];
+    for (const raw of parsed) {
+      if (typeof raw !== 'object' || raw === null) return [];
+      const line = raw as Record<string, unknown>;
+      if (
+        typeof line['name'] !== 'string' ||
+        typeof line['quantity'] !== 'number' ||
+        typeof line['unitCostMinor'] !== 'number'
+      ) return [];
+      lines.push({
+        name: line['name'],
+        quantity: line['quantity'],
+        unitCostMinor: line['unitCostMinor'],
+      });
+    }
+    return lines;
+  } catch {
+    return [];
+  }
 }

@@ -308,6 +308,8 @@ export const ErrorCode = {
   COMPANION_INTAKE_REFUSED: 'COMPANION_INTAKE_REFUSED',
   COMPANION_INTAKE_GONE: 'COMPANION_INTAKE_GONE',
   COMPANION_INTAKE_NOT_RECEIVABLE: 'COMPANION_INTAKE_NOT_RECEIVABLE',
+  COMPANION_INVOICE_CONFIRMATION_FAILED: 'COMPANION_INVOICE_CONFIRMATION_FAILED',
+  PURCHASE_INVOICE_DUPLICATE: 'PURCHASE_INVOICE_DUPLICATE',
   REPAIR_NOT_FOUND: 'REPAIR_NOT_FOUND',
   REPAIR_ALREADY_DELIVERED: 'REPAIR_ALREADY_DELIVERED',
   REPAIR_ALREADY_CANCELLED: 'REPAIR_ALREADY_CANCELLED',
@@ -788,6 +790,10 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'المسودة دي مش في صندوق الوارد: في حد قدام الكمبيوتر سجّلها في الاستلام أو رفضها قبل لحظات.',
   [ErrorCode.COMPANION_INTAKE_NOT_RECEIVABLE]:
     'المسودة دي ما تنفعش تستلمها (صنف مرة واحدة، أو من غير كمية) — ارفضها وابلّغ اللي صوّرها.',
+  [ErrorCode.COMPANION_INVOICE_CONFIRMATION_FAILED]:
+    'الاستلام ما اتأكدش من قاعدة البيانات — ما تعتبرهاش اتسجلت في المخزن. المسودة لسه موجودة، حاول تاني أو راجع المخزن.',
+  [ErrorCode.PURCHASE_INVOICE_DUPLICATE]:
+    'فاتورة التاجر دي برقمها متسجلة قبل كده عند نفس التاجر — ما اتسجلتش تاني.',
   [ErrorCode.REPAIR_NOT_FOUND]:
     'تذكرة الصيانة دي مش موجودة.',
   [ErrorCode.REPAIR_ALREADY_DELIVERED]:

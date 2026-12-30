@@ -42,3 +42,27 @@ Digital Ink (which has an Arabic model) recognizes ink strokes, not photos of
 handwriting — neither reads photographed Arabic handwriting reliably. The UI
 says so plainly, handwriting lines are treated as low-confidence, and every
 one must be manually corrected/reviewed before it can join the invoice.
+
+
+## Review P1 fixes (2026-12-30)
+- A catalog match only suggests the product; it never raises OCR
+  confidence and never marks a line reviewed. Editing a reviewed line
+  resets `reviewed` until the owner reviews the new values.
+- The phone's `reviewed` flag (and any owner stamp it claims) is not
+  proof and is cleared/ignored on intake. Lines reach stock only after
+  the owner reviews them on the PC; that approval stamps
+  `decided_by`/`decided_at` plus an `invoice_ocr_owner_reviewed` audit
+  row server-side.
+- A paper invoice carries its supplier number + merchant, or an
+  explicit «من غير رقم» choice — both/neither is refused. Same merchant
+  + same normalized number (Arabic/Latin digits folded) under a new
+  draft id is refused whole (`PURCHASE_INVOICE_DUPLICATE`) inside the
+  receiving transaction; the original request id still replays
+  idempotently.
+- «اتسجل في المخزن» is said only after an independent DB re-read
+  verifies purchase invoice + receipt movements + stock rows against
+  the draft. Accepted-but-unverifiable is a distinct
+  `confirmation_failed` state, never folded into pending or success.
+- OCR engine wiring (bundled Tesseract) remains the next phase; this
+  branch still ships parser + review + confirmation, and real-photo
+  accuracy stays unproven.
