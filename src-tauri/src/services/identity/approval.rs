@@ -13,6 +13,7 @@
 
 use sqlx::{SqliteConnection, SqlitePool};
 
+use crate::data::repositories::companion as companion_repo;
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::identity::credentials as credential_repo;
 use crate::data::repositories::identity::session as session_repo;
@@ -169,6 +170,18 @@ pub async fn approve_with_owner_pin(
         // sign-in elsewhere ended it): there is nothing to approve on.
         return Err(DomainError::SessionNotFound);
     }
+    // The PIN answered, so any biometric request still waiting for this
+    // session is cancelled in the same transaction (`0071`): otherwise the
+    // phone could approve moments later and re-grant an approval after
+    // this one was spent — two grants for one PIN entry.
+    companion_repo::cancel_pending_approval_requests(
+        &mut tx,
+        &token_hash,
+        None,
+        now.as_millis(),
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
     audit::append(
         &mut tx,
         approver.id,

@@ -24,6 +24,12 @@ pub struct DeviceRow {
     pub approver_user_id: Option<String>,
     /// That manager's display name, joined for the settings list.
     pub approver_name: Option<String>,
+    /// Base64 SPKI DER of the handset's Keystore approver public key
+    /// (`0071`). `None` until the phone registers one; designation and
+    /// deciding both require it.
+    pub approver_public_key: Option<String>,
+    /// When that key was registered over the signed envelope.
+    pub approver_key_registered_at: Option<i64>,
 }
 
 fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> DeviceRow {
@@ -38,6 +44,8 @@ fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> DeviceRow {
         approval_enabled: row.get::<i64, _>("approval_enabled") != 0,
         approver_user_id: row.get("approver_user_id"),
         approver_name: row.get("approver_name"),
+        approver_public_key: row.get("approver_public_key"),
+        approver_key_registered_at: row.get("approver_key_registered_at"),
     }
 }
 
@@ -47,7 +55,7 @@ pub async fn get_device(
     id: &str,
 ) -> Result<Option<DeviceRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name FROM companion_devices d \
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
          LEFT JOIN users u ON u.id = d.approver_user_id WHERE d.id = ?1",
     )
     .bind(id)
@@ -61,7 +69,7 @@ pub async fn list_active_devices(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<DeviceRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name FROM companion_devices d \
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
          LEFT JOIN users u ON u.id = d.approver_user_id \
          WHERE d.revoked_at IS NULL ORDER BY d.paired_at, d.id",
     )
@@ -80,8 +88,10 @@ pub async fn insert_device_if_absent(
     let done = sqlx::query(
         "INSERT INTO companion_devices \
          (id, name, model, secret_hash, paired_at, last_seen_at, revoked_at, \
-          approval_enabled, approver_user_id) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (id) DO NOTHING",
+          approval_enabled, approver_user_id, approver_public_key, \
+          approver_key_registered_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+         ON CONFLICT (id) DO NOTHING",
     )
     .bind(&device.id)
     .bind(&device.name)
@@ -92,6 +102,8 @@ pub async fn insert_device_if_absent(
     .bind(device.revoked_at)
     .bind(i64::from(device.approval_enabled))
     .bind(&device.approver_user_id)
+    .bind(&device.approver_public_key)
+    .bind(device.approver_key_registered_at)
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() > 0)
@@ -131,7 +143,8 @@ pub async fn revoke_device(
 ) -> Result<bool, sqlx::Error> {
     let done = sqlx::query(
         "UPDATE companion_devices SET revoked_at = ?2, approval_enabled = 0, \
-         approver_user_id = NULL \
+         approver_user_id = NULL, approver_public_key = NULL, \
+         approver_key_registered_at = NULL \
          WHERE id = ?1 AND revoked_at IS NULL",
     )
     .bind(id)
@@ -331,10 +344,12 @@ pub async fn set_setting_system(
 }
 
 /// Mark (or unmark) a handset as a biometric approver for one manager
-/// (`0070`). Only a live device that holds a credential can be marked: the
-/// `secret_hash IS NOT NULL` in the statement is the guard, so a hand-typed
-/// label can never become an approver by a service mistake. Unmarking is
-/// always allowed. `false` means nothing changed.
+/// (`0070`, key required since `0071`). Only a live device that holds a
+/// credential **and** has registered its Keystore approver public key can
+/// be marked: both `IS NOT NULL` guards live in the statement, so neither
+/// a hand-typed label nor a keyless phone can become an approver by a
+/// service mistake. Unmarking is always allowed. `false` means nothing
+/// changed.
 pub async fn set_device_approver(
     conn: &mut SqliteConnection,
     id: &str,
@@ -344,7 +359,8 @@ pub async fn set_device_approver(
     let done = if enabled {
         sqlx::query(
             "UPDATE companion_devices SET approval_enabled = 1, approver_user_id = ?2 \
-             WHERE id = ?1 AND revoked_at IS NULL AND secret_hash IS NOT NULL",
+             WHERE id = ?1 AND revoked_at IS NULL AND secret_hash IS NOT NULL \
+               AND approver_public_key IS NOT NULL",
         )
         .bind(id)
         .bind(approver_user_id)
@@ -359,6 +375,41 @@ pub async fn set_device_approver(
         .execute(&mut *conn)
         .await?
     };
+    Ok(done.rows_affected() > 0)
+}
+
+/// Register (or re-register) a handset's Keystore approver public key
+/// (`0071`), from the signed LAN envelope. The same key again is
+/// idempotent and keeps any designation; a **different** key clears the
+/// designation in the same statement — the owner approved that handset
+/// with that key, and a new key (new enrollment, new phone internals) is
+/// a new approver until the owner designates it again with the PIN.
+/// Only a live, credentialed device can register. `false` = nothing did.
+pub async fn register_approver_key(
+    conn: &mut SqliteConnection,
+    id: &str,
+    public_key: &str,
+    registered_at: i64,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE companion_devices SET \
+             approval_enabled = CASE \
+                 WHEN approver_public_key IS NOT NULL \
+                      AND approver_public_key <> ?2 THEN 0 \
+                 ELSE approval_enabled END, \
+             approver_user_id = CASE \
+                 WHEN approver_public_key IS NOT NULL \
+                      AND approver_public_key <> ?2 THEN NULL \
+                 ELSE approver_user_id END, \
+             approver_public_key = ?2, \
+             approver_key_registered_at = ?3 \
+         WHERE id = ?1 AND revoked_at IS NULL AND secret_hash IS NOT NULL",
+    )
+    .bind(id)
+    .bind(public_key)
+    .bind(registered_at)
+    .execute(&mut *conn)
+    .await?;
     Ok(done.rows_affected() > 0)
 }
 
@@ -381,18 +432,20 @@ pub async fn manager_has_pin(
 }
 
 /// Designated approver handsets that could answer right now: marked, not
-/// revoked, holding a credential, and answering for a manager who is still
-/// active and still holds a PIN. A designation whose manager was demoted,
-/// disabled or left PIN-less simply stops being offered — fail closed.
+/// revoked, holding a credential **and a registered approver key**
+/// (`0071`), and answering for a manager who is still active and still
+/// holds a PIN. A designation whose manager was demoted, disabled or left
+/// PIN-less simply stops being offered — fail closed.
 pub async fn list_approval_devices(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<DeviceRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name FROM companion_devices d \
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
          JOIN users u ON u.id = d.approver_user_id \
          JOIN user_credentials c ON c.user_id = u.id \
          WHERE d.approval_enabled = 1 AND d.revoked_at IS NULL \
-           AND d.secret_hash IS NOT NULL AND u.role = 'manager' \
+           AND d.secret_hash IS NOT NULL AND d.approver_public_key IS NOT NULL \
+           AND u.role = 'manager' \
            AND u.disabled_at IS NULL AND c.pin_verifier IS NOT NULL \
          ORDER BY d.paired_at, d.id",
     )

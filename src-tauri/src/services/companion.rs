@@ -26,20 +26,25 @@
 //! * Auth failures are rate-limited per source IP; `ping` names no shop;
 //!   CORS is never `*`; comparisons of proofs/signatures are constant-time.
 //!
-//! Biometric owner approval (`0070`, `ADR-062`): a sensitive operation on
-//! the PC may open a 75-second approval request instead of asking for the
-//! PIN in front of whoever is at the counter. Only a handset the owner
-//! marked as an approver in settings — bound to that manager account — is
-//! shown the request (operation kind in Arabic + amount, nothing else) and
-//! only its signed decision counts: HMAC over request id + decision +
-//! operation hash, on top of the signed-request envelope. The approval
-//! stamps the very session that asked, bound to the exact operation like
-//! a PIN approval (`0068`), and is spent once by the operation itself.
-//! The PIN prompt stays on screen the whole time: the phone is a
-//! convenience, never a dependency. Transport is signed, not encrypted —
-//! a passive listener on the shop Wi-Fi can read the description and
-//! amount (the same accepted residual as drafts, below), but cannot forge,
-//! replay or alter a decision.
+//! Biometric owner approval (`0070` + `0071`, `ADR-062`): a sensitive
+//! operation on the PC may open a 75-second approval request instead of
+//! asking for the PIN in front of whoever is at the counter. Only a
+//! handset the owner designated in settings — with a registered Android
+//! Keystore approver key and a fresh owner-PIN approval for that exact
+//! designation — is shown the request (operation kind in Arabic + amount,
+//! nothing else). An approval counts only with an ECDSA signature from
+//! that Keystore key over the canonical challenge (request id + decision +
+//! operation hash + device id): Android releases that signature only
+//! after a fresh strong-biometric prompt, so app code alone — JS calling
+//! straight into Rust included — cannot produce one. The signed-request
+//! envelope (HMAC, device secret) still authenticates the transport, but
+//! it no longer signs decisions. The approval stamps the very session
+//! that asked, bound to the exact operation like a PIN approval (`0068`),
+//! and is spent once by the operation itself. The PIN prompt stays on
+//! screen the whole time: the phone is a convenience, never a dependency.
+//! Transport is signed, not encrypted — a passive listener on the shop
+//! Wi-Fi can read the description and amount (the same accepted residual
+//! as drafts, below), but cannot forge, replay or alter a decision.
 //!
 //! Why HMAC and not TLS on the LAN: the desktop has no public name and no
 //! CA-issued certificate, so TLS would mean a self-signed certificate the
@@ -85,7 +90,8 @@ use crate::domain::companion::{
     COMPANION_SCANS_KEY, DEFAULT_COMPANION_PORT, LAN_REQUEST_TIMEOUT_MS, MAX_INTAKE_QUEUE,
 };
 use crate::domain::identity::{
-    approval_kind, ApprovalOperation, DomainError, OwnerApproval, Permission, Session, Timestamp,
+    approval_kind, ApprovalMethod, ApprovalOperation, DomainError, OwnerApproval, Permission,
+    Session, Timestamp,
     UserId,
 };
 use crate::domain::unit::{ReceiptKind, TrackingMode};
@@ -355,7 +361,10 @@ pub fn pairing_proof(code: &str, name: &str, model: &str, timestamp_ms: i64, non
 
 
 /// The Arabic line a designated phone shows for one operation kind
-/// (`0070`). Generated here from the closed vocabulary, never taken from
+/// (`0070`). `DEVICE_APPROVER_DESIGNATE` is deliberately absent (`0071`):
+/// no biometric request can ever be opened for designating an approver,
+/// so a phone can never designate itself — that step is PIN-only.
+/// Generated here from the closed vocabulary, never taken from
 /// the screen: what crosses the LAN is the kind and the amount, and no
 /// customer name or target id rides along. The amount itself travels as a
 /// number beside this line and is shown big on the phone.
@@ -408,38 +417,77 @@ pub fn approval_operation_hash(nonce: &str, operation: &ApprovalOperation) -> St
     ))
 }
 
-/// The decision signature a designated phone returns: HMAC keyed by the
-/// device secret over request id + decision + operation hash (`0070`).
-/// This is the inner signature; the signed-request envelope (timestamp,
-/// nonce, body hash) wraps it as well, so a captured decision replays
-/// against neither layer.
-pub fn biometric_decision_signature(
-    secret_hex: &str,
+/// The canonical challenge a designated phone's Keystore key signs for an
+/// approval (`0071`): version tag, request id, decision, operation hash
+/// and the deciding device's own id, newline-joined. The phone builds the
+/// same string (the poll answer carries its device id back to it); the PC
+/// rebuilds it from stored rows, never from the request body, so a
+/// signature made for another request, amount, decision or handset does
+/// not verify here.
+pub fn biometric_approval_challenge(
     request_id: &str,
     decision: &str,
     operation_hash: &str,
+    device_id: &str,
 ) -> String {
-    device_signing_key(secret_hex)
-        .map(|key| {
-            hex_encode(&hmac_sha256(
-                &key,
-                format!("biometric-approval\n{request_id}\n{decision}\n{operation_hash}")
-                    .as_bytes(),
-            ))
-        })
-        .unwrap_or_default()
+    format!("biometric-approval-v2\n{request_id}\n{decision}\n{operation_hash}\n{device_id}")
 }
 
-fn decision_signature_with_key(
-    key: &[u8; 32],
-    request_id: &str,
-    decision: &str,
-    operation_hash: &str,
-) -> String {
-    hex_encode(&hmac_sha256(
-        key,
-        format!("biometric-approval\n{request_id}\n{decision}\n{operation_hash}").as_bytes(),
-    ))
+/// Parse a base64 SPKI DER approver public key, requiring a real EC P-256
+/// point. Anything else — RSA, another curve, truncated DER, not base64 —
+/// is `None`: registration refuses it and verification fails closed.
+fn parse_approver_public_key(public_key_b64: &str) -> Option<p256::ecdsa::VerifyingKey> {
+    use base64::Engine as _;
+    use p256::pkcs8::DecodePublicKey as _;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(public_key_b64.trim())
+        .ok()?;
+    p256::ecdsa::VerifyingKey::from_public_key_der(&der).ok()
+}
+
+/// The stored form of a registered key: canonical base64 of the exact DER
+/// that parsed, so re-registering the same key is recognised as the same
+/// key whatever whitespace the sender wrapped it in.
+fn canonical_approver_public_key(public_key_b64: &str) -> Option<String> {
+    use base64::Engine as _;
+    parse_approver_public_key(public_key_b64)?;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(public_key_b64.trim())
+        .ok()?;
+    Some(base64::engine::general_purpose::STANDARD.encode(der))
+}
+
+/// SHA-256 fingerprint (hex) of a registered approver key's DER — the
+/// short identity the owner eyeballs in settings and on the phone. The
+/// public key itself is not secret; the fingerprint is just readable.
+pub fn approver_key_fingerprint(public_key_b64: &str) -> Option<String> {
+    use base64::Engine as _;
+    let der = base64::engine::general_purpose::STANDARD
+        .decode(public_key_b64.trim())
+        .ok()?;
+    Some(hex_encode(&Sha256::digest(&der)))
+}
+
+/// Verify an approval's ECDSA signature (`0071`): base64 DER signature,
+/// SHA256withECDSA, under the registered Keystore public key, over the
+/// canonical challenge. Every malformed input is simply `false`.
+fn verify_biometric_signature(
+    public_key_b64: &str,
+    challenge: &str,
+    signature_b64: &str,
+) -> bool {
+    use base64::Engine as _;
+    use p256::ecdsa::signature::Verifier as _;
+    let Some(key) = parse_approver_public_key(public_key_b64) else {
+        return false;
+    };
+    let Ok(der) = base64::engine::general_purpose::STANDARD.decode(signature_b64.trim()) else {
+        return false;
+    };
+    let Ok(signature) = p256::ecdsa::Signature::from_der(&der) else {
+        return false;
+    };
+    key.verify(challenge.as_bytes(), &signature).is_ok()
 }
 
 /// Wrap the fresh device secret under a key only a reader of the QR code can
@@ -664,12 +712,14 @@ async fn authenticate_device(
 
 /// Answer one LAN request against the shop database.
 ///
-/// Six routes and nothing else: `ping` (no shop name, no port), `hello`
+/// Seven routes and nothing else: `ping` (no shop name, no port), `hello`
 /// (pairing proof → per-device secret, or a signed hello from a paired
 /// phone), `intake` (signed; committed to SQLite before the 202),
-/// `approval/poll` + `approval/decide` (signed; a designated approver
-/// phone answers a biometric approval request, `0070`), and
-/// `OPTIONS` for the app's own WebView origin. The shared pairing code
+/// `approval/register-key` (signed; a paired phone registers its Keystore
+/// approver public key, `0071`), `approval/poll` + `approval/decide`
+/// (signed; a designated approver phone answers a biometric approval
+/// request, `0070`), and `OPTIONS` for the app's own WebView origin. The
+/// shared pairing code
 /// authenticates nothing here by itself: it only opens the one pairing
 /// exchange, by proof, inside its expiry window.
 pub async fn handle_lan_request(pool: &SqlitePool, req: &LanRequest) -> LanResponse {
@@ -698,6 +748,9 @@ pub async fn handle_lan_request_at(
         ),
         ("POST", "/api/companion/hello") => lan_hello_route(pool, req, now_ms).await,
         ("POST", "/api/companion/intake") => lan_intake_route(pool, req, now_ms).await,
+        ("POST", "/api/companion/approval/register-key") => {
+            lan_approval_register_key_route(pool, req, now_ms).await
+        }
         ("POST", "/api/companion/approval/poll") => {
             lan_approval_poll_route(pool, req, now_ms).await
         }
@@ -824,6 +877,8 @@ async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> La
         approval_enabled: false,
         approver_user_id: None,
         approver_name: None,
+        approver_public_key: None,
+        approver_key_registered_at: None,
     };
     if let Err(error) = companion_repo::insert_device_if_absent(&mut tx, &device).await {
         return lan_storage_error(error);
@@ -846,6 +901,77 @@ async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> La
             json_str(&wrap_nonce),
             json_str(&wrapped)
         ),
+    )
+}
+
+/// A paired phone registers its Keystore approver public key (`0071`).
+/// Envelope-authenticated like every companion route — the key is bound to
+/// the authenticated device row, never to an id the body claims. The key
+/// must parse as EC P-256 SPKI or nothing is stored. Registering the same
+/// key again is idempotent; a different key clears any designation in the
+/// same transaction (the owner designated that handset with that key, and
+/// re-designation needs the PIN again). Registration alone grants
+/// nothing: designation is still the owner's PIN step on the PC.
+async fn lan_approval_register_key_route(
+    pool: &SqlitePool,
+    req: &LanRequest,
+    now_ms: i64,
+) -> LanResponse {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase", default)]
+    struct RegisterKey {
+        public_key: String,
+    }
+    let Ok(body) = serde_json::from_str::<RegisterKey>(&req.body) else {
+        return lan_error(400, "bad json");
+    };
+    let Some(public_key) = canonical_approver_public_key(&body.public_key) else {
+        return lan_error(400, "bad approver public key");
+    };
+    if rate_limited(&req.peer_ip, now_ms) {
+        return lan_error(429, "too many attempts — wait a few minutes");
+    }
+    if req.device_id.trim().is_empty() {
+        note_auth_failure(&req.peer_ip, now_ms);
+        return lan_error(401, "bad device credential");
+    }
+    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+        return lan_error(503, "storage unavailable");
+    };
+    let device = match authenticate_device(&mut tx, req, now_ms).await {
+        Ok(device) => device,
+        Err(response) => {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return response;
+        }
+    };
+    let designation_cleared = device.approval_enabled
+        && device
+            .approver_public_key
+            .as_deref()
+            .is_some_and(|stored| stored != public_key);
+    match companion_repo::register_approver_key(&mut tx, &device.id, &public_key, now_ms).await {
+        Ok(true) => {}
+        Ok(false) => {
+            let _ = tx.commit().await;
+            note_auth_failure(&req.peer_ip, now_ms);
+            return lan_error(403, "this phone must pair again");
+        }
+        Err(error) => return lan_storage_error(error),
+    }
+    let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
+    if tx.commit().await.is_err() {
+        return lan_error(503, "storage unavailable");
+    }
+    note_auth_success(&req.peer_ip);
+    LanResponse::json(
+        200,
+        serde_json::json!({
+            "ok": true,
+            "fingerprint": approver_key_fingerprint(&public_key),
+            "designationCleared": designation_cleared,
+        })
+        .to_string(),
     )
 }
 
@@ -876,12 +1002,15 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
     };
     let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
     let _ = companion_repo::expire_stale_approval_requests(&mut tx, now_ms).await;
-    // Designated *and* still answering for an active manager with a PIN:
-    // a demotion or a removed PIN stops the requests being shown, too.
+    // Designated, holding a registered approver key (`0071`), *and* still
+    // answering for an active manager with a PIN: a demotion or a removed
+    // PIN stops the requests being shown, too.
     let approver_ready = match (&device.approver_user_id, device.approval_enabled) {
-        (Some(id), true) => companion_repo::manager_has_pin(&mut tx, id)
-            .await
-            .unwrap_or(false),
+        (Some(id), true) if device.approver_public_key.is_some() => {
+            companion_repo::manager_has_pin(&mut tx, id)
+                .await
+                .unwrap_or(false)
+        }
         _ => false,
     };
     let pending = if approver_ready {
@@ -908,6 +1037,9 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
                     "amountMinor": row.operation_amount_minor,
                     "expiresAt": row.expires_at,
                     "operationHash": row.operation_hash,
+                    // The phone's own id, echoed so it can build the
+                    // exact challenge its Keystore key signs (`0071`).
+                    "deviceId": device.id,
                 }
             })
             .to_string(),
@@ -916,19 +1048,27 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
     }
 }
 
-/// A designated phone answers an approval request (`0070`). Every check
-/// fails closed and — except expiry — leaves the request pending, so a
-/// seller's phone, a tampered amount or a forged signature can neither
-/// approve nor kill the owner's request:
+/// A designated phone answers an approval request (`0070` + `0071`).
+/// Every check fails closed and — except expiry — leaves the request
+/// pending, so a seller's phone, a tampered amount or a forged signature
+/// can neither approve nor kill the owner's request:
 ///
 /// * the signed envelope must authenticate as a paired device (nonce
 ///   replay included), and that device must be a designated approver
-///   answering for a manager who is still active and holds a PIN;
+///   with a registered Keystore key, answering for a manager who is
+///   still active and holds a PIN;
 /// * the request must still be pending and inside its 75 seconds;
 /// * the operation hash must be the stored one, recomputed from the
 ///   stored operation and nonce — an altered amount hashes differently;
-/// * the decision signature must verify under this device's secret over
-///   request id + decision + operation hash.
+/// * an **approval** must carry an ECDSA signature from the registered
+///   Keystore key over the canonical challenge (request id + decision +
+///   operation hash + device id). That signature exists only if Android
+///   ran a fresh strong-biometric prompt for it — the device secret and
+///   the envelope cannot substitute, which is the whole point of `0071`.
+///   A **rejection** needs no biometric signature: refusing is the safe
+///   direction, the envelope already proves the designated handset sent
+///   it, and demanding a fingerprint to say no would only push owners
+///   toward approving.
 ///
 /// Approval stamps the asking session (bound to the exact operation, like
 /// a PIN approval) and writes the audit row in the same transaction that
@@ -940,7 +1080,9 @@ async fn lan_approval_decide_route(pool: &SqlitePool, req: &LanRequest, now_ms: 
         request_id: String,
         decision: String,
         operation_hash: String,
-        decision_signature: String,
+        /// Base64 DER ECDSA signature from the Keystore key (`0071`).
+        /// Required for `approved`; ignored for `rejected`.
+        biometric_signature: Option<String>,
     }
     let Ok(decide) = serde_json::from_str::<Decide>(&req.body) else {
         return lan_error(400, "bad json");
@@ -976,9 +1118,11 @@ async fn lan_approval_decide_route(pool: &SqlitePool, req: &LanRequest, now_ms: 
         .and_then(|raw| raw.parse::<uuid::Uuid>().ok())
         .map(UserId::from_uuid);
     let approver_ready = match (device.approval_enabled, approver_id) {
-        (true, Some(id)) => companion_repo::manager_has_pin(&mut tx, &id.as_str())
-            .await
-            .unwrap_or(false),
+        (true, Some(id)) if device.approver_public_key.is_some() => {
+            companion_repo::manager_has_pin(&mut tx, &id.as_str())
+                .await
+                .unwrap_or(false)
+        }
         _ => false,
     };
     if !approver_ready {
@@ -1055,45 +1199,48 @@ async fn lan_approval_decide_route(pool: &SqlitePool, req: &LanRequest, now_ms: 
         note_auth_failure(&req.peer_ip, now_ms);
         return refused(403, "operation does not match the request");
     }
-    let Some(key) = device
-        .secret_hash
-        .as_deref()
-        .and_then(hex_decode)
-        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
-    else {
-        let _ = tx.commit().await;
-        note_auth_failure(&req.peer_ip, now_ms);
-        return refused(401, "bad device credential");
-    };
-    let expected_signature = decision_signature_with_key(
-        &key,
-        &request.id,
-        &decide.decision,
-        &request.operation_hash,
-    );
-    if !ct_eq(
-        expected_signature.as_bytes(),
-        decide.decision_signature.trim().as_bytes(),
-    ) {
-        let _ = audit::append_for(
-            &mut tx,
-            Some(approver_id),
-            audit::event::OWNER_APPROVAL_FAILED,
-            Timestamp::from_millis(now_ms),
-            Some(
-                serde_json::json!({
-                    "reason": "biometric_bad_signature",
-                    "device_id": device.id,
-                    "device_name": device.name,
-                    "method": "biometric",
-                })
-                .to_string(),
-            ),
-        )
-        .await;
-        let _ = tx.commit().await;
-        note_auth_failure(&req.peer_ip, now_ms);
-        return refused(401, "bad decision signature");
+    // The biometric signature (`0071`): approvals only, verified against
+    // the registered Keystore public key over the challenge rebuilt from
+    // stored rows. Missing, malformed, HMAC-shaped, wrong-key or
+    // wrong-challenge signatures all land here — refused, audited, and
+    // the request stays pending for the real finger (or the PIN).
+    if decide.decision == "approved" {
+        let challenge = biometric_approval_challenge(
+            &request.id,
+            &decide.decision,
+            &request.operation_hash,
+            &device.id,
+        );
+        let verified = match (
+            device.approver_public_key.as_deref(),
+            decide.biometric_signature.as_deref(),
+        ) {
+            (Some(public_key), Some(signature)) => {
+                verify_biometric_signature(public_key, &challenge, signature)
+            }
+            _ => false,
+        };
+        if !verified {
+            let _ = audit::append_for(
+                &mut tx,
+                Some(approver_id),
+                audit::event::OWNER_APPROVAL_FAILED,
+                Timestamp::from_millis(now_ms),
+                Some(
+                    serde_json::json!({
+                        "reason": "biometric_bad_signature",
+                        "device_id": device.id,
+                        "device_name": device.name,
+                        "method": "biometric",
+                    })
+                    .to_string(),
+                ),
+            )
+            .await;
+            let _ = tx.commit().await;
+            note_auth_failure(&req.peer_ip, now_ms);
+            return refused(401, "bad biometric signature");
+        }
     }
 
     let decided = match companion_repo::decide_approval_request(
@@ -1441,6 +1588,8 @@ async fn migrate_legacy_companion_state(
                     approval_enabled: false,
                     approver_user_id: None,
                     approver_name: None,
+        approver_public_key: None,
+        approver_key_registered_at: None,
                 },
             )
             .await
@@ -1605,6 +1754,17 @@ async fn build_status(
             approval_enabled: is_manager && device.approval_enabled,
             approver_name: if is_manager && device.approval_enabled {
                 device.approver_name
+            } else {
+                None
+            },
+            // The registered key's fingerprint is the owner's to check
+            // before designating; a seller learns neither it nor whether
+            // a key exists at all (`0071`).
+            approver_key_fingerprint: if is_manager {
+                device
+                    .approver_public_key
+                    .as_deref()
+                    .and_then(approver_key_fingerprint)
             } else {
                 None
             },
@@ -1773,6 +1933,8 @@ pub async fn pair_device(
             approval_enabled: false,
             approver_user_id: None,
             approver_name: None,
+        approver_public_key: None,
+        approver_key_registered_at: None,
         },
     )
     .await
@@ -1990,12 +2152,24 @@ pub async fn rotate_pair_code(
 }
 
 
-/// Mark (or unmark) a paired handset as a biometric approver (`0070`).
-/// Manager account required — the open till and a seller cannot designate
-/// anybody. The designation answers for the manager who made it, who must
-/// hold a PIN: the PIN stays the permanent fallback, and spending an
-/// approval re-checks it. A hand-typed label (no credential) cannot be
-/// marked; it must scan a pairing QR first.
+/// Mark (or unmark) a paired handset as a biometric approver (`0070` +
+/// `0071`). Manager account required — the open till and a seller cannot
+/// designate anybody. **Enabling** additionally requires, all fail-closed:
+///
+/// * the handset holds a credential (it scanned a pairing QR — a
+///   hand-typed label cannot be marked) and has registered its Keystore
+///   approver public key (`approval/register-key`);
+/// * the session manager holds a PIN — the permanent fallback must exist
+///   before the phone may approve;
+/// * a **fresh PIN approval** bound to exactly this designation
+///   (`DEVICE_APPROVER_DESIGNATE`, target = device id), consumed in the
+///   same transaction that marks the device. The kind has no biometric
+///   description, so no phone approval can ever grant this — designation
+///   is the owner at the PC, PIN in hand, every time. Without it the
+///   answer is `OWNER_APPROVAL_REQUIRED` and the prompt asks.
+///
+/// The designation answers for the manager whose PIN approved it.
+/// Unmarking needs no approval: removing a power is the safe direction.
 pub async fn set_device_approver(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -2010,26 +2184,74 @@ pub async fn set_device_approver(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     migrate_legacy_companion_state(&mut conn, now_ms).await?;
-    if enabled
-        && !companion_repo::manager_has_pin(&mut conn, &session.user_id().as_str())
+    if !enabled {
+        let changed = companion_repo::set_device_approver(&mut conn, device_id.trim(), false, None)
             .await
-            .map_err(|_| DomainError::StorageUnavailable)?
+            .map_err(|_| DomainError::StorageUnavailable)?;
+        if !changed {
+            return Err(DomainError::PermissionDenied);
+        }
+        return build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await;
+    }
+    if !companion_repo::manager_has_pin(&mut conn, &session.user_id().as_str())
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
     {
         return Err(DomainError::PinNotSet);
     }
-    let approver = session.user_id().as_str();
-    let changed = companion_repo::set_device_approver(
-        &mut conn,
-        device_id.trim(),
-        enabled,
-        if enabled { Some(approver.as_str()) } else { None },
-    )
-    .await
-    .map_err(|_| DomainError::StorageUnavailable)?;
-    if !changed {
-        // Unknown, revoked, or credential-less handset: nothing was marked.
+    let device = companion_repo::get_device(&mut conn, device_id.trim())
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .filter(|device| device.revoked_at.is_none() && device.secret_hash.is_some())
+        .ok_or(DomainError::PermissionDenied)?;
+    if device.approver_public_key.is_none() {
+        // No registered Keystore key: there is nothing a biometric could
+        // sign with, so there is nothing to designate (`0071`). The phone
+        // registers first («تفعيل مفتاح البصمة» on its capture screen).
         return Err(DomainError::PermissionDenied);
     }
+    let operation = ApprovalOperation::new(approval_kind::DEVICE_APPROVER_DESIGNATE)
+        .with_target(device.id.clone());
+    let approval = session
+        .require_sensitivity_for(&operation, Timestamp::from_millis(now_ms))?
+        .ok_or(DomainError::OwnerApprovalRequired)?;
+    if approval.method() != ApprovalMethod::Pin {
+        // Unreachable by construction (the kind opens no biometric
+        // request); stated so a future kind-table edit cannot quietly
+        // let a phone designate itself.
+        return Err(DomainError::OwnerApprovalRequired);
+    }
+    let approver = approval.approved_by().as_str();
+    drop(conn);
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    // Spend the PIN approval and mark the device atomically: neither a
+    // designation without the PIN nor a spent PIN without the designation
+    // can be observed, and the same approval cannot designate twice.
+    let spent = session_repo::consume_owner_approval(&mut tx, session.user_id(), &approval)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    if !spent {
+        return Err(DomainError::OwnerApprovalRequired);
+    }
+    let changed =
+        companion_repo::set_device_approver(&mut tx, &device.id, true, Some(approver.as_str()))
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?;
+    if !changed {
+        // Key unregistered or device revoked between the check and the
+        // transaction: roll back, PIN approval included.
+        return Err(DomainError::PermissionDenied);
+    }
+    tx.commit()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
     build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
 }
 
@@ -2539,26 +2761,63 @@ pub fn lan_poll_approval(
         .map_err(|_| "رد الكمبيوتر مش مفهوم".to_string())
 }
 
-/// Send this phone's signed decision. Called only after the native
-/// biometric prompt succeeded (for an approval) — the signature is made
-/// here, in Rust, from the stored device secret, over request id +
-/// decision + operation hash, inside the signed-request envelope.
+/// Register this phone's Keystore approver public key with the computer
+/// (`0071`), inside the signed envelope. Returns the fingerprint the
+/// computer stored, so the phone can show the owner the same identity
+/// settings will show. Registration grants nothing by itself: the owner
+/// still designates the handset on the PC, with the PIN.
+pub fn lan_register_approver_key(
+    target: &ApprovalPhoneTarget,
+    public_key: &str,
+) -> Result<String, String> {
+    let body = serde_json::json!({ "publicKey": public_key }).to_string();
+    let headers = signed_headers(
+        &target.device_id,
+        &target.device_secret,
+        "POST",
+        "/api/companion/approval/register-key",
+        &body,
+    );
+    let (status, response) = lan_http(
+        &target.host,
+        target.port,
+        "POST",
+        "/api/companion/approval/register-key",
+        Some(&body),
+        &headers,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(match status {
+            400 => "الكمبيوتر رفض مفتاح البصمة — جرّب تاني من الموبايل".to_string(),
+            _ => lan_refusal_text(status, &response),
+        });
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&response).map_err(|_| "رد الكمبيوتر مش مفهوم".to_string())?;
+    value
+        .get("fingerprint")
+        .and_then(|field| field.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| "رد الكمبيوتر مش مفهوم".to_string())
+}
+
+/// Send this phone's decision. For an approval, `biometric_signature` is
+/// the ECDSA signature the native plugin produced **inside** the
+/// BiometricPrompt (`0071`) — this function only carries it; nothing here
+/// can sign a decision, and the device secret signs only the transport
+/// envelope. A rejection carries no signature (the safe direction).
 pub fn lan_decide_approval(
     target: &ApprovalPhoneTarget,
     request_id: &str,
     decision: &str,
     operation_hash: &str,
+    biometric_signature: Option<&str>,
 ) -> Result<(), String> {
     let body = serde_json::json!({
         "requestId": request_id,
         "decision": decision,
         "operationHash": operation_hash,
-        "decisionSignature": biometric_decision_signature(
-            &target.device_secret,
-            request_id,
-            decision,
-            operation_hash,
-        ),
+        "biometricSignature": biometric_signature,
     })
     .to_string();
     let headers = signed_headers(
@@ -2580,6 +2839,7 @@ pub fn lan_decide_approval(
         return Ok(());
     }
     Err(match status {
+        401 => "الكمبيوتر ما قبلش توقيع البصمة — جرّب تاني أو وافق بالـ PIN على الكمبيوتر".to_string(),
         403 => "الموبايل ده مش معتمد للموافقة بالبصمة — المالك يعتمده من إعدادات الكمبيوتر".to_string(),
         409 => "طلب الموافقة ده اتقرر خلاص أو اتلغى من الكمبيوتر".to_string(),
         410 => "طلب الموافقة انتهى — اطلبه تاني من الكمبيوتر أو وافق بالـ PIN".to_string(),

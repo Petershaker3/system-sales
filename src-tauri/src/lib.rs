@@ -247,6 +247,7 @@ pub fn run() {
             commands::companion::cancel_biometric_approval,
             commands::companion::companion_poll_biometric_approval,
             commands::companion::companion_decide_biometric_approval,
+            commands::companion::companion_register_approver_key,
         ])
         .setup(move |app| {
             // Fail closed, and loudly. If the OS credential store cannot be

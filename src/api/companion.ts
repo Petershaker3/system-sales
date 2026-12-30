@@ -29,6 +29,12 @@ export interface PairedDevice {
   readonly approvalEnabled: boolean;
   /** The manager account this approver answers for, by name. */
   readonly approverName: string | null;
+  /**
+   * SHA-256 fingerprint of the handset's registered Keystore approver
+   * key (`0071`); `null` until the phone registers one. Manager view
+   * only — masked for sellers like the designation itself.
+   */
+  readonly approverKeyFingerprint: string | null;
 }
 
 /** What opening a biometric approval request answered (`0070`). */
@@ -54,6 +60,8 @@ export interface PendingApprovalForPhone {
   readonly amountMinor: number | null;
   readonly expiresAt: number;
   readonly operationHash: string;
+  /** This handset's own device id, echoed by the PC for the challenge. */
+  readonly deviceId: string;
 }
 
 export interface CompanionScanItem {
@@ -256,7 +264,12 @@ export async function companionRotatePairCode(): Promise<CompanionStatus> {
   return invoke<CompanionStatus>('companion_rotate_pair_code');
 }
 
-/** Mark (or unmark) a paired handset as a biometric approver. Manager account required in Rust. */
+/**
+ * Mark (or unmark) a paired handset as a biometric approver. Manager
+ * account required in Rust; enabling also needs a registered approver
+ * key and a fresh PIN approval bound to the designation (`0071`) — wrap
+ * the enabling call in `withOwnerApproval`.
+ */
 export async function setCompanionDeviceApprover(
   deviceId: string,
   enabled: boolean,
@@ -297,14 +310,31 @@ export async function companionPollBiometricApproval(): Promise<PendingApprovalF
 }
 
 /**
- * Handset side: send the signed decision. Call only after the native
- * biometric prompt succeeded (approval); the signature is made in Rust
- * from the stored device secret, which never reaches this layer.
+ * Handset side: register this phone's Keystore approver public key with
+ * the computer (`0071`). Resolves with the fingerprint the computer
+ * stored. Registration grants nothing alone — the owner still designates
+ * the handset on the PC, with the PIN.
+ */
+export async function companionRegisterApproverKey(publicKey: string): Promise<string> {
+  return invoke<string>('companion_register_approver_key', { publicKey });
+}
+
+/**
+ * Handset side: send the decision. An approval carries the ECDSA
+ * signature the native plugin produced inside the BiometricPrompt
+ * (`0071`) — nothing here or in Rust can sign a decision. A rejection
+ * carries no signature: refusing is the safe direction.
  */
 export async function companionDecideBiometricApproval(input: {
   requestId: string;
   decision: 'approved' | 'rejected';
   operationHash: string;
+  biometricSignature?: string | null;
 }): Promise<void> {
-  return invoke<void>('companion_decide_biometric_approval', { ...input });
+  return invoke<void>('companion_decide_biometric_approval', {
+    requestId: input.requestId,
+    decision: input.decision,
+    operationHash: input.operationHash,
+    biometricSignature: input.biometricSignature ?? null,
+  });
 }

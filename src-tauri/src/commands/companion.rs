@@ -347,15 +347,43 @@ pub async fn companion_poll_biometric_approval(
         .map_err(|detail| CompanionCommandError { code: detail })
 }
 
-/// The handset side: send the signed decision. The frontend calls this
-/// only after the native biometric prompt succeeded (approval) — the
-/// signature itself is made in Rust from the stored device secret.
+/// The handset side: register this phone's Keystore approver public key
+/// with the computer (`0071`). The key itself is made by the native
+/// plugin; this only carries the public half over the signed envelope
+/// and returns the fingerprint the computer stored.
+#[tauri::command]
+pub async fn companion_register_approver_key(
+    ctx: Ctx<'_>,
+    public_key: String,
+) -> Result<String, CompanionCommandError> {
+    let Some(target) =
+        use_cases::approval_phone_target(&ctx.pool, ctx.tokens.as_ref()).await?
+    else {
+        return Err(CompanionCommandError {
+            code: DomainError::PermissionDenied.code().to_string(),
+        });
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        use_cases::lan_register_approver_key(&target, &public_key)
+    })
+    .await
+    .map_err(|_| CompanionCommandError {
+        code: DomainError::StorageUnavailable.code().to_string(),
+    })?
+    .map_err(|detail| CompanionCommandError { code: detail })
+}
+
+/// The handset side: send the decision. For an approval the frontend
+/// passes the ECDSA signature the native plugin produced inside the
+/// BiometricPrompt (`0071`); Rust only carries it — nothing on this side
+/// can sign a decision. A rejection passes no signature.
 #[tauri::command]
 pub async fn companion_decide_biometric_approval(
     ctx: Ctx<'_>,
     request_id: String,
     decision: String,
     operation_hash: String,
+    biometric_signature: Option<String>,
 ) -> Result<(), CompanionCommandError> {
     let Some(target) =
         use_cases::approval_phone_target(&ctx.pool, ctx.tokens.as_ref()).await?
@@ -365,7 +393,13 @@ pub async fn companion_decide_biometric_approval(
         });
     };
     tauri::async_runtime::spawn_blocking(move || {
-        use_cases::lan_decide_approval(&target, &request_id, &decision, &operation_hash)
+        use_cases::lan_decide_approval(
+            &target,
+            &request_id,
+            &decision,
+            &operation_hash,
+            biometric_signature.as_deref(),
+        )
     })
     .await
     .map_err(|_| CompanionCommandError {

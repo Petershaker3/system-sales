@@ -11,6 +11,7 @@ import {
   unpairCompanionDevice,
   type CompanionStatus,
 } from '../../api/companion';
+import { withOwnerApproval } from '../../shell/approval';
 import { isPhone } from '../../shell/device';
 import { describeError } from '../../api/errors';
 import {
@@ -85,7 +86,23 @@ async function onPairNewDevice(): Promise<void> {
 
 async function onToggleApprover(id: string, name: string, enabled: boolean): Promise<void> {
   try {
-    companion.value = await setCompanionDeviceApprover(id, enabled);
+    if (enabled) {
+      // Designation is PIN-only (`0071`): Rust demands a fresh owner-PIN
+      // approval bound to this exact handset, and no phone approval can
+      // grant it. The prompt that opens here is the PIN pad alone.
+      const outcome = await withOwnerApproval(
+        () => setCompanionDeviceApprover(id, true),
+        `اعتماد «${name}» للموافقة بالبصمة`,
+        { kind: 'device_approver_designate', target: id },
+      );
+      if (outcome.status === 'cancelled') {
+        await loadCompanion();
+        return;
+      }
+      companion.value = outcome.value;
+    } else {
+      companion.value = await setCompanionDeviceApprover(id, false);
+    }
     toast(
       enabled
         ? `«${name}» بقى يقدر يوافق بالبصمة أو الوش على العمليات الحساسة`
@@ -247,6 +264,16 @@ onMounted(() => {
               — يوافق بالبصمة<template v-if="dev.approverName"> عن {{ dev.approverName }}</template>
             </template>
             <template v-else-if="!dev.hasCredential"> — لسه ما مسحش باركود الربط</template>
+            <template v-else-if="dev.approverKeyFingerprint === null">
+              — لسه ما سجلش مفتاح بصمة
+            </template>
+            <br v-if="dev.approverKeyFingerprint !== null" />
+            <template v-if="dev.approverKeyFingerprint !== null">
+              بصمة مفتاحه:
+              <bdi dir="ltr" class="mono" data-approver-key-fingerprint>{{
+                dev.approverKeyFingerprint.slice(0, 16)
+              }}…</bdi>
+            </template>
           </small>
         </div>
         <span class="tag" :class="dev.online ? 'ok' : ''" data-paired-device-tag>
@@ -261,7 +288,7 @@ onMounted(() => {
           <input
             type="checkbox"
             :checked="dev.approvalEnabled"
-            :disabled="!dev.hasCredential"
+            :disabled="!dev.hasCredential || (!dev.approvalEnabled && dev.approverKeyFingerprint === null)"
             @change="onToggleApprover(dev.id, dev.name, !dev.approvalEnabled)"
           />
           <span />
@@ -277,11 +304,14 @@ onMounted(() => {
       </div>
 
       <p class="muted" data-approver-note style="padding: 8px 0 0">
-        مفتاح «يوافق بالبصمة» جنب كل موبايل: الموبايل المعتمد بس هو اللي توصله
-        طلبات الموافقة على العمليات الحساسة، ويوافق ببصمته أو وشه بدل ما
-        المالك يكتب الـ <bdi dir="auto">PIN</bdi> قدام حد. الـ
-        <bdi dir="auto">PIN</bdi> على الكمبيوتر شغال دايمًا كبديل، والموبايل
-        اللي ما مسحش باركود الربط ما يقدرش يبقى معتمد.
+        مفتاح «يوافق بالبصمة» جنب كل موبايل: الأول الموبايل يفعّل «مفتاح
+        البصمة» من شاشة الالتقاط عنده ويسجّله هنا، وبعدها الاعتماد من هنا
+        بيطلب <bdi dir="auto">PIN</bdi> المالك مرة واحدة. الموبايل المعتمد
+        بس هو اللي توصله طلبات الموافقة على العمليات الحساسة، ويوافق
+        ببصمته أو وشه بدل ما المالك يكتب الـ <bdi dir="auto">PIN</bdi>
+        قدام حد. الـ <bdi dir="auto">PIN</bdi> على الكمبيوتر شغال دايمًا
+        كبديل، والموبايل اللي ما مسحش باركود الربط أو ما سجلش مفتاح بصمة
+        ما يقدرش يبقى معتمد.
       </p>
       <div
         v-if="(companion?.pairedDevices ?? []).length === 0"

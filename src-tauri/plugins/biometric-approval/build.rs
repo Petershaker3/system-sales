@@ -1,4 +1,4 @@
-const COMMANDS: &[&str] = &["authenticate"];
+const COMMANDS: &[&str] = &["ensure_approver_key", "sign_challenge"];
 
 fn main() {
     tauri_plugin::Builder::new(COMMANDS)

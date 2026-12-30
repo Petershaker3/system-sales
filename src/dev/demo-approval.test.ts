@@ -135,6 +135,15 @@ test('demo with no designated approver is PIN-only, not an error', () => {
     }) as { available: boolean };
     assert.equal(opened.available, false);
   } finally {
+    // Designation is PIN-only (`0071`): without a fresh PIN approval
+    // bound to this handset it is refused, with one it spends once.
+    assert.equal(
+      codeOf(() =>
+        invoke('set_companion_device_approver', { deviceId: 'dev-owner-1', enabled: true }),
+      ),
+      'OWNER_APPROVAL_REQUIRED',
+    );
+    approve({ kind: 'device_approver_designate', target: 'dev-owner-1' });
     invoke('set_companion_device_approver', { deviceId: 'dev-owner-1', enabled: true });
   }
 });

@@ -1,11 +1,13 @@
 ## Default Permission
 
-Lets the app ask Android for a fingerprint/face check before it signs an
-owner-approval decision. Biometric only; the PIN on the PC is the fallback.
+Lets the app read the handset's Keystore approver public key and ask
+Android to sign an owner-approval challenge after a strong-biometric
+prompt. Biometric only; the PIN on the PC is the fallback.
 
 #### This default permission set includes the following:
 
-- `allow-authenticate`
+- `allow-ensure-approver-key`
+- `allow-sign-challenge`
 
 ## Permission Table
 
@@ -19,12 +21,12 @@ owner-approval decision. Biometric only; the PIN on the PC is the fallback.
 <tr>
 <td>
 
-`biometric-approval:allow-authenticate`
+`biometric-approval:allow-ensure-approver-key`
 
 </td>
 <td>
 
-Enables the authenticate command without any pre-configured scope.
+Enables the ensure_approver_key command without any pre-configured scope.
 
 </td>
 </tr>
@@ -32,12 +34,38 @@ Enables the authenticate command without any pre-configured scope.
 <tr>
 <td>
 
-`biometric-approval:deny-authenticate`
+`biometric-approval:deny-ensure-approver-key`
 
 </td>
 <td>
 
-Denies the authenticate command without any pre-configured scope.
+Denies the ensure_approver_key command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`biometric-approval:allow-sign-challenge`
+
+</td>
+<td>
+
+Enables the sign_challenge command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`biometric-approval:deny-sign-challenge`
+
+</td>
+<td>
+
+Denies the sign_challenge command without any pre-configured scope.
 
 </td>
 </tr>

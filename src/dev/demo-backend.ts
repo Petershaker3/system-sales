@@ -657,8 +657,8 @@ const clearOwnerApproval = (): void => {
  * phone card in the try-out) answer it. Same rules as Rust where they can
  * be: only a designated approver device makes a request available, the
  * approval binds to the exact operation and session, expiry is 75s, and a
- * rejection spends nothing. No signature exists in the demo — that part is
- * proven by the Rust protocol tests, never claimed here.
+ * rejection spends nothing. No key and no signature exist in the demo —
+ * that part is proven by the Rust protocol tests, never claimed here.
  */
 interface DemoBiometricRequest {
   id: string;
@@ -1058,6 +1058,7 @@ interface DemoPairedDevice {
   hasCredential: boolean;
   approvalEnabled: boolean;
   approverName: string | null;
+  approverKeyFingerprint: string | null;
 }
 
 const demoPairedDevices: DemoPairedDevice[] = [
@@ -1072,6 +1073,8 @@ const demoPairedDevices: DemoPairedDevice[] = [
     // waiting state and its simulation can be seen without a handset.
     approvalEnabled: true,
     approverName: 'بيتر',
+    // Simulation only, labelled «تجربة» wherever shown: no real key.
+    approverKeyFingerprint: 'demo-simulation-no-key',
   },
   {
     id: 'dev-seller-1',
@@ -1082,6 +1085,7 @@ const demoPairedDevices: DemoPairedDevice[] = [
     hasCredential: true,
     approvalEnabled: false,
     approverName: null,
+    approverKeyFingerprint: null,
   },
 ];
 
@@ -2864,6 +2868,14 @@ const handlers: Record<string, (args: Args) => unknown> = {
     };
     approvedSessionUserId = requireUser().id;
     approvedUntil = now() + 2 * 60_000;
+    // Mirror `0071`: the PIN answered, so this session's waiting
+    // biometric request is cancelled — it cannot re-grant afterwards.
+    if (
+      demoBiometricRequest?.status === 'pending' &&
+      demoBiometricRequest.sessionUserId === approvedSessionUserId
+    ) {
+      demoBiometricRequest.status = 'cancelled';
+    }
   },
   // The recovery code (ADR-017 §4): the same rules as Rust, minus the lockout.
   recover_password_with_code: (args) => {
@@ -7027,6 +7039,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
           ...d,
           approvalEnabled: false,
           approverName: null,
+          approverKeyFingerprint: null,
         })),
       };
     }
@@ -7045,6 +7058,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       hasCredential: false,
       approvalEnabled: false,
       approverName: null,
+      approverKeyFingerprint: null,
     });
     return demoCompanionStatusDto();
   },
@@ -7125,6 +7139,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       hasCredential: true,
       approvalEnabled: false,
       approverName: null,
+      approverKeyFingerprint: null,
     });
     return {
       ok: true,
@@ -7332,9 +7347,26 @@ const handlers: Record<string, (args: Args) => unknown> = {
       return fail('PERMISSION_DENIED');
     }
     if (enabled && manager.pin === null) return fail('PIN_NOT_SET');
+    if (enabled && device.approverKeyFingerprint === null) {
+      return fail('PERMISSION_DENIED');
+    }
+    if (enabled) {
+      // Mirror `0071`: designation spends a fresh PIN approval bound to
+      // this handset; without one Rust asks (and the prompt is PIN-only).
+      spendOwnerApproval(op('device_approver_designate', device.id));
+    }
     device.approvalEnabled = enabled;
     device.approverName = enabled ? manager.displayName : null;
     return demoCompanionStatusDto();
+  },
+  companion_register_approver_key: () => {
+    requireUser();
+    // Simulation: no key exists in a browser. The fingerprint says so.
+    const device = demoPairedDevices[0];
+    if (device !== undefined) {
+      device.approverKeyFingerprint = 'demo-simulation-no-key';
+    }
+    return 'demo-simulation-no-key';
   },
   request_biometric_approval: (args) => {
     const user = requireUser();
@@ -7342,7 +7374,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const kind = typeof operation['kind'] === 'string' ? operation['kind'] : '';
     const description = DEMO_APPROVAL_DESCRIPTIONS[kind];
     if (description === undefined) return fail('PERMISSION_DENIED');
-    const approvers = demoPairedDevices.filter((d) => d.approvalEnabled && d.hasCredential);
+    const approvers = demoPairedDevices.filter(
+      (d) => d.approvalEnabled && d.hasCredential && d.approverKeyFingerprint !== null,
+    );
     if (!claimed || approvers.length === 0) {
       return { available: false, requestId: null, expiresAt: null, deviceNames: [] };
     }
@@ -7394,6 +7428,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       amountMinor: request.operation.amountMinor,
       expiresAt: request.expiresAt,
       operationHash: 'demo-simulation-no-signature',
+      deviceId: 'dev-owner-1',
     };
   },
   companion_decide_biometric_approval: (args) => {
@@ -7409,9 +7444,17 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (decision !== 'approved' && decision !== 'rejected') fail('PERMISSION_DENIED');
     demoBiometricDecide(decision as 'approved' | 'rejected');
   },
-  // No sensor in a browser: the demo prompt succeeds so the phone card's
-  // flow can be walked; the card itself is labelled «تجربة».
-  'plugin:biometric-approval|authenticate': () => ({ authenticated: true }),
+  // No sensor and no Keystore in a browser: the demo key/signature are
+  // labelled simulations so the phone card's flow can be walked; the
+  // card itself is labelled «تجربة» and no real signature is claimed.
+  'plugin:biometric-approval|ensure_approver_key': () => ({
+    publicKey: 'demo-simulation-no-key',
+    fingerprint: 'demo-simulation-no-key',
+    changed: false,
+  }),
+  'plugin:biometric-approval|sign_challenge': () => ({
+    signature: 'demo-simulation-no-signature',
+  }),
 };
 
 /** Install the stand-in backend. Call once, before the app mounts. */

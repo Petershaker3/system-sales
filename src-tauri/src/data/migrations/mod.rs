@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 70;
+pub const CURRENT_SCHEMA_VERSION: i64 = 71;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -337,3 +337,9 @@ pub const EFFECTIVE_WALLET_MATERIALIZED: &str =
 /// one-time approval-request rows, and the approval method/handset on the
 /// session. Additive only; existing devices read back unable to approve.
 pub const BIOMETRIC_APPROVAL: &str = include_str!("0070_biometric_approval.sql");
+
+/// `0071`: the approver handset's Keystore public key (the biometric
+/// decision is ECDSA-signed by a key Android only unlocks for a fresh
+/// strong-biometric prompt), and every `0070` designation cleared so the
+/// owner re-designates with a registered key + PIN.
+pub const BIOMETRIC_APPROVER_KEY: &str = include_str!("0071_biometric_approver_key.sql");

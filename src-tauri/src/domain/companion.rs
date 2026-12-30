@@ -42,10 +42,18 @@ pub struct PairedDevice {
     pub has_credential: bool,
     /// The owner marked this handset as a biometric approver (`0070`).
     /// Masked to `false` in a seller's DTO, like the pairing codes.
+    #[serde(default)]
     pub approval_enabled: bool,
     /// The manager account this approver answers for, by display name.
     /// `None` unless `approval_enabled` in a manager's view.
+    #[serde(default)]
     pub approver_name: Option<String>,
+    /// SHA-256 fingerprint (hex) of the handset's registered Keystore
+    /// approver public key (`0071`), for the owner to eyeball in settings.
+    /// `None` until the phone registers one — and always `None` in a
+    /// seller's DTO, masked like the designation itself.
+    #[serde(default)]
+    pub approver_key_fingerprint: Option<String>,
 }
 
 /// What opening a biometric approval request answered (`0070`).
@@ -86,6 +94,11 @@ pub struct PendingApprovalForPhone {
     /// SHA-256 over the one-time nonce and the exact operation; the phone
     /// signs its decision over this hash, so a tampered amount cannot pass.
     pub operation_hash: String,
+    /// This handset's own paired-device id, echoed back by the PC. The
+    /// biometric challenge the Keystore key signs names it, so a signature
+    /// made for one handset can never be presented as another's (`0071`).
+    #[serde(default)]
+    pub device_id: String,
 }
 
 /// A barcode or 15-digit IMEI scanned by a paired phone and forwarded to the desktop.

@@ -295,22 +295,34 @@
       "type": "string",
       "oneOf": [
         {
-          "description": "Enables the authenticate command without any pre-configured scope.",
+          "description": "Enables the ensure_approver_key command without any pre-configured scope.",
           "type": "string",
-          "const": "allow-authenticate",
-          "markdownDescription": "Enables the authenticate command without any pre-configured scope."
+          "const": "allow-ensure-approver-key",
+          "markdownDescription": "Enables the ensure_approver_key command without any pre-configured scope."
         },
         {
-          "description": "Denies the authenticate command without any pre-configured scope.",
+          "description": "Denies the ensure_approver_key command without any pre-configured scope.",
           "type": "string",
-          "const": "deny-authenticate",
-          "markdownDescription": "Denies the authenticate command without any pre-configured scope."
+          "const": "deny-ensure-approver-key",
+          "markdownDescription": "Denies the ensure_approver_key command without any pre-configured scope."
         },
         {
-          "description": "Lets the app ask Android for a fingerprint/face check before it signs an\nowner-approval decision. Biometric only; the PIN on the PC is the fallback.\n\n#### This default permission set includes:\n\n- `allow-authenticate`",
+          "description": "Enables the sign_challenge command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-sign-challenge",
+          "markdownDescription": "Enables the sign_challenge command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the sign_challenge command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-sign-challenge",
+          "markdownDescription": "Denies the sign_challenge command without any pre-configured scope."
+        },
+        {
+          "description": "Lets the app read the handset's Keystore approver public key and ask\nAndroid to sign an owner-approval challenge after a strong-biometric\nprompt. Biometric only; the PIN on the PC is the fallback.\n\n#### This default permission set includes:\n\n- `allow-ensure-approver-key`\n- `allow-sign-challenge`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Lets the app ask Android for a fingerprint/face check before it signs an\nowner-approval decision. Biometric only; the PIN on the PC is the fallback.\n\n#### This default permission set includes:\n\n- `allow-authenticate`"
+          "markdownDescription": "Lets the app read the handset's Keystore approver public key and ask\nAndroid to sign an owner-approval challenge after a strong-biometric\nprompt. Biometric only; the PIN on the PC is the fallback.\n\n#### This default permission set includes:\n\n- `allow-ensure-approver-key`\n- `allow-sign-challenge`"
         }
       ]
     }

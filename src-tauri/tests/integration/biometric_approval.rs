@@ -1,26 +1,36 @@
-//! Biometric owner approval from a designated phone (`0070`, `ADR-062`),
-//! against real SQLite and the real LAN request handler.
+//! Biometric owner approval from a designated phone (`0070` + `0071`,
+//! `ADR-062`), against real SQLite and the real LAN request handler.
 //!
 //! The claims under test:
 //!
-//! * only a handset the owner marked as an approver (manager account, PIN
-//!   held, credential from a pairing QR) is shown a request or can answer
-//!   one — a seller's paired phone can neither see, approve, reject nor
-//!   kill it;
-//! * the decision is signed over request id + decision + operation hash,
-//!   inside the signed-request envelope: replay, a tampered amount/hash
-//!   and a wrong-secret signature all fail closed and leave the request
-//!   pending for the owner's phone;
-//! * expiry (75s), rejection and cancellation spend nothing, and the PIN
-//!   approval remains as the permanent fallback in every one of those
-//!   states, including when no approver phone exists at all;
+//! * designation needs a registered Keystore approver key **and** a fresh
+//!   owner-PIN approval bound to that exact handset — without either it
+//!   is refused, the PIN approval is spent once, and no biometric request
+//!   can even be opened for the designation kind (a phone cannot
+//!   designate itself);
+//! * only a designated handset is shown a request or can answer one — a
+//!   seller's paired phone can neither see, approve, reject nor kill it;
+//! * an approval counts only with an ECDSA signature from the registered
+//!   key over the canonical challenge. The attacker cases are the point
+//!   of `0071`: calling decide directly with **no signature**, an
+//!   **HMAC made from the device secret** (the old `0070` scheme), a
+//!   **wrong key**, or a signature over a **different amount / request /
+//!   device** all fail closed and leave the request pending;
+//! * registering a different key clears the designation; the same key
+//!   again is idempotent;
+//! * expiry (75s), rejection (unsigned — the safe direction) and
+//!   cancellation spend nothing; a PIN grant cancels the session's
+//!   pending biometric request in the same transaction, so the phone
+//!   cannot re-grant afterwards (later decide: 409);
 //! * an approved request stamps the asking session bound to the exact
 //!   operation (kind/target/amount), is spent once by the operation, and
 //!   the audit trail names the method (`biometric` vs `pin`) and handset.
 //!
-//! The native BiometricPrompt itself cannot run here: that half is proven
-//! by the Android CI build compiling the Kotlin plugin, and stays
-//! unproven on a real handset until the owner tries it (ADR-062).
+//! The test's `SigningKey` stands in for the Android Keystore key: same
+//! curve, same SPKI registration, same DER signatures. What it cannot
+//! prove is Android refusing to sign without the finger — that half is
+//! the Kotlin plugin (compiled by Android CI) and stays unproven on a
+//! real handset until the owner tries it (ADR-062).
 
 use std::sync::Arc;
 
@@ -32,6 +42,7 @@ use mobile_shop_system_lib::domain::identity::{
 use mobile_shop_system_lib::services::companion::{self, LanRequest, LanResponse};
 use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore;
 use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session, users};
+use p256::ecdsa::SigningKey;
 use sqlx::SqlitePool;
 
 const OWNER_PIN: &str = "246810";
@@ -46,6 +57,95 @@ struct Shop {
 
 fn now_ms() -> i64 {
     Timestamp::now().as_millis()
+}
+
+/// A deterministic stand-in for a handset's Keystore approver key.
+fn signing_key(seed: u8) -> SigningKey {
+    SigningKey::from_slice(&[seed; 32]).expect("test scalar is a valid P-256 key")
+}
+
+fn public_key_b64(key: &SigningKey) -> String {
+    use base64::Engine as _;
+    // SPKI DER for EC P-256, exactly as Android Keystore's
+    // `publicKey.encoded` returns it: the fixed AlgorithmIdentifier
+    // prefix (id-ecPublicKey + prime256v1) and the uncompressed point.
+    // (Encoding via the `pem` feature would pull a PEM stack into the
+    // app for a test-only need; decoding is what production uses.)
+    const SPKI_P256_PREFIX: [u8; 26] = [
+        0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01, 0x06, 0x08,
+        0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07, 0x03, 0x42, 0x00,
+    ];
+    let point = key.verifying_key().to_encoded_point(false);
+    let mut der = SPKI_P256_PREFIX.to_vec();
+    der.extend_from_slice(point.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(der)
+}
+
+fn sign_b64(key: &SigningKey, challenge: &str) -> String {
+    use base64::Engine as _;
+    use p256::ecdsa::signature::Signer as _;
+    let signature: p256::ecdsa::Signature = key.sign(challenge.as_bytes());
+    base64::engine::general_purpose::STANDARD.encode(signature.to_der().as_bytes())
+}
+
+/// One signed-envelope LAN call against a pool, from a nonce-derived peer
+/// address so refused attempts in one test do not trip the per-IP rate
+/// limit meant for real attackers.
+async fn signed_on(
+    pool: &SqlitePool,
+    path: &str,
+    body: String,
+    phone: &(String, String),
+    nonce: &str,
+    at_ms: i64,
+) -> LanResponse {
+    let octet = nonce.bytes().fold(10u32, |acc, byte| acc + u32::from(byte)) % 200 + 10;
+    let mut request = LanRequest {
+        method: "POST".to_string(),
+        path: path.to_string(),
+        body,
+        peer_ip: format!("192.168.2.{octet}"),
+        device_id: phone.0.clone(),
+        ..Default::default()
+    };
+    companion::sign_lan_request(&phone.1, &mut request, at_ms, nonce);
+    companion::handle_lan_request_at(pool, &request, at_ms).await
+}
+
+/// Register a phone's approver key through the real signed route.
+async fn register_key(
+    pool: &SqlitePool,
+    phone: &(String, String),
+    key: &SigningKey,
+    nonce: &str,
+) -> LanResponse {
+    let body = serde_json::json!({ "publicKey": public_key_b64(key) }).to_string();
+    signed_on(
+        pool,
+        "/api/companion/approval/register-key",
+        body,
+        phone,
+        nonce,
+        now_ms(),
+    )
+    .await
+}
+
+/// Designate a handset the way the owner does: fresh PIN approval bound
+/// to this device, then the settings switch.
+async fn designate(shop: &Shop, device_id: &str) {
+    approval::approve_with_owner_pin(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        shop.owner,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::DEVICE_APPROVER_DESIGNATE).with_target(device_id),
+    )
+    .await
+    .expect("PIN approval for the designation");
+    companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), device_id, true)
+        .await
+        .expect("owner designates the handset");
 }
 
 /// Owner signed in with a PIN; a seller account exists but is not signed in.
@@ -135,15 +235,25 @@ struct Stage {
     shop: Shop,
     owner_phone: (String, String),
     seller_phone: (String, String),
+    owner_key: SigningKey,
+    seller_key: SigningKey,
 }
 
 async fn stage() -> Stage {
     let shop = shop().await;
     let owner_phone = pair_phone(&shop, "موبايل بيتر", "192.168.1.60").await;
     let seller_phone = pair_phone(&shop, "موبايل يوسف", "192.168.1.61").await;
-    companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &owner_phone.0, true)
-        .await
-        .expect("owner designates his phone");
+    let owner_key = signing_key(7);
+    let seller_key = signing_key(9);
+    // Both phones register their approver keys; only the owner's is
+    // designated (with the PIN), so the seller's key existing proves
+    // registration alone grants nothing.
+    let registered = register_key(&shop.pool, &owner_phone, &owner_key, "register-owner-00001").await;
+    assert_eq!(registered.status, 200, "register owner key: {}", registered.body);
+    let registered =
+        register_key(&shop.pool, &seller_phone, &seller_key, "register-seller-0001").await;
+    assert_eq!(registered.status, 200, "register seller key: {}", registered.body);
+    designate(&shop, &owner_phone.0).await;
     auth::login(&shop.pool, shop.tokens.as_ref(), shop.seller, SELLER_PASSWORD)
         .await
         .expect("seller signs in at the till");
@@ -151,6 +261,8 @@ async fn stage() -> Stage {
         shop,
         owner_phone,
         seller_phone,
+        owner_key,
+        seller_key,
     }
 }
 
@@ -179,16 +291,7 @@ async fn signed(
     nonce: &str,
     at_ms: i64,
 ) -> LanResponse {
-    let mut request = LanRequest {
-        method: "POST".to_string(),
-        path: path.to_string(),
-        body,
-        peer_ip: "192.168.1.60".to_string(),
-        device_id: phone.0.clone(),
-        ..Default::default()
-    };
-    companion::sign_lan_request(&phone.1, &mut request, at_ms, nonce);
-    companion::handle_lan_request_at(&stage.shop.pool, &request, at_ms).await
+    signed_on(&stage.shop.pool, path, body, phone, nonce, at_ms).await
 }
 
 async fn poll(stage: &Stage, phone: &(String, String), nonce: &str) -> LanResponse {
@@ -203,21 +306,44 @@ async fn poll(stage: &Stage, phone: &(String, String), nonce: &str) -> LanRespon
     .await
 }
 
+/// A decide body signed the way the phone signs it: ECDSA from the
+/// Keystore key over the canonical challenge. `None` sends no signature
+/// at all — the rejection shape, and the direct-call attacker shape.
 fn decide_body(
-    secret: &str,
+    key: Option<&SigningKey>,
+    device_id: &str,
     request_id: &str,
     decision: &str,
     operation_hash: &str,
 ) -> String {
+    let signature = key.map(|key| {
+        sign_b64(
+            key,
+            &companion::biometric_approval_challenge(
+                request_id,
+                decision,
+                operation_hash,
+                device_id,
+            ),
+        )
+    });
     serde_json::json!({
         "requestId": request_id,
         "decision": decision,
         "operationHash": operation_hash,
-        "decisionSignature": companion::biometric_decision_signature(
-            secret, request_id, decision, operation_hash,
-        ),
+        "biometricSignature": signature,
     })
     .to_string()
+}
+
+fn owner_decide_body(stage: &Stage, request_id: &str, decision: &str, hash: &str) -> String {
+    decide_body(
+        Some(&stage.owner_key),
+        &stage.owner_phone.0,
+        request_id,
+        decision,
+        hash,
+    )
 }
 
 async fn poll_hash(stage: &Stage) -> String {
@@ -259,7 +385,7 @@ async fn designated_phone_approves_and_the_approval_spends_once() {
     );
 
     let hash = poll_hash(&stage).await;
-    let body = decide_body(&stage.owner_phone.1, &request_id, "approved", &hash);
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
     let decided = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -333,7 +459,7 @@ async fn seller_phone_cannot_approve_reject_or_kill_the_request() {
     let hash = poll_hash(&stage).await;
 
     for decision in ["approved", "rejected"] {
-        let body = decide_body(&stage.seller_phone.1, &request_id, decision, &hash);
+        let body = decide_body(Some(&stage.seller_key), &stage.seller_phone.0, &request_id, decision, &hash);
         let attempt = signed(
             &stage,
             "/api/companion/approval/decide",
@@ -355,7 +481,7 @@ async fn seller_phone_cannot_approve_reject_or_kill_the_request() {
     .await
     .expect("status");
     assert_eq!(status.status, "pending");
-    let body = decide_body(&stage.owner_phone.1, &request_id, "approved", &hash);
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
     let decided = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -373,7 +499,7 @@ async fn replayed_decision_is_refused_by_both_layers() {
     let stage = stage().await;
     let (request_id, _expires) = open_request(&stage).await;
     let hash = poll_hash(&stage).await;
-    let body = decide_body(&stage.owner_phone.1, &request_id, "approved", &hash);
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
 
     let first = signed(
         &stage,
@@ -416,7 +542,7 @@ async fn expired_request_decides_nothing_and_pin_still_works() {
     let stage = stage().await;
     let (request_id, expires_at) = open_request(&stage).await;
     let hash = poll_hash(&stage).await;
-    let body = decide_body(&stage.owner_phone.1, &request_id, "approved", &hash);
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
     let late = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -468,7 +594,7 @@ async fn tampered_amount_hash_and_wrong_signature_fail_closed() {
         "attacker-nonce-000000000000000000",
         &ApprovalOperation::new(approval_kind::OWNER_DRAW).with_amount(1),
     );
-    let body = decide_body(&stage.owner_phone.1, &request_id, "approved", &tampered_hash);
+    let body = owner_decide_body(&stage, &request_id, "approved", &tampered_hash);
     let attempt = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -480,9 +606,9 @@ async fn tampered_amount_hash_and_wrong_signature_fail_closed() {
     .await;
     assert_eq!(attempt.status, 403, "tampered hash: {}", attempt.body);
 
-    // The right hash, signed with the wrong secret, presented as the
-    // owner's device: the inner signature does not verify.
-    let body = decide_body(&stage.seller_phone.1, &request_id, "approved", &hash);
+    // The right hash and challenge, signed with the wrong key,
+    // presented as the owner's device: the signature does not verify.
+    let body = decide_body(Some(&stage.seller_key), &stage.owner_phone.0, &request_id, "approved", &hash);
     let attempt = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -495,7 +621,7 @@ async fn tampered_amount_hash_and_wrong_signature_fail_closed() {
     assert_eq!(attempt.status, 401, "wrong signature: {}", attempt.body);
 
     // Both refusals left the request pending for the real decision.
-    let body = decide_body(&stage.owner_phone.1, &request_id, "approved", &hash);
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
     let decided = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -513,7 +639,7 @@ async fn rejection_spends_nothing_and_is_audited() {
     let stage = stage().await;
     let (request_id, _expires) = open_request(&stage).await;
     let hash = poll_hash(&stage).await;
-    let body = decide_body(&stage.owner_phone.1, &request_id, "rejected", &hash);
+    let body = decide_body(None, &stage.owner_phone.0, &request_id, "rejected", &hash);
     let decided = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -556,7 +682,7 @@ async fn cancelled_request_cannot_be_decided() {
     )
     .await
     .expect("operator cancels (chose the PIN)");
-    let body = decide_body(&stage.owner_phone.1, &request_id, "approved", &hash);
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
     let attempt = signed(
         &stage,
         "/api/companion/approval/decide",
@@ -626,9 +752,10 @@ async fn designation_needs_a_manager_a_pin_and_a_credential() {
     auth::login(&shop.pool, shop.tokens.as_ref(), shop.owner, PASSWORD)
         .await
         .expect("owner signs back in");
-    companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &owner_phone.0, true)
-        .await
-        .expect("owner designates");
+    let owner_key = signing_key(7);
+    let registered = register_key(&shop.pool, &owner_phone, &owner_key, "register-designate-1").await;
+    assert_eq!(registered.status, 200, "register: {}", registered.body);
+    designate(&shop, &owner_phone.0).await;
     auth::login(&shop.pool, shop.tokens.as_ref(), shop.seller, SELLER_PASSWORD)
         .await
         .expect("seller signs in");
@@ -639,7 +766,11 @@ async fn designation_needs_a_manager_a_pin_and_a_credential() {
         seller_view
             .paired_devices
             .iter()
-            .all(|device| !device.approval_enabled && device.approver_name.is_none()),
+            .all(|device| {
+                !device.approval_enabled
+                    && device.approver_name.is_none()
+                    && device.approver_key_fingerprint.is_none()
+            }),
         "designation masked for sellers"
     );
 }
@@ -661,11 +792,369 @@ async fn manager_without_a_pin_cannot_designate_an_approver() {
         seller: created.user_id,
     };
     let phone = pair_phone(&shop, "موبايل بيتر", "192.168.1.63").await;
+    let registered = register_key(&shop.pool, &phone, &signing_key(7), "register-nopin-00001").await;
+    assert_eq!(registered.status, 200, "register: {}", registered.body);
     assert_eq!(
         companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &phone.0, true)
             .await
             .map_err(|error: DomainError| error.code()),
         Err("PIN_NOT_SET"),
         "the PIN fallback must exist before the phone may approve"
+    );
+}
+
+#[tokio::test]
+async fn designation_requires_key_and_fresh_pin_approval_spent_once() {
+    let shop = shop().await;
+    let phone = pair_phone(&shop, "موبايل بيتر", "192.168.1.64").await;
+    let key = signing_key(7);
+
+    // No registered key yet: designation refused even before the PIN.
+    assert_eq!(
+        companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &phone.0, true)
+            .await
+            .map_err(|error: DomainError| error.code()),
+        Err("PERMISSION_DENIED"),
+        "keyless handset cannot be designated"
+    );
+
+    // A key that is not EC P-256 SPKI registers nothing.
+    let bad = signed_on(
+        &shop.pool,
+        "/api/companion/approval/register-key",
+        serde_json::json!({ "publicKey": "bm90LWEtcC0yNTYta2V5" }).to_string(),
+        &phone,
+        "register-bad-key-001",
+        now_ms(),
+    )
+    .await;
+    assert_eq!(bad.status, 400, "bad key: {}", bad.body);
+
+    let registered = register_key(&shop.pool, &phone, &key, "register-designate-2").await;
+    assert_eq!(registered.status, 200, "register: {}", registered.body);
+    let value: serde_json::Value = serde_json::from_str(&registered.body).expect("register json");
+    assert_eq!(
+        value["fingerprint"].as_str(),
+        companion::approver_key_fingerprint(&public_key_b64(&key)).as_deref(),
+        "the fingerprint the owner eyeballs is the stored key's"
+    );
+    assert_eq!(value["designationCleared"], false);
+
+    // Registered key, but no PIN approval: refused, and the answer is
+    // the one the prompt acts on.
+    assert_eq!(
+        companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &phone.0, true)
+            .await
+            .map_err(|error: DomainError| error.code()),
+        Err("OWNER_APPROVAL_REQUIRED"),
+        "designation without the PIN approval is refused"
+    );
+
+    // A PIN approval bound to a different handset does not designate this one.
+    approval::approve_with_owner_pin(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        shop.owner,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::DEVICE_APPROVER_DESIGNATE)
+            .with_target("some-other-device"),
+    )
+    .await
+    .expect("PIN approval for another device");
+    assert_eq!(
+        companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &phone.0, true)
+            .await
+            .map_err(|error: DomainError| error.code()),
+        Err("OWNER_APPROVAL_REQUIRED"),
+        "approval for another handset spends nowhere here"
+    );
+
+    // The exact approval designates — and is spent: disabling and
+    // re-enabling needs a fresh PIN entry.
+    designate(&shop, &phone.0).await;
+    companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &phone.0, false)
+        .await
+        .expect("unmarking needs no approval");
+    assert_eq!(
+        companion::set_device_approver(&shop.pool, shop.tokens.as_ref(), &phone.0, true)
+            .await
+            .map_err(|error: DomainError| error.code()),
+        Err("OWNER_APPROVAL_REQUIRED"),
+        "the spent PIN approval cannot designate twice"
+    );
+
+    // No biometric request can be opened for designating: a phone can
+    // never designate itself.
+    assert_eq!(
+        companion::request_biometric_approval(
+            &shop.pool,
+            shop.tokens.as_ref(),
+            ApprovalOperation::new(approval_kind::DEVICE_APPROVER_DESIGNATE)
+                .with_target(&phone.0),
+        )
+        .await
+        .map_err(|error: DomainError| error.code()),
+        Err("PERMISSION_DENIED"),
+        "designation is PIN-only by construction"
+    );
+}
+
+/// An HMAC over the challenge keyed from the device secret — exactly
+/// what app code could produce under the old `0070` scheme, and what a
+/// direct JS→Rust call could still ask for if any signing path remained.
+fn hmac_style_signature(secret: &str, challenge: &str) -> String {
+    use base64::Engine as _;
+    use sha2::{Digest as _, Sha256};
+    let key: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
+    let mut inner_pad = [0x36u8; 64];
+    let mut outer_pad = [0x5cu8; 64];
+    for (index, byte) in key.iter().enumerate() {
+        inner_pad[index] ^= byte;
+        outer_pad[index] ^= byte;
+    }
+    let mut inner = Sha256::new();
+    inner.update(inner_pad);
+    inner.update(challenge.as_bytes());
+    let inner_hash = inner.finalize();
+    let mut outer = Sha256::new();
+    outer.update(outer_pad);
+    outer.update(inner_hash);
+    base64::engine::general_purpose::STANDARD.encode(outer.finalize())
+}
+
+#[tokio::test]
+async fn attacker_without_the_biometric_signature_cannot_approve() {
+    let stage = stage().await;
+    let (request_id, _expires) = open_request(&stage).await;
+    let hash = poll_hash(&stage).await;
+    let challenge = companion::biometric_approval_challenge(
+        &request_id,
+        "approved",
+        &hash,
+        &stage.owner_phone.0,
+    );
+    let attacker_key = signing_key(42);
+    let other_amount_hash = companion::approval_operation_hash(
+        "attacker-nonce-000000000000000000",
+        &ApprovalOperation::new(approval_kind::OWNER_DRAW).with_amount(1),
+    );
+
+    // Every forgery an attacker with the unlocked phone, the device
+    // secret, or another key could present. Each is refused and the
+    // request stays pending.
+    let forgeries: Vec<(&str, Option<String>)> = vec![
+        // Direct decide call, no signature at all (the P0).
+        ("no-signature", None),
+        // HMAC from the device secret over the exact challenge (`0070`).
+        (
+            "hmac-secret",
+            Some(hmac_style_signature(&stage.owner_phone.1, &challenge)),
+        ),
+        // A real ECDSA signature, from a key that was never registered.
+        ("wrong-key", Some(sign_b64(&attacker_key, &challenge))),
+        // The registered key, signing a different amount's hash.
+        (
+            "other-amount",
+            Some(sign_b64(
+                &stage.owner_key,
+                &companion::biometric_approval_challenge(
+                    &request_id,
+                    "approved",
+                    &other_amount_hash,
+                    &stage.owner_phone.0,
+                ),
+            )),
+        ),
+        // The registered key, signing a different request.
+        (
+            "other-request",
+            Some(sign_b64(
+                &stage.owner_key,
+                &companion::biometric_approval_challenge(
+                    "some-other-request",
+                    "approved",
+                    &hash,
+                    &stage.owner_phone.0,
+                ),
+            )),
+        ),
+        // The registered key, signing as a different device.
+        (
+            "other-device",
+            Some(sign_b64(
+                &stage.owner_key,
+                &companion::biometric_approval_challenge(
+                    &request_id,
+                    "approved",
+                    &hash,
+                    &stage.seller_phone.0,
+                ),
+            )),
+        ),
+        // Garbage that is not even DER.
+        ("garbage", Some("AAAA".to_string())),
+    ];
+    for (label, signature) in forgeries {
+        let body = serde_json::json!({
+            "requestId": request_id,
+            "decision": "approved",
+            "operationHash": hash,
+            "biometricSignature": signature,
+        })
+        .to_string();
+        let attempt = signed(
+            &stage,
+            "/api/companion/approval/decide",
+            body,
+            &stage.owner_phone,
+            &format!("decide-attacker-{label}"),
+            now_ms(),
+        )
+        .await;
+        assert_eq!(attempt.status, 401, "{label}: {}", attempt.body);
+        let status = companion::biometric_approval_status(
+            &stage.shop.pool,
+            stage.shop.tokens.as_ref(),
+            &request_id,
+        )
+        .await
+        .expect("status");
+        assert_eq!(status.status, "pending", "{label} left the request pending");
+    }
+
+    // Nothing was stamped, and the real finger still answers.
+    let current = session::resolve(&stage.shop.pool, stage.shop.tokens.as_ref())
+        .await
+        .expect("session");
+    assert!(current.owner_approval().is_none(), "no forgery stamped");
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
+    let decided = signed(
+        &stage,
+        "/api/companion/approval/decide",
+        body,
+        &stage.owner_phone,
+        "decide-attacker-real1",
+        now_ms(),
+    )
+    .await;
+    assert_eq!(decided.status, 200, "real decision: {}", decided.body);
+}
+
+#[tokio::test]
+async fn key_change_clears_designation_same_key_is_idempotent() {
+    let stage = stage().await;
+
+    // Same key again: idempotent, designation stands.
+    let again = register_key(
+        &stage.shop.pool,
+        &stage.owner_phone,
+        &stage.owner_key,
+        "register-same-key-01",
+    )
+    .await;
+    assert_eq!(again.status, 200, "same key: {}", again.body);
+    let value: serde_json::Value = serde_json::from_str(&again.body).expect("json");
+    assert_eq!(value["designationCleared"], false);
+    let (request_id, _expires) = open_request(&stage).await;
+    companion::cancel_biometric_approval(
+        &stage.shop.pool,
+        stage.shop.tokens.as_ref(),
+        &request_id,
+    )
+    .await
+    .expect("cancel the probe request");
+
+    // A different key (new enrollment invalidated the old one): the
+    // designation is cleared in the same step, requests stop being
+    // offered, and the old key's signature is worthless.
+    let new_key = signing_key(11);
+    let changed = register_key(
+        &stage.shop.pool,
+        &stage.owner_phone,
+        &new_key,
+        "register-new-key-001",
+    )
+    .await;
+    assert_eq!(changed.status, 200, "new key: {}", changed.body);
+    let value: serde_json::Value = serde_json::from_str(&changed.body).expect("json");
+    assert_eq!(value["designationCleared"], true);
+    let opened = companion::request_biometric_approval(
+        &stage.shop.pool,
+        stage.shop.tokens.as_ref(),
+        operation(),
+    )
+    .await
+    .expect("no approver is not an error");
+    assert!(!opened.available, "designation cleared: PIN only again");
+
+    // The owner sees the new fingerprint and no designation.
+    auth::login(
+        &stage.shop.pool,
+        stage.shop.tokens.as_ref(),
+        stage.shop.owner,
+        PASSWORD,
+    )
+    .await
+    .expect("owner signs in");
+    let view = companion::overview(&stage.shop.pool, stage.shop.tokens.as_ref())
+        .await
+        .expect("owner overview");
+    let device = view
+        .paired_devices
+        .iter()
+        .find(|device| device.id == stage.owner_phone.0)
+        .expect("owner phone listed");
+    assert!(!device.approval_enabled);
+    assert_eq!(
+        device.approver_key_fingerprint.as_deref(),
+        companion::approver_key_fingerprint(&public_key_b64(&new_key)).as_deref()
+    );
+}
+
+#[tokio::test]
+async fn pin_grant_cancels_pending_biometric_request() {
+    let stage = stage().await;
+    let (request_id, _expires) = open_request(&stage).await;
+    let hash = poll_hash(&stage).await;
+
+    // The owner types the PIN instead: the grant and the cancellation
+    // commit together.
+    approval::approve_with_owner_pin(
+        &stage.shop.pool,
+        stage.shop.tokens.as_ref(),
+        stage.shop.owner,
+        OWNER_PIN,
+        operation(),
+    )
+    .await
+    .expect("PIN approval");
+    let status = companion::biometric_approval_status(
+        &stage.shop.pool,
+        stage.shop.tokens.as_ref(),
+        &request_id,
+    )
+    .await
+    .expect("status");
+    assert_eq!(status.status, "cancelled", "PIN grant cancelled the request");
+
+    // The phone answering late — even with a perfect signature — finds
+    // nothing to grant: no second approval behind the PIN's back.
+    let body = owner_decide_body(&stage, &request_id, "approved", &hash);
+    let late = signed(
+        &stage,
+        "/api/companion/approval/decide",
+        body,
+        &stage.owner_phone,
+        "decide-after-pin-001",
+        now_ms(),
+    )
+    .await;
+    assert_eq!(late.status, 409, "late biometric decide: {}", late.body);
+    let current = session::resolve(&stage.shop.pool, stage.shop.tokens.as_ref())
+        .await
+        .expect("session");
+    assert_eq!(
+        current.owner_approval().expect("PIN stamp stands").method(),
+        ApprovalMethod::Pin
     );
 }

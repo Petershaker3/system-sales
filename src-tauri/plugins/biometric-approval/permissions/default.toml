@@ -2,7 +2,8 @@
 
 [default]
 description = """
-Lets the app ask Android for a fingerprint/face check before it signs an
-owner-approval decision. Biometric only; the PIN on the PC is the fallback.
+Lets the app read the handset's Keystore approver public key and ask
+Android to sign an owner-approval challenge after a strong-biometric
+prompt. Biometric only; the PIN on the PC is the fallback.
 """
-permissions = ["allow-authenticate"]
+permissions = ["allow-ensure-approver-key", "allow-sign-challenge"]

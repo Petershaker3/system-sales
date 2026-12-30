@@ -1,7 +1,7 @@
 [package]
 name = "tauri-plugin-biometric-approval"
 version = "0.1.0"
-description = "Native Android BiometricPrompt (fingerprint/face) for owner approval. Biometric only: no device-credential fallback — the PIN on the PC is the fallback."
+description = "Android Keystore approver key + BiometricPrompt signing for owner approval. Strong biometric only: no device-credential fallback — the PIN on the PC is the fallback."
 edition = "2021"
 rust-version = "1.98.1"
 links = "tauri-plugin-biometric-approval"

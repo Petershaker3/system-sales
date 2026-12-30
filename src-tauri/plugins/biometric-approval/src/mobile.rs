@@ -4,7 +4,7 @@ use tauri::{
     AppHandle, Runtime,
 };
 
-use crate::{AuthenticateArgs, AuthenticateResponse};
+use crate::{EnsureApproverKeyResponse, SignChallengeResponse};
 
 #[cfg(target_os = "android")]
 const PLUGIN_IDENTIFIER: &str = "app.mshop.biometricapproval";
@@ -26,19 +26,36 @@ pub fn init<R: Runtime, C: DeserializeOwned>(
 pub struct BiometricApproval<R: Runtime>(PluginHandle<R>);
 
 impl<R: Runtime> BiometricApproval<R> {
-    pub async fn authenticate(
-        &self,
-        args: AuthenticateArgs,
-    ) -> Result<AuthenticateResponse, String> {
-        // The Kotlin side resolves only on BiometricPrompt success and
-        // rejects with a stable code (cancelled / unavailable / failed),
-        // which the frontend turns into Arabic.
+    pub async fn ensure_approver_key(&self) -> Result<EnsureApproverKeyResponse, String> {
+        // The Kotlin side generates the Keystore key if absent (or
+        // regenerates an enrollment-invalidated one, reported as
+        // `changed`) and resolves with the public half only.
         self.0
-            .run_mobile_plugin_async::<AuthenticateResponse>(
-                "authenticate",
+            .run_mobile_plugin_async::<EnsureApproverKeyResponse>(
+                "ensureApproverKey",
+                serde_json::json!({}),
+            )
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    pub async fn sign_challenge(
+        &self,
+        title: String,
+        subtitle: Option<String>,
+        challenge: String,
+    ) -> Result<SignChallengeResponse, String> {
+        // The Kotlin side resolves only after BiometricPrompt success,
+        // with the CryptoObject signature over the challenge; every
+        // other outcome rejects with a stable code (cancelled /
+        // unavailable / failed / key-invalidated) for the frontend.
+        self.0
+            .run_mobile_plugin_async::<SignChallengeResponse>(
+                "signChallenge",
                 serde_json::json!({
-                    "title": args.title,
-                    "subtitle": args.subtitle.unwrap_or_default(),
+                    "title": title,
+                    "subtitle": subtitle.unwrap_or_default(),
+                    "challenge": challenge,
                 }),
             )
             .await
