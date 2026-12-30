@@ -27,7 +27,8 @@ pub use recovery_code::{
 };
 pub use role::{Permission, Role};
 pub use sensitivity::{
-    approval_kind, ApprovalOperation, OwnerApproval, Sensitivity, OWNER_APPROVAL_TTL_MS,
+    approval_kind, ApprovalMethod, ApprovalOperation, OwnerApproval, Sensitivity,
+    OWNER_APPROVAL_TTL_MS,
 };
 pub use session::{
     Session, SessionFacts, SessionToken, Timestamp, Assurance, ABSOLUTE_LIFETIME_MS,

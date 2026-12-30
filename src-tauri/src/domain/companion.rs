@@ -37,6 +37,55 @@ pub struct PairedDevice {
     pub paired_at: i64,
     pub last_seen_at: i64,
     pub online: bool,
+    /// This handset holds a per-device secret (it scanned a pairing QR).
+    /// A hand-typed label has none and can neither push nor approve.
+    pub has_credential: bool,
+    /// The owner marked this handset as a biometric approver (`0070`).
+    /// Masked to `false` in a seller's DTO, like the pairing codes.
+    pub approval_enabled: bool,
+    /// The manager account this approver answers for, by display name.
+    /// `None` unless `approval_enabled` in a manager's view.
+    pub approver_name: Option<String>,
+}
+
+/// What opening a biometric approval request answered (`0070`).
+/// `available: false` is not an error: no designated approver phone means
+/// the PIN prompt stands alone, exactly as before this feature.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequestOpened {
+    pub available: bool,
+    pub request_id: Option<String>,
+    pub expires_at: Option<i64>,
+    /// The designated handsets the request went to, by name.
+    pub device_names: Vec<String>,
+}
+
+/// Where one biometric approval request stands, for the waiting PC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApprovalRequestStatus {
+    /// `pending` | `approved` | `rejected` | `cancelled` | `expired`.
+    pub status: String,
+    pub expires_at: i64,
+    /// The handset that decided, once one has.
+    pub device_name: Option<String>,
+}
+
+/// The pending approval a designated phone is asked to answer. Deliberately
+/// minimal: the Arabic description of the operation kind and its amount —
+/// no customer name, no target id, nothing else about the shop crosses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PendingApprovalForPhone {
+    pub request_id: String,
+    pub operation_kind: String,
+    pub description: String,
+    pub amount_minor: Option<i64>,
+    pub expires_at: i64,
+    /// SHA-256 over the one-time nonce and the exact operation; the phone
+    /// signs its decision over this hash, so a tampered amount cannot pass.
+    pub operation_hash: String,
 }
 
 /// A barcode or 15-digit IMEI scanned by a paired phone and forwarded to the desktop.

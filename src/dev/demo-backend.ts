@@ -650,6 +650,70 @@ const clearOwnerApproval = (): void => {
   approvedSessionUserId = null;
   approvedUntil = 0;
 };
+
+/**
+ * Biometric approval simulation (`0070`): the demo has no handset, so the
+ * request waits here and the prompt's labelled simulation buttons (or the
+ * phone card in the try-out) answer it. Same rules as Rust where they can
+ * be: only a designated approver device makes a request available, the
+ * approval binds to the exact operation and session, expiry is 75s, and a
+ * rejection spends nothing. No signature exists in the demo — that part is
+ * proven by the Rust protocol tests, never claimed here.
+ */
+interface DemoBiometricRequest {
+  id: string;
+  operation: DemoApprovalOperation;
+  description: string;
+  status: 'pending' | 'approved' | 'rejected' | 'cancelled' | 'expired';
+  expiresAt: number;
+  sessionUserId: string;
+  deviceName: string | null;
+}
+let demoBiometricRequest: DemoBiometricRequest | null = null;
+const DEMO_APPROVAL_DESCRIPTIONS: Record<string, string> = {
+  sale_discount: 'خصم على فاتورة بيع',
+  sale_cancel: 'إلغاء فاتورة بيع',
+  sale_return: 'مرتجع من فاتورة بيع',
+  sale_exchange: 'استبدال في فاتورة بيع',
+  stock_opening_receive: 'تسجيل بضاعة أول المدة',
+  stock_count_reconcile: 'تسوية جرد المخزن',
+  stock_owner_edit: 'تعديل المالك على صنف في المخزن',
+  used_phone_opening: 'تسجيل موبايل مستعمل أول المدة',
+  used_phone_payout: 'دفع تمن موبايل مستعمل',
+  wallet_opening_edit: 'تعديل رصيد أول المدة لمحفظة',
+  backup_restore_saved: 'استرجاع نسخة احتياطية محفوظة',
+  owner_draw: 'سحب المالك من الدرج',
+  drawer_expense: 'مصروف من الدرج',
+  repair_part_disposition: 'تصرف في قطعة صيانة',
+  repair_legacy_parts_ack: 'اعتماد قطع صيانة قديمة',
+  repair_historical_cost: 'تكلفة صيانة تاريخية',
+  repair_manual_cancellation_date: 'تاريخ إلغاء صيانة يدوي',
+  repair_status: 'تغيير حالة صيانة',
+  repair_part_lines_confirm: 'تأكيد قطع مستخدمة في صيانة',
+  repair_deliver: 'تسليم صيانة',
+  repair_update: 'تعديل صيانة',
+  repair_cancel_refund: 'إلغاء صيانة ورد الفلوس',
+};
+function demoBiometricExpire(): void {
+  if (
+    demoBiometricRequest?.status === 'pending' &&
+    now() > demoBiometricRequest.expiresAt
+  ) {
+    demoBiometricRequest.status = 'expired';
+  }
+}
+function demoBiometricDecide(decision: 'approved' | 'rejected'): void {
+  demoBiometricExpire();
+  const request = demoBiometricRequest;
+  if (request === null || request.status !== 'pending') return;
+  request.status = decision;
+  request.deviceName = 'موبايل بيتر';
+  if (decision === 'approved') {
+    approvedOperation = { ...request.operation };
+    approvedSessionUserId = request.sessionUserId;
+    approvedUntil = now() + 2 * 60_000;
+  }
+}
 interface DemoProductImage {
   productId: string;
   file: string;
@@ -991,6 +1055,9 @@ interface DemoPairedDevice {
   model: string;
   pairedAt: number;
   lastSeenAt: number;
+  hasCredential: boolean;
+  approvalEnabled: boolean;
+  approverName: string | null;
 }
 
 const demoPairedDevices: DemoPairedDevice[] = [
@@ -1000,13 +1067,21 @@ const demoPairedDevices: DemoPairedDevice[] = [
     model: 'iPhone 15 Pro',
     pairedAt: Date.now() - 7 * 86_400_000,
     lastSeenAt: Date.now(),
+    hasCredential: true,
+    // The owner's phone is the designated approver in the demo, so the
+    // waiting state and its simulation can be seen without a handset.
+    approvalEnabled: true,
+    approverName: 'بيتر',
   },
   {
     id: 'dev-seller-1',
     name: 'موبايل يوسف',
     model: 'Redmi Note 13',
     pairedAt: Date.now() - 3 * 86_400_000,
-    lastSeenAt: Date.now() - 300_000
+    lastSeenAt: Date.now() - 300_000,
+    hasCredential: true,
+    approvalEnabled: false,
+    approverName: null,
   },
 ];
 
@@ -6939,8 +7014,21 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const dto = demoCompanionStatusDto();
     // Mirror the real backend: pairing codes/payloads and pending intakes
     // are owner-only; a seller's payload carries none of them.
-    if (user.role !== 'manager') {
-      return { ...dto, pairCode: '', pairPayload: '', pairCodeExpiresAt: null, remoteCode: '', remotePayload: '', pendingIntakes: [] };
+    if (user.role !== 'manager' || !claimed) {
+      return {
+        ...dto,
+        pairCode: '',
+        pairPayload: '',
+        pairCodeExpiresAt: null,
+        remoteCode: '',
+        remotePayload: '',
+        pendingIntakes: [],
+        pairedDevices: dto.pairedDevices.map((d) => ({
+          ...d,
+          approvalEnabled: false,
+          approverName: null,
+        })),
+      };
     }
     return dto;
   },
@@ -6953,7 +7041,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
       name,
       model,
       pairedAt: now(),
-      lastSeenAt: now()
+      lastSeenAt: now(),
+      hasCredential: false,
+      approvalEnabled: false,
+      approverName: null,
     });
     return demoCompanionStatusDto();
   },
@@ -7031,6 +7122,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
       model: str(args, 'deviceModel').trim() || 'موبايل',
       pairedAt: now(),
       lastSeenAt: now(),
+      hasCredential: true,
+      approvalEnabled: false,
+      approverName: null,
     });
     return {
       ok: true,
@@ -7228,6 +7322,96 @@ const handlers: Record<string, (args: Args) => unknown> = {
     demoPairCode = demoRandomCode('PAIR');
     return demoCompanionStatusDto();
   },
+  // --- biometric approval simulation (`0070`), labelled demo in the UI ---
+  set_companion_device_approver: (args) => {
+    const manager = requireManager();
+    if (!claimed) fail('PERMISSION_DENIED');
+    const device = demoPairedDevices.find((d) => d.id === str(args, 'deviceId'));
+    const enabled = Boolean(args?.['enabled']);
+    if (device === undefined || (enabled && !device.hasCredential)) {
+      return fail('PERMISSION_DENIED');
+    }
+    if (enabled && manager.pin === null) return fail('PIN_NOT_SET');
+    device.approvalEnabled = enabled;
+    device.approverName = enabled ? manager.displayName : null;
+    return demoCompanionStatusDto();
+  },
+  request_biometric_approval: (args) => {
+    const user = requireUser();
+    const operation = (args?.['operation'] ?? {}) as Record<string, unknown>;
+    const kind = typeof operation['kind'] === 'string' ? operation['kind'] : '';
+    const description = DEMO_APPROVAL_DESCRIPTIONS[kind];
+    if (description === undefined) return fail('PERMISSION_DENIED');
+    const approvers = demoPairedDevices.filter((d) => d.approvalEnabled && d.hasCredential);
+    if (!claimed || approvers.length === 0) {
+      return { available: false, requestId: null, expiresAt: null, deviceNames: [] };
+    }
+    const request: DemoBiometricRequest = {
+      id: `demo-approval-${now()}`,
+      operation: {
+        kind,
+        target: typeof operation['target'] === 'string' ? operation['target'] : null,
+        amountMinor: typeof operation['amountMinor'] === 'number' ? operation['amountMinor'] : null,
+      },
+      description,
+      status: 'pending',
+      expiresAt: now() + 75_000,
+      sessionUserId: user.id,
+      deviceName: null,
+    };
+    demoBiometricRequest = request;
+    return {
+      available: true,
+      requestId: request.id,
+      expiresAt: request.expiresAt,
+      deviceNames: approvers.map((d) => d.name),
+    };
+  },
+  biometric_approval_status: (args) => {
+    requireUser();
+    demoBiometricExpire();
+    const request = demoBiometricRequest;
+    if (request === null || request.id !== str(args, 'requestId')) {
+      return fail('PERMISSION_DENIED');
+    }
+    return { status: request.status, expiresAt: request.expiresAt, deviceName: request.deviceName };
+  },
+  cancel_biometric_approval: (args) => {
+    requireUser();
+    if (demoBiometricRequest?.id === str(args, 'requestId') && demoBiometricRequest.status === 'pending') {
+      demoBiometricRequest.status = 'cancelled';
+    }
+  },
+  companion_poll_biometric_approval: () => {
+    requireUser();
+    demoBiometricExpire();
+    const request = demoBiometricRequest;
+    if (request === null || request.status !== 'pending') return null;
+    return {
+      requestId: request.id,
+      operationKind: request.operation.kind,
+      description: request.description,
+      amountMinor: request.operation.amountMinor,
+      expiresAt: request.expiresAt,
+      operationHash: 'demo-simulation-no-signature',
+    };
+  },
+  companion_decide_biometric_approval: (args) => {
+    requireUser();
+    const decision = str(args, 'decision');
+    if (decision !== 'approved' && decision !== 'rejected') fail('PERMISSION_DENIED');
+    demoBiometricDecide(decision as 'approved' | 'rejected');
+  },
+  // The prompt's labelled simulation buttons; demo build only.
+  demo_biometric_decision: (args) => {
+    requireUser();
+    const decision = str(args, 'decision');
+    if (decision !== 'approved' && decision !== 'rejected') fail('PERMISSION_DENIED');
+    demoBiometricDecide(decision as 'approved' | 'rejected');
+  },
+  // No sensor in a browser: the demo prompt succeeds so the phone card's
+  // flow can be walked; the card itself is labelled «تجربة».
+  'plugin:biometric-approval|authenticate': () => ({ authenticated: true }),
 };
 
 /** Install the stand-in backend. Call once, before the app mounts. */

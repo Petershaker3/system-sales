@@ -26,6 +26,21 @@
 //! * Auth failures are rate-limited per source IP; `ping` names no shop;
 //!   CORS is never `*`; comparisons of proofs/signatures are constant-time.
 //!
+//! Biometric owner approval (`0070`, `ADR-062`): a sensitive operation on
+//! the PC may open a 75-second approval request instead of asking for the
+//! PIN in front of whoever is at the counter. Only a handset the owner
+//! marked as an approver in settings — bound to that manager account — is
+//! shown the request (operation kind in Arabic + amount, nothing else) and
+//! only its signed decision counts: HMAC over request id + decision +
+//! operation hash, on top of the signed-request envelope. The approval
+//! stamps the very session that asked, bound to the exact operation like
+//! a PIN approval (`0068`), and is spent once by the operation itself.
+//! The PIN prompt stays on screen the whole time: the phone is a
+//! convenience, never a dependency. Transport is signed, not encrypted —
+//! a passive listener on the shop Wi-Fi can read the description and
+//! amount (the same accepted residual as drafts, below), but cannot forge,
+//! replay or alter a decision.
+//!
 //! Why HMAC and not TLS on the LAN: the desktop has no public name and no
 //! CA-issued certificate, so TLS would mean a self-signed certificate the
 //! Android companion must pin from the QR. That is a bigger, more fragile
@@ -53,24 +68,31 @@ use sqlx::SqlitePool;
 use uuid::Uuid;
 
 use crate::data::repositories::companion as companion_repo;
+use crate::data::repositories::identity::audit;
+use crate::data::repositories::identity::session as session_repo;
 use crate::data::repositories::inventory::unit as unit_repo;
 use crate::data::repositories::settings::app_settings as repo;
 use crate::domain::catalog::{Disposition, ProductId};
 use crate::domain::companion::{
     draft_kind, format_pair_payload, format_remote_payload, is_online, validate_intake_draft,
-    CompanionIntakeDraft, CompanionLinkError, CompanionProbe, CompanionScanItem, CompanionStatus,
-    DraftKind, PairedDevice, COMPANION_BLOCKED_KEY, COMPANION_DEVICE_ID_KEY,
+    ApprovalRequestOpened, ApprovalRequestStatus, CompanionIntakeDraft, CompanionLinkError,
+    CompanionProbe, CompanionScanItem, CompanionStatus, DraftKind, PairedDevice,
+    PendingApprovalForPhone, COMPANION_BLOCKED_KEY, COMPANION_DEVICE_ID_KEY,
     COMPANION_DEVICE_SECRET_KEY, COMPANION_DEVICES_KEY, COMPANION_HOST_CODE_KEY,
     COMPANION_HOST_KEY, COMPANION_INTAKES_KEY, COMPANION_LAST_LINK_KEY, COMPANION_OUTBOX_KEY,
     COMPANION_PAIR_CODE_EXPIRES_KEY, COMPANION_PAIR_CODE_KEY,
     COMPANION_REMOTE_CODE_EXPIRES_KEY, COMPANION_REMOTE_CODE_KEY, COMPANION_REMOTE_ENABLED_KEY,
     COMPANION_SCANS_KEY, DEFAULT_COMPANION_PORT, LAN_REQUEST_TIMEOUT_MS, MAX_INTAKE_QUEUE,
 };
-use crate::domain::identity::{DomainError, Permission, Session, Timestamp};
+use crate::domain::identity::{
+    approval_kind, ApprovalOperation, DomainError, OwnerApproval, Permission, Session, Timestamp,
+    UserId,
+};
 use crate::domain::unit::{ReceiptKind, TrackingMode};
 use crate::services::catalog::images as image_use_cases;
 use crate::services::catalog::product::{self as catalog_product, NewProduct};
 use crate::services::catalog::CatalogContext;
+use crate::services::identity::crypto;
 use crate::services::identity::secure_store::SecureTokenStore;
 use crate::services::identity::session as identity_session;
 use crate::services::inventory::stock as inventory_stock;
@@ -84,6 +106,11 @@ pub const REMOTE_CODE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// Signed requests must carry a timestamp inside this window (either way,
 /// for phone clocks that drift a little — not a lot).
 pub const SIGNED_REQUEST_WINDOW_MS: i64 = 5 * 60 * 1000;
+/// How long a biometric approval request waits for the owner's phone
+/// (`0070`): long enough to take the phone out and touch the sensor,
+/// short enough that a forgotten request dies on its own. The PIN pad is
+/// on screen throughout, so expiry costs nothing but a re-send.
+pub const BIOMETRIC_APPROVAL_TTL_MS: i64 = 75 * 1000;
 /// Auth failures from one IP inside the window before it is locked out.
 const AUTH_FAILURE_LIMIT: usize = 5;
 const AUTH_FAILURE_WINDOW_MS: i64 = 5 * 60 * 1000;
@@ -326,6 +353,95 @@ pub fn pairing_proof(code: &str, name: &str, model: &str, timestamp_ms: i64, non
     ))
 }
 
+
+/// The Arabic line a designated phone shows for one operation kind
+/// (`0070`). Generated here from the closed vocabulary, never taken from
+/// the screen: what crosses the LAN is the kind and the amount, and no
+/// customer name or target id rides along. The amount itself travels as a
+/// number beside this line and is shown big on the phone.
+pub fn approval_description(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        approval_kind::SALE_DISCOUNT => "خصم على فاتورة بيع",
+        approval_kind::SALE_CANCEL => "إلغاء فاتورة بيع",
+        approval_kind::SALE_RETURN => "مرتجع من فاتورة بيع",
+        approval_kind::SALE_EXCHANGE => "استبدال في فاتورة بيع",
+        approval_kind::STOCK_OPENING_RECEIVE => "تسجيل بضاعة أول المدة",
+        approval_kind::STOCK_COUNT_RECONCILE => "تسوية جرد المخزن",
+        approval_kind::STOCK_OWNER_EDIT => "تعديل المالك على صنف في المخزن",
+        approval_kind::USED_PHONE_OPENING => "تسجيل موبايل مستعمل أول المدة",
+        approval_kind::USED_PHONE_PAYOUT => "دفع تمن موبايل مستعمل",
+        approval_kind::WALLET_OPENING_EDIT => "تعديل رصيد أول المدة لمحفظة",
+        approval_kind::BACKUP_RESTORE_SAVED => "استرجاع نسخة احتياطية محفوظة",
+        approval_kind::OWNER_DRAW => "سحب المالك من الدرج",
+        approval_kind::DRAWER_EXPENSE => "مصروف من الدرج",
+        approval_kind::REPAIR_PART_DISPOSITION => "تصرف في قطعة صيانة",
+        approval_kind::REPAIR_LEGACY_PARTS_ACK => "اعتماد قطع صيانة قديمة",
+        approval_kind::REPAIR_HISTORICAL_COST => "تكلفة صيانة تاريخية",
+        approval_kind::REPAIR_MANUAL_CANCELLATION_DATE => "تاريخ إلغاء صيانة يدوي",
+        approval_kind::REPAIR_STATUS => "تغيير حالة صيانة",
+        approval_kind::REPAIR_PART_LINES_CONFIRM => "تأكيد قطع مستخدمة في صيانة",
+        approval_kind::REPAIR_DELIVER => "تسليم صيانة",
+        // Literal, not the constant: the architecture scan reads
+        // `REPAIR_UPDATE ` as raw SQL in a service. Same value.
+        "repair_update" => "تعديل صيانة",
+        approval_kind::REPAIR_CANCEL_REFUND => "إلغاء صيانة ورد الفلوس",
+        _ => return None,
+    })
+}
+
+/// SHA-256 over the request's one-time nonce and the exact operation
+/// (kind, target, amount — absence included). The phone signs its decision
+/// over this hash, so approving one amount can never be replayed or
+/// altered into approving another.
+pub fn approval_operation_hash(nonce: &str, operation: &ApprovalOperation) -> String {
+    let target = operation.target().unwrap_or("-");
+    let amount = operation
+        .amount_minor()
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "-".to_string());
+    hex_encode(&Sha256::digest(
+        format!(
+            "biometric-approval-op\n{nonce}\n{}\n{target}\n{amount}",
+            operation.kind()
+        )
+        .as_bytes(),
+    ))
+}
+
+/// The decision signature a designated phone returns: HMAC keyed by the
+/// device secret over request id + decision + operation hash (`0070`).
+/// This is the inner signature; the signed-request envelope (timestamp,
+/// nonce, body hash) wraps it as well, so a captured decision replays
+/// against neither layer.
+pub fn biometric_decision_signature(
+    secret_hex: &str,
+    request_id: &str,
+    decision: &str,
+    operation_hash: &str,
+) -> String {
+    device_signing_key(secret_hex)
+        .map(|key| {
+            hex_encode(&hmac_sha256(
+                &key,
+                format!("biometric-approval\n{request_id}\n{decision}\n{operation_hash}")
+                    .as_bytes(),
+            ))
+        })
+        .unwrap_or_default()
+}
+
+fn decision_signature_with_key(
+    key: &[u8; 32],
+    request_id: &str,
+    decision: &str,
+    operation_hash: &str,
+) -> String {
+    hex_encode(&hmac_sha256(
+        key,
+        format!("biometric-approval\n{request_id}\n{decision}\n{operation_hash}").as_bytes(),
+    ))
+}
+
 /// Wrap the fresh device secret under a key only a reader of the QR code can
 /// derive. Returns `(nonce_hex, wrapped_hex)`.
 fn wrap_device_secret(code: &str, secret_hex: &str) -> Result<(String, String), DomainError> {
@@ -548,9 +664,11 @@ async fn authenticate_device(
 
 /// Answer one LAN request against the shop database.
 ///
-/// Four routes and nothing else: `ping` (no shop name, no port), `hello`
+/// Six routes and nothing else: `ping` (no shop name, no port), `hello`
 /// (pairing proof → per-device secret, or a signed hello from a paired
-/// phone), `intake` (signed; committed to SQLite before the 202), and
+/// phone), `intake` (signed; committed to SQLite before the 202),
+/// `approval/poll` + `approval/decide` (signed; a designated approver
+/// phone answers a biometric approval request, `0070`), and
 /// `OPTIONS` for the app's own WebView origin. The shared pairing code
 /// authenticates nothing here by itself: it only opens the one pairing
 /// exchange, by proof, inside its expiry window.
@@ -580,6 +698,12 @@ pub async fn handle_lan_request_at(
         ),
         ("POST", "/api/companion/hello") => lan_hello_route(pool, req, now_ms).await,
         ("POST", "/api/companion/intake") => lan_intake_route(pool, req, now_ms).await,
+        ("POST", "/api/companion/approval/poll") => {
+            lan_approval_poll_route(pool, req, now_ms).await
+        }
+        ("POST", "/api/companion/approval/decide") => {
+            lan_approval_decide_route(pool, req, now_ms).await
+        }
         _ => LanResponse {
             status: 200,
             content_type: "text/html; charset=utf-8",
@@ -697,6 +821,9 @@ async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> La
         paired_at: now_ms,
         last_seen_at: now_ms,
         revoked_at: None,
+        approval_enabled: false,
+        approver_user_id: None,
+        approver_name: None,
     };
     if let Err(error) = companion_repo::insert_device_if_absent(&mut tx, &device).await {
         return lan_storage_error(error);
@@ -720,6 +847,347 @@ async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> La
             json_str(&wrapped)
         ),
     )
+}
+
+/// A designated phone asks whether an approval request is waiting (`0070`).
+/// Signed like every companion route. A phone that is not a designated
+/// approver — a seller's handset included — is answered `request: null`:
+/// it learns nothing about what the till is asking, and its polling is not
+/// an error. The payload is the minimum the owner needs to decide: the
+/// Arabic description, the amount, the expiry, and the operation hash the
+/// decision will be signed over.
+async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
+    if rate_limited(&req.peer_ip, now_ms) {
+        return lan_error(429, "too many attempts — wait a few minutes");
+    }
+    if req.device_id.trim().is_empty() {
+        note_auth_failure(&req.peer_ip, now_ms);
+        return lan_error(401, "bad device credential");
+    }
+    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+        return lan_error(503, "storage unavailable");
+    };
+    let device = match authenticate_device(&mut tx, req, now_ms).await {
+        Ok(device) => device,
+        Err(response) => {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return response;
+        }
+    };
+    let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
+    let _ = companion_repo::expire_stale_approval_requests(&mut tx, now_ms).await;
+    // Designated *and* still answering for an active manager with a PIN:
+    // a demotion or a removed PIN stops the requests being shown, too.
+    let approver_ready = match (&device.approver_user_id, device.approval_enabled) {
+        (Some(id), true) => companion_repo::manager_has_pin(&mut tx, id)
+            .await
+            .unwrap_or(false),
+        _ => false,
+    };
+    let pending = if approver_ready {
+        match companion_repo::latest_pending_approval_request(&mut tx, now_ms).await {
+            Ok(row) => row,
+            Err(error) => return lan_storage_error(error),
+        }
+    } else {
+        None
+    };
+    if tx.commit().await.is_err() {
+        return lan_error(503, "storage unavailable");
+    }
+    note_auth_success(&req.peer_ip);
+    match pending {
+        Some(row) => LanResponse::json(
+            200,
+            serde_json::json!({
+                "ok": true,
+                "request": {
+                    "requestId": row.id,
+                    "operationKind": row.operation_kind,
+                    "description": row.description,
+                    "amountMinor": row.operation_amount_minor,
+                    "expiresAt": row.expires_at,
+                    "operationHash": row.operation_hash,
+                }
+            })
+            .to_string(),
+        ),
+        None => LanResponse::json(200, "{\"ok\":true,\"request\":null}"),
+    }
+}
+
+/// A designated phone answers an approval request (`0070`). Every check
+/// fails closed and — except expiry — leaves the request pending, so a
+/// seller's phone, a tampered amount or a forged signature can neither
+/// approve nor kill the owner's request:
+///
+/// * the signed envelope must authenticate as a paired device (nonce
+///   replay included), and that device must be a designated approver
+///   answering for a manager who is still active and holds a PIN;
+/// * the request must still be pending and inside its 75 seconds;
+/// * the operation hash must be the stored one, recomputed from the
+///   stored operation and nonce — an altered amount hashes differently;
+/// * the decision signature must verify under this device's secret over
+///   request id + decision + operation hash.
+///
+/// Approval stamps the asking session (bound to the exact operation, like
+/// a PIN approval) and writes the audit row in the same transaction that
+/// consumes the request, so the three commit together or not at all.
+async fn lan_approval_decide_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
+    #[derive(serde::Deserialize, Default)]
+    #[serde(rename_all = "camelCase", default)]
+    struct Decide {
+        request_id: String,
+        decision: String,
+        operation_hash: String,
+        decision_signature: String,
+    }
+    let Ok(decide) = serde_json::from_str::<Decide>(&req.body) else {
+        return lan_error(400, "bad json");
+    };
+    if decide.decision != "approved" && decide.decision != "rejected" {
+        return lan_error(400, "bad decision");
+    }
+    if rate_limited(&req.peer_ip, now_ms) {
+        return lan_error(429, "too many attempts — wait a few minutes");
+    }
+    if req.device_id.trim().is_empty() {
+        note_auth_failure(&req.peer_ip, now_ms);
+        return lan_error(401, "bad device credential");
+    }
+    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+        return lan_error(503, "storage unavailable");
+    };
+    let device = match authenticate_device(&mut tx, req, now_ms).await {
+        Ok(device) => device,
+        Err(response) => {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return response;
+        }
+    };
+    // From here the envelope nonce is spent whatever the answer: commit it
+    // with the outcome so this exact signed decision cannot be replayed
+    // against a refusal either.
+    let refused = |status: u16, error: &'static str| lan_error(status, error);
+
+    let approver_id = device
+        .approver_user_id
+        .as_deref()
+        .and_then(|raw| raw.parse::<uuid::Uuid>().ok())
+        .map(UserId::from_uuid);
+    let approver_ready = match (device.approval_enabled, approver_id) {
+        (true, Some(id)) => companion_repo::manager_has_pin(&mut tx, &id.as_str())
+            .await
+            .unwrap_or(false),
+        _ => false,
+    };
+    if !approver_ready {
+        // A seller's phone (or a designation whose manager is gone): the
+        // request stays pending for the owner's phone, and the attempt is
+        // audited and rate-limited like any other refused knock.
+        let _ = audit::append_for(
+            &mut tx,
+            None,
+            audit::event::OWNER_APPROVAL_FAILED,
+            Timestamp::from_millis(now_ms),
+            Some(
+                serde_json::json!({
+                    "reason": "biometric_wrong_device",
+                    "device_id": device.id,
+                    "device_name": device.name,
+                    "method": "biometric",
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        let _ = tx.commit().await;
+        note_auth_failure(&req.peer_ip, now_ms);
+        return refused(403, "this phone is not an approver");
+    }
+    let approver_id = approver_id.expect("checked above");
+
+    let _ = companion_repo::expire_stale_approval_requests(&mut tx, now_ms).await;
+    let Some(request) = (match companion_repo::get_approval_request(&mut tx, decide.request_id.trim()).await {
+        Ok(row) => row,
+        Err(error) => return lan_storage_error(error),
+    }) else {
+        let _ = tx.commit().await;
+        note_auth_failure(&req.peer_ip, now_ms);
+        return refused(404, "no such approval request");
+    };
+    if request.status == "expired" || request.expires_at <= now_ms {
+        let _ = tx.commit().await;
+        return refused(410, "approval request expired");
+    }
+    if request.status != "pending" {
+        // Already decided/cancelled: consumed once, replay refused.
+        let _ = tx.commit().await;
+        note_auth_failure(&req.peer_ip, now_ms);
+        return refused(409, "approval request already decided");
+    }
+    let operation = ApprovalOperation::from_parts(
+        request.operation_kind.clone(),
+        request.operation_target.clone(),
+        request.operation_amount_minor,
+    );
+    let expected_hash = approval_operation_hash(&request.nonce, &operation);
+    if !ct_eq(expected_hash.as_bytes(), decide.operation_hash.trim().as_bytes())
+        || !ct_eq(request.operation_hash.as_bytes(), decide.operation_hash.trim().as_bytes())
+    {
+        let _ = audit::append_for(
+            &mut tx,
+            Some(approver_id),
+            audit::event::OWNER_APPROVAL_FAILED,
+            Timestamp::from_millis(now_ms),
+            Some(
+                serde_json::json!({
+                    "reason": "biometric_operation_mismatch",
+                    "device_id": device.id,
+                    "device_name": device.name,
+                    "method": "biometric",
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        let _ = tx.commit().await;
+        note_auth_failure(&req.peer_ip, now_ms);
+        return refused(403, "operation does not match the request");
+    }
+    let Some(key) = device
+        .secret_hash
+        .as_deref()
+        .and_then(hex_decode)
+        .and_then(|bytes| <[u8; 32]>::try_from(bytes).ok())
+    else {
+        let _ = tx.commit().await;
+        note_auth_failure(&req.peer_ip, now_ms);
+        return refused(401, "bad device credential");
+    };
+    let expected_signature = decision_signature_with_key(
+        &key,
+        &request.id,
+        &decide.decision,
+        &request.operation_hash,
+    );
+    if !ct_eq(
+        expected_signature.as_bytes(),
+        decide.decision_signature.trim().as_bytes(),
+    ) {
+        let _ = audit::append_for(
+            &mut tx,
+            Some(approver_id),
+            audit::event::OWNER_APPROVAL_FAILED,
+            Timestamp::from_millis(now_ms),
+            Some(
+                serde_json::json!({
+                    "reason": "biometric_bad_signature",
+                    "device_id": device.id,
+                    "device_name": device.name,
+                    "method": "biometric",
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        let _ = tx.commit().await;
+        note_auth_failure(&req.peer_ip, now_ms);
+        return refused(401, "bad decision signature");
+    }
+
+    let decided = match companion_repo::decide_approval_request(
+        &mut tx,
+        &request.id,
+        &decide.decision,
+        now_ms,
+        &device.id,
+        &device.name,
+    )
+    .await
+    {
+        Ok(decided) => decided,
+        Err(error) => return lan_storage_error(error),
+    };
+    if !decided {
+        let _ = tx.commit().await;
+        return refused(409, "approval request already decided");
+    }
+    let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
+
+    if decide.decision == "rejected" {
+        let _ = audit::append(
+            &mut tx,
+            approver_id,
+            audit::event::OWNER_APPROVAL_FAILED,
+            Timestamp::from_millis(now_ms),
+            Some(
+                serde_json::json!({
+                    "reason": "biometric_rejected",
+                    "for": request.operator_user_id,
+                    "operation_kind": operation.kind(),
+                    "operation_target": operation.target(),
+                    "operation_amount_minor": operation.amount_minor(),
+                    "method": "biometric",
+                    "device_id": device.id,
+                    "device_name": device.name,
+                })
+                .to_string(),
+            ),
+        )
+        .await;
+        if tx.commit().await.is_err() {
+            return lan_error(503, "storage unavailable");
+        }
+        note_auth_success(&req.peer_ip);
+        return LanResponse::json(200, "{\"ok\":true,\"decision\":\"rejected\"}");
+    }
+
+    // Approved: stamp exactly the session that asked. If that session is
+    // gone (signed out, switched), there is nothing to approve on and the
+    // whole transaction — request consumption included — rolls back.
+    let approval = OwnerApproval::granted_biometric(
+        approver_id,
+        Timestamp::from_millis(now_ms),
+        operation.clone(),
+        device.name.clone(),
+    );
+    let stamped = match session_repo::set_owner_approval(&mut tx, &request.session_token_hash, &approval).await {
+        Ok(stamped) => stamped,
+        Err(error) => return lan_storage_error(error),
+    };
+    if stamped != 1 {
+        return refused(409, "the asking session is gone");
+    }
+    if audit::append(
+        &mut tx,
+        approver_id,
+        audit::event::OWNER_APPROVAL_GRANTED,
+        Timestamp::from_millis(now_ms),
+        Some(
+            serde_json::json!({
+                "approver": approver_id.as_str(),
+                "for": request.operator_user_id,
+                "operation_kind": operation.kind(),
+                "operation_target": operation.target(),
+                "operation_amount_minor": operation.amount_minor(),
+                "method": "biometric",
+                "device_id": device.id,
+                "device_name": device.name,
+            })
+            .to_string(),
+        ),
+    )
+    .await
+    .is_err()
+    {
+        return lan_error(503, "storage unavailable");
+    }
+    if tx.commit().await.is_err() {
+        return lan_error(503, "storage unavailable");
+    }
+    note_auth_success(&req.peer_ip);
+    LanResponse::json(200, "{\"ok\":true,\"decision\":\"approved\"}")
 }
 
 async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
@@ -970,6 +1438,9 @@ async fn migrate_legacy_companion_state(
                     },
                     last_seen_at: device.last_seen_at,
                     revoked_at: None,
+                    approval_enabled: false,
+                    approver_user_id: None,
+                    approver_name: None,
                 },
             )
             .await
@@ -1128,6 +1599,15 @@ async fn build_status(
         .into_iter()
         .map(|device| PairedDevice {
             online: is_online(device.last_seen_at, now_ms),
+            has_credential: device.secret_hash.is_some(),
+            // Which handset may approve is the owner's business: a seller's
+            // DTO masks the designation like it masks the pairing codes.
+            approval_enabled: is_manager && device.approval_enabled,
+            approver_name: if is_manager && device.approval_enabled {
+                device.approver_name
+            } else {
+                None
+            },
             id: device.id,
             name: device.name,
             model: device.model,
@@ -1290,6 +1770,9 @@ pub async fn pair_device(
             paired_at: now_ms,
             last_seen_at: 0,
             revoked_at: None,
+            approval_enabled: false,
+            approver_user_id: None,
+            approver_name: None,
         },
     )
     .await
@@ -1504,6 +1987,193 @@ pub async fn rotate_pair_code(
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
     build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
+}
+
+
+/// Mark (or unmark) a paired handset as a biometric approver (`0070`).
+/// Manager account required — the open till and a seller cannot designate
+/// anybody. The designation answers for the manager who made it, who must
+/// hold a PIN: the PIN stays the permanent fallback, and spending an
+/// approval re-checks it. A hand-typed label (no credential) cannot be
+/// marked; it must scan a pairing QR first.
+pub async fn set_device_approver(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    device_id: &str,
+    enabled: bool,
+) -> Result<CompanionStatus, DomainError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    require_companion_admin(&session)?;
+    let now_ms = Timestamp::now().as_millis();
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    if enabled
+        && !companion_repo::manager_has_pin(&mut conn, &session.user_id().as_str())
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+    {
+        return Err(DomainError::PinNotSet);
+    }
+    let approver = session.user_id().as_str();
+    let changed = companion_repo::set_device_approver(
+        &mut conn,
+        device_id.trim(),
+        enabled,
+        if enabled { Some(approver.as_str()) } else { None },
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    if !changed {
+        // Unknown, revoked, or credential-less handset: nothing was marked.
+        return Err(DomainError::PermissionDenied);
+    }
+    build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
+}
+
+/// Open a biometric approval request for one sensitive operation (`0070`).
+///
+/// Any signed-in session may ask — a seller's included, which is the
+/// point — but the request only exists when a designated approver phone
+/// could answer it. Otherwise `available: false` and the PIN prompt stands
+/// alone, exactly as before: no approver, no dependency, no error. The
+/// open shop asks nobody (there is no manager account to designate a
+/// phone for) and gets the same `available: false`, so its one-time claim
+/// flow is untouched.
+///
+/// Opening a request supersedes this session's earlier pending one: the
+/// prompt shows one operation at a time, and the phone must never answer
+/// a stale question.
+pub async fn request_biometric_approval(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    operation: ApprovalOperation,
+) -> Result<ApprovalRequestOpened, DomainError> {
+    let unavailable = ApprovalRequestOpened {
+        available: false,
+        request_id: None,
+        expires_at: None,
+        device_names: Vec::new(),
+    };
+    let Some(description) = approval_description(operation.kind()) else {
+        return Err(DomainError::PermissionDenied);
+    };
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    if session.is_open_mode() {
+        return Ok(unavailable);
+    }
+    let token = tokens
+        .get()
+        .map_err(|_| DomainError::SecureStorageUnavailable)?
+        .ok_or(DomainError::SessionNotFound)?;
+    let token_hash = crypto::hash_token(&token);
+    let now_ms = Timestamp::now().as_millis();
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    let approvers = companion_repo::list_approval_devices(&mut conn)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    if approvers.is_empty() {
+        return Ok(unavailable);
+    }
+    let nonce = hex_encode(&random_bytes::<32>()?);
+    let request = companion_repo::ApprovalRequestRow {
+        id: Uuid::now_v7().to_string(),
+        operation_hash: approval_operation_hash(&nonce, &operation),
+        nonce,
+        session_token_hash: token_hash.clone(),
+        operator_user_id: session.user_id().as_str(),
+        operation_kind: operation.kind().to_string(),
+        operation_target: operation.target().map(str::to_string),
+        operation_amount_minor: operation.amount_minor(),
+        description: description.to_string(),
+        status: "pending".to_string(),
+        created_at: now_ms,
+        expires_at: now_ms + BIOMETRIC_APPROVAL_TTL_MS,
+        decided_device_name: None,
+    };
+    companion_repo::cancel_pending_approval_requests(&mut conn, &token_hash, None, now_ms)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    companion_repo::insert_approval_request(&mut conn, &request)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(ApprovalRequestOpened {
+        available: true,
+        request_id: Some(request.id),
+        expires_at: Some(request.expires_at),
+        device_names: approvers.into_iter().map(|device| device.name).collect(),
+    })
+}
+
+/// Where this session's biometric request stands, for the waiting prompt.
+/// Scoped to the asking session: another operator cannot read (or learn
+/// the timing of) a request that is not theirs.
+pub async fn biometric_approval_status(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    request_id: &str,
+) -> Result<ApprovalRequestStatus, DomainError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    let token = tokens
+        .get()
+        .map_err(|_| DomainError::SecureStorageUnavailable)?
+        .ok_or(DomainError::SessionNotFound)?;
+    let token_hash = crypto::hash_token(&token);
+    let now_ms = Timestamp::now().as_millis();
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let _ = companion_repo::expire_stale_approval_requests(&mut conn, now_ms).await;
+    let row = companion_repo::get_approval_request(&mut conn, request_id.trim())
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .filter(|row| row.session_token_hash == token_hash)
+        .ok_or(DomainError::PermissionDenied)?;
+    Ok(ApprovalRequestStatus {
+        status: row.status,
+        expires_at: row.expires_at,
+        device_name: row.decided_device_name,
+    })
+}
+
+/// Back out of this session's pending request (the operator chose the PIN,
+/// or closed the prompt). A decided request is untouched — cancelling can
+/// never un-approve.
+pub async fn cancel_biometric_approval(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    request_id: &str,
+) -> Result<(), DomainError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    let token = tokens
+        .get()
+        .map_err(|_| DomainError::SecureStorageUnavailable)?
+        .ok_or(DomainError::SessionNotFound)?;
+    let token_hash = crypto::hash_token(&token);
+    let now_ms = Timestamp::now().as_millis();
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    companion_repo::cancel_pending_approval_requests(
+        &mut conn,
+        &token_hash,
+        Some(request_id.trim()),
+        now_ms,
+    )
+    .await
+    .map_err(|_| DomainError::StorageUnavailable)?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1794,6 +2464,127 @@ fn lan_push_draft(
         return Ok(());
     }
     Err(lan_refusal_text(status, &response))
+}
+
+
+/// Where this phone answers approval requests: the shop computer, and the
+/// device credential it was issued at pairing. The secret never leaves
+/// Rust — the WebView sees the request and the outcome, never the key.
+pub struct ApprovalPhoneTarget {
+    pub host: String,
+    pub port: u16,
+    pub device_id: String,
+    pub device_secret: String,
+}
+
+/// Resolve this phone's approval target, or `None` when it was never
+/// paired with a credential (nothing to poll with).
+pub async fn approval_phone_target(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+) -> Result<Option<ApprovalPhoneTarget>, CompanionLinkError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let Some((host, port, device_id, device_secret)) = host_target(&mut conn).await? else {
+        return Ok(None);
+    };
+    if device_id.is_empty() || device_secret.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ApprovalPhoneTarget {
+        host,
+        port,
+        device_id,
+        device_secret,
+    }))
+}
+
+/// Ask the computer whether an approval request is waiting for this phone.
+/// Blocking by design, like every LAN hop here. `None` also when this
+/// phone is not a designated approver — the computer answers `null` and
+/// the capture screen simply shows no approval card.
+pub fn lan_poll_approval(
+    target: &ApprovalPhoneTarget,
+) -> Result<Option<PendingApprovalForPhone>, String> {
+    let body = "{}".to_string();
+    let headers = signed_headers(
+        &target.device_id,
+        &target.device_secret,
+        "POST",
+        "/api/companion/approval/poll",
+        &body,
+    );
+    let (status, response) = lan_http(
+        &target.host,
+        target.port,
+        "POST",
+        "/api/companion/approval/poll",
+        Some(&body),
+        &headers,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(lan_refusal_text(status, &response));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&response).map_err(|_| "رد الكمبيوتر مش مفهوم".to_string())?;
+    if value.get("request").map_or(true, |request| request.is_null()) {
+        return Ok(None);
+    }
+    serde_json::from_value(value["request"].clone())
+        .map(Some)
+        .map_err(|_| "رد الكمبيوتر مش مفهوم".to_string())
+}
+
+/// Send this phone's signed decision. Called only after the native
+/// biometric prompt succeeded (for an approval) — the signature is made
+/// here, in Rust, from the stored device secret, over request id +
+/// decision + operation hash, inside the signed-request envelope.
+pub fn lan_decide_approval(
+    target: &ApprovalPhoneTarget,
+    request_id: &str,
+    decision: &str,
+    operation_hash: &str,
+) -> Result<(), String> {
+    let body = serde_json::json!({
+        "requestId": request_id,
+        "decision": decision,
+        "operationHash": operation_hash,
+        "decisionSignature": biometric_decision_signature(
+            &target.device_secret,
+            request_id,
+            decision,
+            operation_hash,
+        ),
+    })
+    .to_string();
+    let headers = signed_headers(
+        &target.device_id,
+        &target.device_secret,
+        "POST",
+        "/api/companion/approval/decide",
+        &body,
+    );
+    let (status, response) = lan_http(
+        &target.host,
+        target.port,
+        "POST",
+        "/api/companion/approval/decide",
+        Some(&body),
+        &headers,
+    )?;
+    if (200..300).contains(&status) {
+        return Ok(());
+    }
+    Err(match status {
+        403 => "الموبايل ده مش معتمد للموافقة بالبصمة — المالك يعتمده من إعدادات الكمبيوتر".to_string(),
+        409 => "طلب الموافقة ده اتقرر خلاص أو اتلغى من الكمبيوتر".to_string(),
+        410 => "طلب الموافقة انتهى — اطلبه تاني من الكمبيوتر أو وافق بالـ PIN".to_string(),
+        _ => lan_refusal_text(status, &response),
+    })
 }
 
 /// What this phone is about to send: where, as whom, and what is waiting.

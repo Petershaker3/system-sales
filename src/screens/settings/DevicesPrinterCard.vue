@@ -6,6 +6,7 @@ import { computed, onMounted, ref } from 'vue';
 import {
   companionOverview,
   pairCompanionDevice,
+  setCompanionDeviceApprover,
   setCompanionRemote,
   unpairCompanionDevice,
   type CompanionStatus,
@@ -79,6 +80,21 @@ async function onPairNewDevice(): Promise<void> {
     toast(`اتسجّل «${name}» — الربط الفعلي بمسح باركود الربط من الموبايل`, 'ok');
   } catch (err) {
     toast(describeError(err), 'err');
+  }
+}
+
+async function onToggleApprover(id: string, name: string, enabled: boolean): Promise<void> {
+  try {
+    companion.value = await setCompanionDeviceApprover(id, enabled);
+    toast(
+      enabled
+        ? `«${name}» بقى يقدر يوافق بالبصمة أو الوش على العمليات الحساسة`
+        : `«${name}» ما بقاش يوافق بالبصمة — الـ PIN على الكمبيوتر زي ما هو`,
+      'ok',
+    );
+  } catch (err) {
+    toast(describeError(err), 'err');
+    await loadCompanion();
   }
 }
 
@@ -225,12 +241,31 @@ onMounted(() => {
         <span class="t-ico"><Icon name="smartphone" /></span>
         <div class="t">
           <b>{{ dev.name }}</b>
-          <small><bdi dir="rtl">{{ dev.model }}</bdi>، على شبكة المحل</small>
+          <small>
+            <bdi dir="rtl">{{ dev.model }}</bdi>، على شبكة المحل
+            <template v-if="dev.approvalEnabled">
+              — يوافق بالبصمة<template v-if="dev.approverName"> عن {{ dev.approverName }}</template>
+            </template>
+            <template v-else-if="!dev.hasCredential"> — لسه ما مسحش باركود الربط</template>
+          </small>
         </div>
         <span class="tag" :class="dev.online ? 'ok' : ''" data-paired-device-tag>
           <span v-if="dev.online" class="dot"></span>
           {{ deviceLinkLabel(dev, linkNow, num) }}
         </span>
+        <label
+          class="switch"
+          :aria-label="`يوافق بالبصمة: ${dev.name}`"
+          data-device-approver-toggle
+        >
+          <input
+            type="checkbox"
+            :checked="dev.approvalEnabled"
+            :disabled="!dev.hasCredential"
+            @change="onToggleApprover(dev.id, dev.name, !dev.approvalEnabled)"
+          />
+          <span />
+        </label>
         <button
           type="button"
           class="btn sm ghost danger"
@@ -241,6 +276,13 @@ onMounted(() => {
         </button>
       </div>
 
+      <p class="muted" data-approver-note style="padding: 8px 0 0">
+        مفتاح «يوافق بالبصمة» جنب كل موبايل: الموبايل المعتمد بس هو اللي توصله
+        طلبات الموافقة على العمليات الحساسة، ويوافق ببصمته أو وشه بدل ما
+        المالك يكتب الـ <bdi dir="auto">PIN</bdi> قدام حد. الـ
+        <bdi dir="auto">PIN</bdi> على الكمبيوتر شغال دايمًا كبديل، والموبايل
+        اللي ما مسحش باركود الربط ما يقدرش يبقى معتمد.
+      </p>
       <div
         v-if="(companion?.pairedDevices ?? []).length === 0"
         class="muted"

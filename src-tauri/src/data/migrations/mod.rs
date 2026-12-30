@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 69;
+pub const CURRENT_SCHEMA_VERSION: i64 = 70;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -332,3 +332,8 @@ pub const APPROVAL_OPERATION_BINDING: &str =
 /// so wallet balances stop scanning history through the attribution view.
 pub const EFFECTIVE_WALLET_MATERIALIZED: &str =
     include_str!("0069_effective_wallet_materialized.sql");
+
+/// `0070`: biometric owner approval — designated approver devices, the
+/// one-time approval-request rows, and the approval method/handset on the
+/// session. Additive only; existing devices read back unable to approve.
+pub const BIOMETRIC_APPROVAL: &str = include_str!("0070_biometric_approval.sql");

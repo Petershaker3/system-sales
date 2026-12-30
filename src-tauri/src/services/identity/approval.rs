@@ -181,6 +181,7 @@ pub async fn approve_with_owner_pin(
                 "operation_kind": operation.kind(),
                 "operation_target": operation.target(),
                 "operation_amount_minor": operation.amount_minor(),
+                "method": "pin",
             })
             .to_string(),
         ),

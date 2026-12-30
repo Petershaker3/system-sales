@@ -24,18 +24,18 @@ type Ctx<'a> = State<'a, IdentityContext>;
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CompanionCommandError {
-    pub code: &'static str,
+    pub code: String,
 }
 
 impl From<DomainError> for CompanionCommandError {
     fn from(error: DomainError) -> Self {
-        Self { code: error.code() }
+        Self { code: error.code().to_string() }
     }
 }
 
 impl From<CompanionLinkError> for CompanionCommandError {
     fn from(error: CompanionLinkError) -> Self {
-        Self { code: error.code() }
+        Self { code: error.code().to_string() }
     }
 }
 
@@ -66,7 +66,7 @@ fn resolve_data_dir(app: &AppHandle) -> Result<std::path::PathBuf, CompanionComm
     app.path()
         .app_local_data_dir()
         .map_err(|_| CompanionCommandError {
-            code: DomainError::StorageUnavailable.code(),
+            code: DomainError::StorageUnavailable.code().to_string(),
         })
 }
 
@@ -147,7 +147,7 @@ pub async fn companion_connect_host(
     })
     .await
     .map_err(|_| CompanionCommandError {
-        code: DomainError::StorageUnavailable.code(),
+        code: DomainError::StorageUnavailable.code().to_string(),
     })?;
     // The device secret the pairing issued is stored on this phone only;
     // the shared code that opened the exchange is stored nowhere (`0067`).
@@ -179,7 +179,7 @@ pub async fn companion_probe_host(
     let probe = tauri::async_runtime::spawn_blocking(move || use_cases::lan_probe(&host, port))
         .await
         .map_err(|_| CompanionCommandError {
-            code: DomainError::StorageUnavailable.code(),
+            code: DomainError::StorageUnavailable.code().to_string(),
         })?;
     Ok(probe)
 }
@@ -210,7 +210,7 @@ pub async fn companion_push_captures(
     let results = tauri::async_runtime::spawn_blocking(move || use_cases::push_pending(pending))
         .await
         .map_err(|_| CompanionCommandError {
-            code: DomainError::StorageUnavailable.code(),
+            code: DomainError::StorageUnavailable.code().to_string(),
         })?;
     let failed = results.iter().filter(|(_, done)| done.is_err()).count();
     // No count is quoted here: a Rust string that reaches a shop window carries no
@@ -274,4 +274,102 @@ pub async fn companion_rotate_pair_code(
     ctx: Ctx<'_>,
 ) -> Result<CompanionStatus, CompanionCommandError> {
     Ok(use_cases::rotate_pair_code(&ctx.pool, ctx.tokens.as_ref()).await?)
+}
+
+/// Mark (or unmark) a paired handset as a biometric approver (`0070`).
+/// Manager account required in Rust; the settings switch only asks.
+#[tauri::command]
+pub async fn set_companion_device_approver(
+    ctx: Ctx<'_>,
+    device_id: String,
+    enabled: bool,
+) -> Result<CompanionStatus, CompanionCommandError> {
+    Ok(use_cases::set_device_approver(&ctx.pool, ctx.tokens.as_ref(), &device_id, enabled).await?)
+}
+
+/// Open a biometric approval request for one sensitive operation (`0070`).
+/// `available: false` means no designated approver phone: the PIN prompt
+/// stands alone and nothing here is an error.
+#[tauri::command]
+pub async fn request_biometric_approval(
+    ctx: Ctx<'_>,
+    operation: super::identity::ApprovalOperationDto,
+) -> Result<crate::domain::companion::ApprovalRequestOpened, CompanionCommandError> {
+    Ok(use_cases::request_biometric_approval(
+        &ctx.pool,
+        ctx.tokens.as_ref(),
+        crate::domain::identity::ApprovalOperation::from_parts(
+            operation.kind,
+            operation.target,
+            operation.amount_minor,
+        ),
+    )
+    .await?)
+}
+
+/// Where this session's biometric request stands (the waiting prompt polls).
+#[tauri::command]
+pub async fn biometric_approval_status(
+    ctx: Ctx<'_>,
+    request_id: String,
+) -> Result<crate::domain::companion::ApprovalRequestStatus, CompanionCommandError> {
+    Ok(use_cases::biometric_approval_status(&ctx.pool, ctx.tokens.as_ref(), &request_id).await?)
+}
+
+/// Back out of this session's pending biometric request (PIN chosen instead).
+#[tauri::command]
+pub async fn cancel_biometric_approval(
+    ctx: Ctx<'_>,
+    request_id: String,
+) -> Result<(), CompanionCommandError> {
+    Ok(use_cases::cancel_biometric_approval(&ctx.pool, ctx.tokens.as_ref(), &request_id).await?)
+}
+
+/// The handset side: is an approval request waiting for this phone?
+/// `null` when none is, or when this phone is not a designated approver.
+#[tauri::command]
+pub async fn companion_poll_biometric_approval(
+    ctx: Ctx<'_>,
+) -> Result<Option<crate::domain::companion::PendingApprovalForPhone>, CompanionCommandError> {
+    let Some(target) =
+        use_cases::approval_phone_target(&ctx.pool, ctx.tokens.as_ref()).await?
+    else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || use_cases::lan_poll_approval(&target))
+        .await
+        .map_err(|_| CompanionCommandError {
+            code: DomainError::StorageUnavailable.code().to_string(),
+        })?
+        // The refusal text is Arabic for the phone's screen (the same
+        // precedent as the link result's `detail`); it rides in `code`
+        // and the frontend shows it as-is for this command.
+        .map_err(|detail| CompanionCommandError { code: detail })
+}
+
+/// The handset side: send the signed decision. The frontend calls this
+/// only after the native biometric prompt succeeded (approval) — the
+/// signature itself is made in Rust from the stored device secret.
+#[tauri::command]
+pub async fn companion_decide_biometric_approval(
+    ctx: Ctx<'_>,
+    request_id: String,
+    decision: String,
+    operation_hash: String,
+) -> Result<(), CompanionCommandError> {
+    let Some(target) =
+        use_cases::approval_phone_target(&ctx.pool, ctx.tokens.as_ref()).await?
+    else {
+        return Err(CompanionCommandError {
+            code: DomainError::PermissionDenied.code().to_string(),
+        });
+    };
+    tauri::async_runtime::spawn_blocking(move || {
+        use_cases::lan_decide_approval(&target, &request_id, &decision, &operation_hash)
+    })
+    .await
+    .map_err(|_| CompanionCommandError {
+        code: DomainError::StorageUnavailable.code().to_string(),
+    })?
+    .map_err(|detail| CompanionCommandError { code: detail })
 }

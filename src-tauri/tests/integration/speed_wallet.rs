@@ -347,10 +347,10 @@ async fn migration_0069_upgrades_schema_68_with_zero_difference_including_null()
         assert_eq!(old_buckets(&pool).await, before, "round {round} old read");
         let version: i64 = sqlx::query_scalar("SELECT MAX(version) FROM _sqlx_migrations")
             .fetch_one(&pool).await.expect("version");
-        assert_eq!(version, 69);
+        assert_eq!(version, 70);
         let ledger_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM _sqlx_migrations")
             .fetch_one(&pool).await.expect("ledger rows");
-        assert_eq!(ledger_rows, 69, "rerun must not re-apply");
+        assert_eq!(ledger_rows, 70, "rerun must not re-apply");
         assert_eq!(effective(&pool, "p2").await.as_deref(), Some("w2"));
         assert_eq!(effective(&pool, "p3").await, None);
         pool.close().await;

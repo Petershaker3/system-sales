@@ -1,0 +1,8 @@
+"$schema" = "schemas/schema.json"
+
+[default]
+description = """
+Lets the app ask Android for a fingerprint/face check before it signs an
+owner-approval decision. Biometric only; the PIN on the PC is the fallback.
+"""
+permissions = ["allow-authenticate"]

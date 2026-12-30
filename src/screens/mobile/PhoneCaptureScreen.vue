@@ -14,13 +14,17 @@ import { computed, onMounted, onUnmounted, ref } from 'vue';
 import {
   companionClearOutbox,
   companionConnectHost,
+  companionDecideBiometricApproval,
   companionOverview,
+  companionPollBiometricApproval,
   companionProbeHost,
   companionPushCaptures,
   companionSaveCapture,
   type CompanionIntakeDraft,
   type CompanionStatus,
+  type PendingApprovalForPhone,
 } from '../../api/companion';
+import { authenticateBiometric } from '../../api/biometric';
 import { describeError } from '../../api/errors';
 import type { Session } from '../../api/identity';
 import { posCatalog, type PosProduct } from '../../api/pos';
@@ -205,6 +209,90 @@ const expenseDraftError = computed<string | null>(() =>
 const expenseProblem = computed<string | null>(() =>
   expenseTouched.value ? expenseDraftError.value : null,
 );
+
+// --- biometric owner approval (`0070`) --------------------------------------
+// Only a handset the owner marked as an approver is ever shown a request:
+// the computer answers `null` to every other phone, seller's included.
+// Approving runs the native fingerprint/face prompt first; the signed
+// decision is then made in Rust from the device secret. Rejecting needs
+// no biometric — it is the safe direction, and the PIN on the PC remains.
+const demo = import.meta.env.VITE_DEMO === '1';
+const pendingApproval = ref<PendingApprovalForPhone | null>(null);
+const approvalBusy = ref(false);
+const approvalSecondsLeft = computed(() =>
+  pendingApproval.value === null
+    ? 0
+    : Math.max(0, Math.ceil((pendingApproval.value.expiresAt - nowMs.value) / 1000)),
+);
+
+async function pollApproval(): Promise<void> {
+  if (approvalBusy.value) return;
+  try {
+    pendingApproval.value = await companionPollBiometricApproval();
+  } catch {
+    // Computer unreachable: no card, no noise — capture keeps working.
+    pendingApproval.value = null;
+  }
+}
+
+async function approveWithBiometric(): Promise<void> {
+  const request = pendingApproval.value;
+  if (request === null || approvalBusy.value) return;
+  approvalBusy.value = true;
+  try {
+    const outcome = await authenticateBiometric({
+      title: request.description,
+      subtitle:
+        request.amountMinor === null
+          ? 'وافق ببصمتك أو وشك عشان العملية تكمل على الكمبيوتر'
+          : `المبلغ ${money(request.amountMinor)} — وافق ببصمتك أو وشك`,
+    });
+    if (outcome === 'cancelled') {
+      toast('اتلغت الموافقة — الطلب لسه مستني، أو وافق بالـ PIN على الكمبيوتر', 'info');
+      return;
+    }
+    if (outcome === 'unavailable') {
+      toast('الموبايل ده ما فيهوش بصمة أو وش متسجل — وافق بالـ PIN على الكمبيوتر', 'err');
+      return;
+    }
+    if (outcome !== 'authenticated') {
+      toast('البصمة ما اتعرفتش — جرّب تاني أو وافق بالـ PIN على الكمبيوتر', 'err');
+      return;
+    }
+    await companionDecideBiometricApproval({
+      requestId: request.requestId,
+      decision: 'approved',
+      operationHash: request.operationHash,
+    });
+    pendingApproval.value = null;
+    toast('اتسجلت موافقتك — العملية هتكمل على الكمبيوتر', 'ok');
+  } catch (error) {
+    toast(describeError(error), 'err');
+    void pollApproval();
+  } finally {
+    approvalBusy.value = false;
+  }
+}
+
+async function rejectApproval(): Promise<void> {
+  const request = pendingApproval.value;
+  if (request === null || approvalBusy.value) return;
+  approvalBusy.value = true;
+  try {
+    await companionDecideBiometricApproval({
+      requestId: request.requestId,
+      decision: 'rejected',
+      operationHash: request.operationHash,
+    });
+    pendingApproval.value = null;
+    toast('اترفض الطلب — العملية ما اتنفذتش', 'info');
+  } catch (error) {
+    toast(describeError(error), 'err');
+    void pollApproval();
+  } finally {
+    approvalBusy.value = false;
+  }
+}
 
 async function loadAll(): Promise<void> {
   companion.value = await companionOverview().catch(() => null);
@@ -480,12 +568,14 @@ async function clearDelivered(): Promise<void> {
 
 onMounted(() => {
   void loadAll().then(() => tryoutLink());
+  void pollApproval();
   ticker = setInterval(() => {
     nowMs.value = Date.now();
     void companionOverview()
       .then((status) => (companion.value = status))
       .catch(() => undefined);
-  }, 4_000);
+    void pollApproval();
+  }, 2_500);
 });
 
 onUnmounted(() => {
@@ -552,6 +642,56 @@ async function tryoutLink(): Promise<void> {
     <p v-if="linkLine.detail !== ''" class="muted" data-capture-link-detail>
       {{ linkLine.detail }}
     </p>
+
+    <!-- Owner approval by fingerprint/face (`0070`): shown only on a
+         handset the owner marked as an approver. Exactly what is being
+         approved, and its amount, before any finger touches the sensor. -->
+    <section
+      v-if="pendingApproval !== null"
+      class="card approval-card"
+      data-biometric-approval-card
+      aria-live="polite"
+    >
+      <div class="card-h">
+        <h3><Icon name="fingerprint" /> موافقة المالك مطلوبة</h3>
+        <span v-if="demo" class="tag warn">تجربة</span>
+        <span class="tag" data-biometric-approval-countdown>
+          فاضل {{ num(approvalSecondsLeft) }} ثانية
+        </span>
+      </div>
+      <p class="approval-what" data-biometric-approval-what>{{ pendingApproval.description }}</p>
+      <p
+        v-if="pendingApproval.amountMinor !== null"
+        class="approval-amount"
+        data-biometric-approval-amount
+      >
+        {{ money(pendingApproval.amountMinor) }}
+      </p>
+      <p class="muted">
+        العملية دي مستنية على الكمبيوتر. وافق ببصمتك أو وشك، أو ارفض —
+        والـ <bdi dir="auto">PIN</bdi> على الكمبيوتر بديل شغال دايمًا.
+      </p>
+      <div class="approval-actions">
+        <button
+          type="button"
+          class="btn primary"
+          :disabled="approvalBusy"
+          data-biometric-approve
+          @click="approveWithBiometric"
+        >
+          <Icon name="fingerprint" /> وافق بالبصمة
+        </button>
+        <button
+          type="button"
+          class="btn ghost danger"
+          :disabled="approvalBusy"
+          data-biometric-reject
+          @click="rejectApproval"
+        >
+          ارفض
+        </button>
+      </div>
+    </section>
 
     <section class="card" data-capture-link>
       <div class="card-h">
@@ -1029,4 +1169,9 @@ async function tryoutLink(): Promise<void> {
 .status[data-tone='err'] .dot {
   background: #be123c;
 }
+.approval-card { border-color: var(--accent-text, var(--border-strong)); }
+.approval-what { font-size: 1.15rem; font-weight: 700; margin: 4px 0 0; }
+.approval-amount { font-size: 1.6rem; font-weight: 800; margin: 2px 0 6px; }
+.approval-actions { display: flex; gap: 10px; margin-top: 12px; }
+.approval-actions .btn { flex: 1; min-height: 48px; justify-content: center; }
 </style>

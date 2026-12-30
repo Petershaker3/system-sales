@@ -23,6 +23,10 @@ tauri = { version = "=2.12.0", features = [] }
 # Native file/folder pickers for backup save/restore (owner chooses the
 # place in the OS explorer). Pinned exactly like every dependency.
 tauri-plugin-dialog = "=2.8.4"
+# In-repo plugin: native Android BiometricPrompt for owner approval
+# (`0070`, `ADR-062`). Local path, no new registry dependency; its only
+# Android library is androidx.biometric, declared in its build.gradle.kts.
+tauri-plugin-biometric-approval = { path = "plugins/biometric-approval" }
 
 # Persistence lives under src-tauri/src/data/repositories/ and is the ONLY
 # place SQLx may appear. src-tauri/src/domain/ must not depend on it.

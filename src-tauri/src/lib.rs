@@ -37,6 +37,7 @@ const DB_FILENAME: &str = "shop.db";
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_biometric_approval::init())
         // The camera is how a barcode and an IMEI are read (`ADR-043`). A WebView
         // refuses `getUserMedia` unless the host answers its permission request:
         // on Android the answer is JNI to `WebChromeClient.onPermissionRequest`,
@@ -240,6 +241,12 @@ pub fn run() {
             commands::companion::companion_accept_intake,
             commands::companion::companion_reject_intake,
             commands::companion::companion_rotate_pair_code,
+            commands::companion::set_companion_device_approver,
+            commands::companion::request_biometric_approval,
+            commands::companion::biometric_approval_status,
+            commands::companion::cancel_biometric_approval,
+            commands::companion::companion_poll_biometric_approval,
+            commands::companion::companion_decide_biometric_approval,
         ])
         .setup(move |app| {
             // Fail closed, and loudly. If the OS credential store cannot be
