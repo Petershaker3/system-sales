@@ -334,3 +334,27 @@ describe('the link reports the wire (ADR-042)', () => {
     assert.match(barcodeScannerLabel(false), /^\D+$/, 'an excuse needs no numbers');
   });
 });
+
+it('invoice confirmation wording only after PC accepted with stock-after', async () => {
+  const { invoiceConfirmationLabel } = await import('./companion.ts');
+  assert.match(invoiceConfirmationLabel('pending', null), /لسه ما اتسجلش/);
+  assert.match(invoiceConfirmationLabel('accepted', null), /تأكيد المخزن ما وصلش/);
+  assert.match(invoiceConfirmationLabel('pending', null, 'confirmation_failed'), /ما تعتبرهاش اتسجلت/);
+  assert.match(invoiceConfirmationLabel('rejected', null), /ما اتسجلش حاجة/);
+  const label = invoiceConfirmationLabel('accepted', {
+    purchaseInvoiceId: 'inv-1',
+    lines: [{ name: 'جراب', quantity: 12, stockAfter: 20 }],
+  });
+  assert.match(label, /اتسجل في المخزن — فاتورة شراء inv-1/);
+  assert.match(label, /المخزن دلوقتي 20/);
+});
+
+it('invoice draft lines for PC owner review drop the phone reviewed claim', async () => {
+  const { invoiceDraftLines } = await import('./companion.ts');
+  assert.deepEqual(
+    invoiceDraftLines(JSON.stringify([{ name: 'جراب', quantity: 2, unitCostMinor: 4500, reviewed: true }])),
+    [{ name: 'جراب', quantity: 2, unitCostMinor: 4500 }],
+  );
+  assert.deepEqual(invoiceDraftLines('not json'), []);
+  assert.deepEqual(invoiceDraftLines(JSON.stringify([{ name: 'جراب' }])), []);
+});

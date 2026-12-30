@@ -1,0 +1,172 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+
+import { matchOcrLines, ocrReviewProblem, parseInvoiceOcrText, patchOcrLine } from './invoice-ocr.ts';
+
+const SAMPLE = `فاتورة شراء رقم ٤٥١
+جراب سيليكون 10 × 45
+كابل USB-C ٢٠ ٣٥٫٥٠ ٧١٠
+Charger 25W 5 180.00 900
+6221234567890 سماعة بلوتوث 3 250
+الإجمالي ٢٨٦٠`;
+
+test('parses Arabic and English lines, Arabic-Indic digits normalized', () => {
+  const lines = parseInvoiceOcrText(SAMPLE);
+  assert.equal(lines.length, 4);
+  assert.deepEqual(
+    lines.map((l) => [l.name, l.quantity, l.unitCostMinor]),
+    [
+      ['جراب سيليكون', 10, 4500],
+      ['كابل USB-C', 20, 3550],
+      ['Charger 25W', 5, 18000],
+      ['سماعة بلوتوث', 3, 25000],
+    ],
+  );
+  assert.equal(lines[3]!.barcode, '6221234567890');
+});
+
+test('a disagreeing line total is low confidence and blocks until reviewed', () => {
+  const lines = parseInvoiceOcrText('جراب 10 45 999');
+  assert.equal(lines[0]!.confidence < 0.75, true);
+  assert.match(ocrReviewProblem(lines), /راجع السطور/);
+  assert.equal(ocrReviewProblem([{ ...lines[0]!, reviewed: true }]), '');
+});
+
+test('catalog match by barcode then exact name; unmatched stays new', () => {
+  const lines = matchOcrLines(parseInvoiceOcrText(SAMPLE), [
+    { id: 'p1', name: 'سماعة مختلفة', barcode: '6221234567890' },
+    { id: 'p2', name: 'جراب سيليكون', barcode: null },
+  ]);
+  assert.equal(lines[3]!.matchedProductId, 'p1');
+  assert.equal(lines[0]!.matchedProductId, 'p2');
+  assert.equal(lines[1]!.matchedProductId, null);
+});
+
+test('mixed invoice: Arabic names, English models, both digit sets together', () => {
+  const lines = parseInvoiceOcrText([
+    'جراب Samsung A55 شفاف ١٢ 60 720',
+    'شاحن Anker 25W سريع 8 ٢٤٠٫٥٠ 1924',
+    'سماعة AirPods Pro ٢ ٣ 1450 ٤٣٥٠',
+    'كابل iPhone USB-C مضفر 15 ٩٥',
+  ].join('\n'));
+  assert.deepEqual(
+    lines.map((l) => [l.name, l.quantity, l.unitCostMinor]),
+    [
+      ['جراب Samsung A55 شفاف', 12, 6000],
+      ['شاحن Anker 25W سريع', 8, 24050],
+      ['سماعة AirPods Pro 2', 3, 145000],
+      ['كابل iPhone USB-C مضفر', 15, 9500],
+    ],
+  );
+  assert.equal(lines.every((l) => l.confidence >= 0.75), true);
+});
+
+test('garbage and totals produce no lines', () => {
+  assert.equal(parseInvoiceOcrText('الإجمالي 500\n---\nشكرا').length, 0);
+  assert.match(ocrReviewProblem([]), /مفيش سطور/);
+});
+
+test('catalog match never raises confidence or reviews a low-confidence line', () => {
+  const parsed = parseInvoiceOcrText('جراب سيليكون 10 45 999');
+  assert.equal(parsed[0]!.confidence < 0.75, true);
+  assert.equal(parsed[0]!.reviewed, false);
+  const matched = matchOcrLines(parsed, [{ id: 'p2', name: 'جراب سيليكون', barcode: null }]);
+  assert.equal(matched[0]!.matchedProductId, 'p2');
+  assert.equal(matched[0]!.confidence, parsed[0]!.confidence);
+  assert.equal(matched[0]!.reviewed, false);
+  assert.match(ocrReviewProblem(matched), /راجع السطور/);
+});
+
+test('editing a reviewed OCR line resets reviewed until owner reviews again', () => {
+  const lines = parseInvoiceOcrText('جراب 10 45 999');
+  const reviewed = patchOcrLine(lines, lines[0]!.key, { reviewed: true });
+  assert.equal(ocrReviewProblem(reviewed), '');
+  const edited = patchOcrLine(reviewed, lines[0]!.key, { quantity: 11 });
+  assert.equal(edited[0]!.reviewed, false);
+  assert.match(ocrReviewProblem(edited), /راجع السطور/);
+  const editedWithReviewed = patchOcrLine(reviewed, lines[0]!.key, { unitCostMinor: 4600, reviewed: true });
+  assert.equal(editedWithReviewed[0]!.reviewed, false);
+});
+
+// --- Supplier RTL table layout: synthetic masked fixture, same structure ---
+import { parseInvoiceOcrDocument, parseInvoiceOcrPages } from './invoice-ocr.ts';
+
+const TABLE_PAGE_1 = `فاتورة شراء رقم ٩٨٧٦
+التاريخ: ٢٠٢٦/١٢/٣٠
+المورد: شركة تجريبية للتجارة
+العميل: محل تجريبي
+صفحة ١ من ٢
+م | اسم الصنف | وحدة عدد | الكمية | عبوة | إجمالي | السعر | القيمة
+١ | سماعة بلوتوث X100 عزل ضوضاء | قطعة | ١٠ | ١ | ١٠ | ٢٥٠,٠٠ | ٢٥٠٠,٠٠
+٢ | كابل شحن سريع Q200 مضفر | قطعة | ٢٠ | ١ | ٢٠ | ٤٥,٥٠ | ٩١٠,٠٠
+٣ | جراب حماية شفاف
+لموديل Z300 ضد الصدمات | قطعة | ٥ | ١ | ٥ | ٦٠,٠٠ | ٣٠٠,٠٠`;
+
+const TABLE_PAGE_2 = `فاتورة شراء رقم ٩٨٧٦
+المورد: شركة تجريبية للتجارة
+صفحة ٢ من ٢
+م | اسم الصنف | وحدة عدد | الكمية | عبوة | إجمالي | السعر | القيمة
+٤ | شاحن حائط سريع W400 | علبة | ٤ | ٥ | ٢٠ | ٩٠,٠٠ | ١٨٠٠,٠٠
+٥ | وصلة تحويل صغيرة T500 | قطعة | ٨ | ١ | ٨ | ٣٠,٠٠ | ٩٩٩,٠٠
+الإجمالي العام ٦٥٠٩,٠٠`;
+
+test('supplier RTL table: header, Arabic-Indic decimals, model codes, wrapped name', () => {
+  const doc = parseInvoiceOcrDocument(TABLE_PAGE_1);
+  assert.equal(doc.header.documentRef, '9876');
+  assert.equal(doc.header.purchaseDate, '2026-12-30');
+  assert.equal(doc.header.supplierName, 'شركة تجريبية للتجارة');
+  assert.equal(doc.header.customerName, 'محل تجريبي');
+  assert.equal(doc.header.page, 1);
+  assert.equal(doc.header.pageCount, 2);
+  assert.deepEqual(
+    doc.lines.map((l) => [l.rowIndex, l.name, l.quantity, l.unitCostMinor, l.lineValueMinor]),
+    [
+      [1, 'سماعة بلوتوث X100 عزل ضوضاء', 10, 25000, 250000],
+      [2, 'كابل شحن سريع Q200 مضفر', 20, 4550, 91000],
+      [3, 'جراب حماية شفاف لموديل Z300 ضد الصدمات', 5, 6000, 30000],
+    ],
+  );
+  // qty×price=value validates; wrapped name stays unreviewed for the owner.
+  assert.equal(doc.lines[0]!.confidence >= 0.75, true);
+  assert.equal(doc.lines[2]!.reviewed, false);
+  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+  // parseInvoiceOcrText dispatches to the table parser too.
+  assert.equal(parseInvoiceOcrText(TABLE_PAGE_1).length, 3);
+});
+
+test('supplier table multi-page merge: repeated headers dropped, pack math, bad value gated', () => {
+  const doc = parseInvoiceOcrPages([TABLE_PAGE_1, TABLE_PAGE_2]);
+  assert.equal(doc.lines.length, 5);
+  assert.deepEqual(doc.lines.map((l) => l.rowIndex), [1, 2, 3, 4, 5]);
+  assert.equal(doc.header.documentRef, '9876');
+  assert.equal(doc.header.headerConflict, false);
+  // Row 4: 4 packs × 5 = إجمالي 20 pieces, 20 × 90 = 1800 value.
+  assert.equal(doc.lines[3]!.quantity, 20);
+  assert.equal(doc.lines[3]!.packQuantity, 5);
+  assert.equal(doc.lines[3]!.unitCostMinor, 9000);
+  // Row 5: 8 × 30 ≠ 999 value — low confidence, blocks until reviewed.
+  assert.equal(doc.lines[4]!.confidence < 0.75, true);
+  assert.equal(doc.lines[4]!.reviewed, false);
+  // Repeating page 1 does not duplicate its rows.
+  assert.equal(parseInvoiceOcrPages([TABLE_PAGE_1, TABLE_PAGE_1]).lines.length, 3);
+  // A different invoice number on page 2 is a stated conflict.
+  const conflict = parseInvoiceOcrPages([
+    TABLE_PAGE_1,
+    TABLE_PAGE_2.replace('٩٨٧٦', '١١١١'),
+  ]);
+  assert.equal(conflict.header.headerConflict, true);
+});
+
+test('supplier table visual LTR order (value leftmost) parses the same row', () => {
+  // Visual-order OCR emits the header reversed too (value leftmost).
+  const visualHeader = `القيمة | السعر | إجمالي | عبوة | الكمية | وحدة عدد | اسم الصنف | م
+٢٥٠٠,٠٠ | ٢٥٠,٠٠ | ١٠ | ١ | ١٠ | قطعة | سماعة بلوتوث X100 عزل ضوضاء | ١`;
+  for (const text of [visualHeader]) {
+    const doc = parseInvoiceOcrDocument(text);
+    assert.equal(doc.lines.length, 1);
+    assert.equal(doc.lines[0]!.name, 'سماعة بلوتوث X100 عزل ضوضاء');
+    assert.equal(doc.lines[0]!.quantity, 10);
+    assert.equal(doc.lines[0]!.unitCostMinor, 25000);
+    assert.equal(doc.lines[0]!.lineValueMinor, 250000);
+  }
+});

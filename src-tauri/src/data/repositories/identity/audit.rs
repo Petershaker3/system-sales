@@ -132,6 +132,10 @@ pub const SUPPLIER_CREATED: &str = "supplier_created";
 /// A later payment against a purchase invoice (`0061`). Detail carries the
 /// invoice, the amount and the balance left — money that moved, attributed.
 pub const SUPPLIER_PAYMENT_RECORDED: &str = "supplier_payment_recorded";
+/// Owner reviewed a phone-sent paper-invoice draft on the PC and approved
+/// it into stock (`ADR-063`). Detail carries intake + purchase invoice;
+/// the phone's own `reviewed` claim is never the evidence.
+pub const INVOICE_OCR_OWNER_REVIEWED: &str = "invoice_ocr_owner_reviewed";
 /// A phone's descriptive metadata changed while it remained in stock. The cost
 /// and quantity are never edited by this event.
 pub const STOCK_UNIT_DETAILS_UPDATED: &str = "stock_unit_details_updated";

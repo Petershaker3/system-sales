@@ -957,3 +957,171 @@ async fn hostile_timestamps_are_refused_without_overflow() {
     .await;
     assert_eq!(response.status, 401);
 }
+
+#[tokio::test]
+async fn a_reviewed_paper_invoice_lands_in_stock_once_with_confirmation() {
+    let (pool, tokens) = signed_in_manager().await;
+    let ip = "192.168.1.60";
+    let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
+    let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", ip).await;
+    // Phone claims reviewed=true and even an owner stamp: neither is proof.
+    let lines = serde_json::json!([
+        {"name": "جراب Samsung A55 شفاف", "quantity": 12, "unitCostMinor": 6000, "reviewed": true},
+        {"name": "شاحن Anker 25W سريع", "quantity": 8, "unitCostMinor": 24050, "reviewed": true},
+    ]);
+    let draft = serde_json::json!({
+        "id": "invoice-ocr-1",
+        "kind": "invoice_ocr",
+        "deviceName": "موبايل بيتر",
+        "productName": "شركة النور",
+        "invoiceLinesJson": lines.to_string(),
+        "invoicePaidMinor": 264400,
+        "invoiceDocumentRef": "٤٤٢",
+        "invoiceNoNumber": false,
+        "invoiceReviewedBy": "forged-owner",
+        "invoiceReviewedAt": 1,
+        "photos": [],
+    });
+    // Neither number nor explicit no-number: refused. Both: refused.
+    for (id, extra) in [
+        ("invoice-ocr-nonumber-missing", serde_json::json!({})),
+        ("invoice-ocr-both", serde_json::json!({"invoiceDocumentRef": "9", "invoiceNoNumber": true})),
+    ] {
+        let mut bad = draft.clone();
+        bad["id"] = serde_json::json!(id);
+        bad["invoiceDocumentRef"] = serde_json::json!("");
+        bad["invoiceNoNumber"] = serde_json::json!(false);
+        if let (Some(obj), Some(add)) = (bad.as_object_mut(), extra.as_object()) {
+            for (k, v) in add { obj.insert(k.clone(), v.clone()); }
+        }
+        assert_eq!(
+            signed_intake(&pool, &device_id, &secret, bad.to_string(), ip,
+                &format!("ocr-{id}-nonce-pad")).await.status,
+            400, "{id} must state number or explicit no-number"
+        );
+    }
+    // Unreviewed lines queue as a draft only; stock does not move and the
+    // phone's reviewed claim is not what gates anything.
+    let unreviewed_lines = serde_json::json!([
+        {"name": "جراب", "quantity": 1, "unitCostMinor": 100, "reviewed": false},
+    ]);
+    let unreviewed = serde_json::json!({
+        "id": "invoice-ocr-unreviewed", "kind": "invoice_ocr", "deviceName": "موبايل بيتر",
+        "productName": "شركة النور",
+        "invoiceLinesJson": unreviewed_lines.to_string(), "invoicePaidMinor": 0,
+        "invoiceDocumentRef": "", "invoiceNoNumber": true, "photos": [],
+    });
+    assert_eq!(signed_intake(&pool, &device_id, &secret, unreviewed.to_string(), ip, "ocr-nonce-0000-pad").await.status, 202);
+    let queued_stock: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(quantity),0) FROM stock_levels")
+        .fetch_one(&pool).await.expect("stock sum");
+    assert_eq!(queued_stock, 0, "queued draft never touches stock");
+
+    let taken = signed_intake(&pool, &device_id, &secret, draft.to_string(), ip, "ocr-nonce-1111-pad").await;
+    assert_eq!(taken.status, 202, "{}", taken.body);
+    // Duplicate send: same draft, no second copy.
+    let resent = signed_intake(&pool, &device_id, &secret, draft.to_string(), ip, "ocr-nonce-2222-pad").await;
+    assert_eq!(resent.status, 202);
+    assert!(resent.body.contains("\"duplicate\":true"));
+
+    let data_dir = std::env::temp_dir().join(format!("mshop-ocr-{}", std::process::id()));
+    std::fs::create_dir_all(&data_dir).expect("temporary data directory");
+    let catalog = CatalogContext::new(pool.clone(), tokens.clone());
+    // Concurrent accepts land exactly once, both reporting the same invoice.
+    let (first, second) = tokio::join!(
+        companion::accept_intake(&pool, tokens.as_ref(), &catalog, &data_dir, "invoice-ocr-1"),
+        companion::accept_intake(&pool, tokens.as_ref(), &catalog, &data_dir, "invoice-ocr-1"),
+    );
+    let (_s, applied) = first.expect("first concurrent accept");
+    let (_s2, applied2) = second.expect("second concurrent accept");
+    assert!(applied.receipt_id.is_some(), "purchase invoice id confirms");
+    assert_eq!(applied.receipt_id, applied2.receipt_id);
+    assert!(applied.note.as_deref().unwrap_or("").contains("اتسجل في المخزن"));
+    // Owner-review stamp is server-side, not the phone's forged claim.
+    assert!(applied.invoice_reviewed_by.is_some());
+    assert_ne!(applied.invoice_reviewed_by.as_deref(), Some("forged-owner"));
+    assert!(applied.invoice_reviewed_at.is_some_and(|at| at > 1));
+    let audit_stamps: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM audit_events WHERE event_type = 'invoice_ocr_owner_reviewed'",
+    ).fetch_one(&pool).await.expect("audit stamps");
+    assert_eq!(audit_stamps, 1, "exactly one owner-review stamp");
+
+    // Stock exact, and re-accept does not double it.
+    let stock: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT p.name, s.quantity FROM stock_levels s JOIN products p ON p.id = s.product_id ORDER BY p.name",
+    ).fetch_all(&pool).await.expect("stock reads");
+    assert_eq!(stock.len(), 2);
+    assert_eq!(stock.iter().map(|(_, q)| q).sum::<i64>(), 20);
+    companion::accept_intake(&pool, tokens.as_ref(), &catalog, &data_dir, "invoice-ocr-1")
+        .await.expect("second accept idempotent");
+    let after: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(quantity),0) FROM stock_levels")
+        .fetch_one(&pool).await.expect("stock sum");
+    assert_eq!(after, 20, "retry never doubles stock");
+    let invoices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM purchase_invoices")
+        .fetch_one(&pool).await.expect("invoice count");
+    assert_eq!(invoices, 1);
+
+    // LAN status route: signed, own draft, confirmed from DB re-read.
+    let mut status_req = LanRequest {
+        method: "POST".to_string(),
+        path: "/api/companion/intake/status".to_string(),
+        body: serde_json::json!({"intakeId": "invoice-ocr-1"}).to_string(),
+        peer_ip: ip.to_string(),
+        device_id: device_id.clone(),
+        ..Default::default()
+    };
+    companion::sign_lan_request(&secret, &mut status_req, now_ms(), "ocr-status-nonce-pad");
+    let status_res = companion::handle_lan_request(&pool, &status_req).await;
+    assert_eq!(status_res.status, 200, "{}", status_res.body);
+    let status_json: serde_json::Value = serde_json::from_str(&status_res.body).expect("status json");
+    assert_eq!(status_json["status"], "accepted");
+    assert_eq!(status_json["confirmationState"], "confirmed");
+    assert_eq!(
+        status_json["confirmation"]["purchaseInvoiceId"],
+        serde_json::json!(applied.receipt_id.clone().unwrap())
+    );
+    assert_eq!(status_json["confirmation"]["lines"].as_array().map(|l| l.len()), Some(2));
+    assert!(status_json["confirmation"]["reviewedBy"].is_string());
+
+    // Same paper invoice, brand-new draft id, Latin digits: blocked whole.
+    let mut duplicate = draft.clone();
+    duplicate["id"] = serde_json::json!("invoice-ocr-2");
+    duplicate["invoiceDocumentRef"] = serde_json::json!("442");
+    assert_eq!(signed_intake(&pool, &device_id, &secret, duplicate.to_string(), ip, "ocr-nonce-3333-pad").await.status, 202);
+    let refused = companion::accept_intake(
+        &pool, tokens.as_ref(), &catalog, &data_dir, "invoice-ocr-2",
+    ).await.expect_err("same merchant + number must refuse");
+    assert_eq!(refused.code(), "PURCHASE_INVOICE_DUPLICATE");
+    let after_dup: i64 = sqlx::query_scalar("SELECT COALESCE(SUM(quantity),0) FROM stock_levels")
+        .fetch_one(&pool).await.expect("stock sum");
+    assert_eq!(after_dup, 20, "duplicate paper invoice never doubles stock");
+    let invoices: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM purchase_invoices")
+        .fetch_one(&pool).await.expect("invoice count");
+    assert_eq!(invoices, 1);
+    // Refused draft stays pending and explicit, not silently accepted.
+    let dup_status: String = sqlx::query_scalar(
+        "SELECT status FROM companion_intakes WHERE id = 'invoice-ocr-2'",
+    ).fetch_one(&pool).await.expect("dup status");
+    assert_eq!(dup_status, "pending");
+
+    // Confirmation failure is distinct: corrupt the stock row behind the
+    // ledger's back, then LAN status and re-accept must refuse success.
+    sqlx::query("UPDATE stock_levels SET quantity = quantity + 1")
+        .execute(&pool).await.expect("corrupt stock");
+    let mut status_req2 = LanRequest {
+        method: "POST".to_string(),
+        path: "/api/companion/intake/status".to_string(),
+        body: serde_json::json!({"intakeId": "invoice-ocr-1"}).to_string(),
+        peer_ip: ip.to_string(),
+        device_id: device_id.clone(),
+        ..Default::default()
+    };
+    companion::sign_lan_request(&secret, &mut status_req2, now_ms(), "ocr-status2-nonce-pad");
+    let status_res2 = companion::handle_lan_request(&pool, &status_req2).await;
+    let status_json2: serde_json::Value = serde_json::from_str(&status_res2.body).expect("status json");
+    assert_eq!(status_json2["confirmationState"], "confirmation_failed");
+    assert!(status_json2["confirmation"].is_null());
+    let reaccept = companion::accept_intake(
+        &pool, tokens.as_ref(), &catalog, &data_dir, "invoice-ocr-1",
+    ).await.expect_err("unverifiable stock is never a success");
+    assert_eq!(reaccept.code(), "COMPANION_INVOICE_CONFIRMATION_FAILED");
+}

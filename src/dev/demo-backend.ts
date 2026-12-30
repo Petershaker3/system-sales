@@ -1172,6 +1172,12 @@ function demoIntakeDto(d: DemoIntakeDraft) {
     photos: [...d.photos],
     note: d.note,
     deviceName: d.deviceName,
+    invoiceLinesJson: '',
+    invoicePaidMinor: 0,
+    invoiceDocumentRef: '',
+    invoiceNoNumber: false,
+    invoiceReviewedBy: null,
+    invoiceReviewedAt: null,
   };
 }
 
@@ -4811,6 +4817,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
 
     const totalMinor = lines.reduce((sum, line) => sum + line.quantity * line.unitCostMinor, 0);
     if (paidMinor !== null && paidMinor > totalMinor) fail('PURCHASE_PAID_INVALID');
+    if (
+      kind === 'supplier' && supplierId !== null && documentRef !== '' &&
+      purchaseInvoices.some((invoice) => invoice.supplierId === supplierId && invoice.documentRef === documentRef)
+    ) fail('PURCHASE_INVOICE_DUPLICATE');
     if (kind === 'opening') requireOwnerApproval(op('stock_opening_receive', null, totalMinor));
 
     const actor = requireUser();

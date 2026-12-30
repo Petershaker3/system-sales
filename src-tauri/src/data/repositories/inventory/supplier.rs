@@ -602,3 +602,47 @@ pub async fn insert_receiving_request(
     }
     Ok(())
 }
+
+
+/// Canonical supplier-invoice number for duplicate detection: trimmed,
+/// inner whitespace collapsed, Latin lower-cased, Arabic-Indic and Eastern
+/// digits folded to Latin — «٤٤٢» and «442» are the same paper invoice.
+pub fn normalize_document_ref(raw: &str) -> String {
+    raw.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .chars()
+        .map(|c| match c {
+            '\u{0660}'..='\u{0669}' => char::from_digit(c as u32 - 0x0660, 10).unwrap_or(c),
+            '\u{06f0}'..='\u{06f9}' => char::from_digit(c as u32 - 0x06f0, 10).unwrap_or(c),
+            _ => c,
+        })
+        .collect::<String>()
+        .to_lowercase()
+}
+
+/// An earlier purchase invoice from the same merchant carrying the same
+/// supplier number, if any. Compared normalized in Rust so historical
+/// spellings (Arabic digits, spacing, case) still collide.
+pub async fn find_purchase_invoice_by_supplier_ref(
+    conn: &mut SqliteConnection,
+    supplier_id: &str,
+    document_ref: &str,
+) -> Result<Option<String>, sqlx::Error> {
+    let wanted = normalize_document_ref(document_ref);
+    if wanted.is_empty() {
+        return Ok(None);
+    }
+    let rows: Vec<(String, Option<String>)> = sqlx::query_as(
+        "SELECT id, document_ref FROM purchase_invoices \
+         WHERE supplier_id = ?1 AND document_ref IS NOT NULL",
+    )
+    .bind(supplier_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    Ok(rows.into_iter().find_map(|(id, existing)| {
+        existing
+            .filter(|value| normalize_document_ref(value) == wanted)
+            .map(|_| id)
+    }))
+}

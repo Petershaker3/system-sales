@@ -51,6 +51,7 @@ import {
   deviceLinkLabel,
   filterMobileLookupProducts,
   hostLinkState,
+  invoiceDraftLines,
   resolveMobileScanToPos,
 } from './companion';
 
@@ -605,10 +606,16 @@ onUnmounted(() => {
         <Icon :name="draft.kind === 'expense' ? 'hand-coins' : 'boxes'" />
       </span>
       <div class="t">
-        <b>{{ draft.kind === 'expense' ? draft.expenseCategory : draft.productName }}</b>
+        <b>{{ draft.kind === 'expense' ? draft.expenseCategory : draft.kind === 'invoice_ocr' ? `فاتورة ورقية — ${draft.productName || 'من غير تاجر'}` : draft.productName }}</b>
         <small v-if="draft.kind === 'expense'">
           مصروف من {{ draft.deviceName }} · {{ money(draft.expenseAmountMinor) }} ·
           {{ draft.expensePaidFrom === 'drawer' ? 'من الدرج' : 'من برّه الدرج' }}
+        </small>
+        <small v-else-if="draft.kind === 'invoice_ocr'">
+          من {{ draft.deviceName }} ·
+          {{ draft.invoiceNoNumber ? 'من غير رقم فاتورة (اختيار صريح)' : `رقم فاتورة التاجر ${draft.invoiceDocumentRef}` }} ·
+          مدفوع {{ money(draft.invoicePaidMinor) }}
+          <template v-if="draft.photos.length > 0"> · {{ num(draft.photos.length) }} صورة</template>
         </small>
         <small v-else>
           من {{ draft.deviceName }} · {{ num(draft.quantity) }} قطعة ·
@@ -627,7 +634,13 @@ onUnmounted(() => {
               : draft.expenseNote
           }}
         </small>
-        <small v-else class="muted">
+        <small v-if="draft.kind === 'invoice_ocr'" class="muted">
+          راجع السطور بنفسك قبل الموافقة — علامة المراجعة من الموبايل مش دليل:
+          <template v-for="(line, index) in invoiceDraftLines(draft.invoiceLinesJson)" :key="index">
+            {{ line.name }} × {{ num(line.quantity) }} بسعر {{ money(line.unitCostMinor) }}{{ index + 1 < invoiceDraftLines(draft.invoiceLinesJson).length ? ' · ' : '' }}
+          </template>
+        </small>
+        <small v-else-if="draft.kind !== 'expense'" class="muted">
           {{
             // `null` and `''` are the same thing here: no barcode was scanned. The
             // box used to print «باركود null» because it only tested for `''`.
@@ -638,7 +651,7 @@ onUnmounted(() => {
         </small>
       </div>
       <button type="button" class="btn sm primary" data-companion-accept @click="onAcceptIntake(draft)">
-        {{ draft.kind === 'expense' ? 'سجّلها في المصاريف' : 'نزّلها في الاستلام' }}
+        {{ draft.kind === 'expense' ? 'سجّلها في المصاريف' : draft.kind === 'invoice_ocr' ? 'راجعتها — نزّلها في المخزن' : 'نزّلها في الاستلام' }}
       </button>
       <button type="button" class="btn sm ghost" data-companion-reject @click="onRejectIntake(draft)">
         ارفض

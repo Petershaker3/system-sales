@@ -47,6 +47,16 @@ import {
   type InvoiceDraft,
   type InvoiceLine,
 } from './receiving-invoice';
+import {
+  LOW_CONFIDENCE,
+  matchOcrLines,
+  ocrReviewProblem,
+  parseInvoiceOcrDocument,
+  patchOcrLine as patchOcrLineValue,
+  type OcrLine,
+} from './invoice-ocr';
+import { extractPdfText } from './pdf-text';
+import { pdfNeedsRendering, renderPdfPages } from './pdf-pages';
 import SupplierPicker from './SupplierPicker.vue';
 
 const props = defineProps<{
@@ -304,6 +314,116 @@ function addLine(): void {
   void nextTick(() =>
     document.querySelector<HTMLInputElement>('[data-wiz-search]')?.focus()
   );
+}
+
+// --- paper invoice photo (ADR-063): OCR draft, reviewed, never auto-posted --
+const ocrOpen = ref(false);
+const ocrImage = ref('');
+const ocrPageImages = ref<string[]>([]);
+const ocrText = ref('');
+const ocrLines = ref<OcrLine[]>([]);
+const ocrNoNumber = ref(false);
+const ocrSupplierName = ref('');
+
+async function onOcrImage(event: Event): Promise<void> {
+  const files = [...((event.target as HTMLInputElement).files ?? [])];
+  for (const file of files) {
+    if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
+      const text = await extractPdfText(file);
+      if (text) {
+        ocrText.value = [ocrText.value, text].filter(Boolean).join('\n\f\n');
+        readOcrText();
+      }
+      if (pdfNeedsRendering(text, ocrLines.value.length)) {
+        // Scanned PDF: render its pages to images for review/OCR instead
+        // of rejecting it. Lines are typed/reviewed beside the pages
+        // until the bundled OCR engine phase reads them.
+        try {
+          ocrPageImages.value = await renderPdfPages(file);
+          error.value = ocrPageImages.value.length > 0
+            ? 'الـPDF ده صورة ممسوحة — صفحاته اتعرضت تحت للمراجعة، اكتب أو الصق سطورها جنبها.'
+            : 'الـPDF ما اتقراش — جرّب تصوير صفحاته.';
+        } catch {
+          error.value = 'الـPDF ما اتعرضش — جرّب تصوير صفحاته أو الصق نص القراءة.';
+        }
+      }
+    } else {
+      const reader = new FileReader();
+      reader.onload = () => { ocrImage.value = String(reader.result ?? ''); };
+      reader.readAsDataURL(file);
+    }
+  }
+}
+
+function readOcrText(): void {
+  const doc = parseInvoiceOcrDocument(ocrText.value);
+  ocrLines.value = matchOcrLines(
+    doc.lines,
+    products.value.map((p) => ({ id: p.id, name: p.name, barcode: p.barcode ?? null })),
+  );
+  // Header fields fill only empty boxes; the owner still reviews them,
+  // and picks the merchant himself (a read name is not a merchant id).
+  if (doc.header.documentRef && draft.value.documentRef.trim() === '') {
+    draft.value = { ...draft.value, documentRef: doc.header.documentRef };
+    ocrNoNumber.value = false;
+  }
+  if (doc.header.purchaseDate && draft.value.purchaseDate.trim() === '') {
+    draft.value = { ...draft.value, purchaseDate: doc.header.purchaseDate };
+  }
+  ocrSupplierName.value = doc.header.supplierName ?? '';
+  error.value = doc.header.headerConflict
+    ? 'الصفحات فيها أكتر من رقم فاتورة — راجع إنها فاتورة واحدة قبل الحفظ.'
+    : ocrLines.value.length === 0
+      ? 'مفيش سطور مقروءة — راجع النص أو اكتب السطور يدويًا جنب الصورة.'
+      : '';
+}
+
+function patchOcrLine(key: string, patch: Partial<OcrLine>): void {
+  // Content edits reset reviewed inside the helper (review P1).
+  ocrLines.value = patchOcrLineValue(ocrLines.value, key, patch);
+}
+
+/** Reviewed OCR lines join this invoice; saving stays the ordinary path. */
+function acceptOcrLines(): void {
+  const problem = ocrReviewProblem(ocrLines.value);
+  if (problem !== '') { error.value = problem; return; }
+  if (draft.value.documentRef.trim() === '' && !ocrNoNumber.value) {
+    error.value = 'اكتب رقم فاتورة التاجر فوق، أو علّم «الفاتورة دي من غير رقم» بنفسك.';
+    return;
+  }
+  if (draft.value.documentRef.trim() !== '' && draft.value.supplierId === null) {
+    error.value = 'رقم الفاتورة لازم معاه التاجر، عشان نفس الفاتورة ما تتسجلش مرتين.';
+    return;
+  }
+  let lines = draft.value.lines;
+  for (const ocr of ocrLines.value) {
+    const matched = ocr.matchedProductId
+      ? products.value.find((p) => p.id === ocr.matchedProductId)
+      : undefined;
+    lines = addInvoiceLine(lines, {
+      key: `ocr-${Date.now()}-${ocr.key}`,
+      source: matched ? 'existing' : 'new-item',
+      productId: matched?.id ?? null,
+      name: matched?.name ?? ocr.name,
+      isPhone: false,
+      quantity: ocr.quantity,
+      unitCostMinor: ocr.unitCostMinor,
+      salePriceMinor: null,
+      imeis: [],
+      categoryId: null, brandId: null, model: null, deviceType: null,
+      storageGb: null, ramGb: null,
+    }).lines;
+  }
+  draft.value = {
+    ...draft.value,
+    lines,
+    note: draft.value.note || 'فاتورة ورقية مصورة — سطورها اتراجعت قبل الحفظ',
+  };
+  ocrLines.value = [];
+  ocrText.value = '';
+  ocrNoNumber.value = false;
+  error.value = '';
+  toast('سطور الفاتورة الورقية دخلت الفاتورة — راجع الإجمالي قبل الحفظ', 'info');
 }
 
 function editLine(key: string, patch: Partial<InvoiceLine>): void {
@@ -795,6 +915,65 @@ onMounted(async () => {
           </label>
         </div>
 
+        <!-- فاتورة ورقية مصورة: مسودة OCR تتراجع، ما بتتسجلش لوحدها -->
+        <div class="wiz-ocr">
+          <button type="button" class="btn soft" data-wiz-ocr-toggle @click="ocrOpen = !ocrOpen">
+            <Icon name="camera" /> فاتورة ورقية مصورة
+          </button>
+          <template v-if="ocrOpen">
+            <p class="muted">
+              صوّر الفاتورة أو ارفع صورتها، والصق نص القراءة (عربي وإنجليزي وأرقام عربي ولاتيني).
+              السطور المميزة القراءة مش متأكدة منها ولازم تراجعها قبل ما تدخل الفاتورة. خط اليد قراءته محاولة بس ودقتها أقل بكتير من المطبوع، فراجع كل سطر خط يد بنفسك.
+            </p>
+            <div class="wiz-ocr-grid">
+              <label class="field">
+                <span class="label">صورة من الكاميرا أو المعرض، أو ملف PDF</span>
+                <input type="file" accept="image/*,application/pdf" multiple data-wiz-ocr-image @change="onOcrImage" />
+                <img v-if="ocrImage" :src="ocrImage" alt="صورة الفاتورة الورقية" class="wiz-ocr-img" />
+                <img v-for="(pageImage, index) in ocrPageImages" :key="index"
+                  :src="pageImage" :alt="`صفحة الفاتورة ${index + 1}`" class="wiz-ocr-img"
+                  data-wiz-ocr-pdf-page />
+              </label>
+              <label class="field">
+                <span class="label">نص القراءة</span>
+                <textarea v-model="ocrText" rows="6" data-wiz-ocr-text
+                  placeholder="جراب Samsung A55 شفاف ١٢ 60&#10;شاحن Anker 25W سريع 8 ٢٤٠٫٥٠"></textarea>
+              </label>
+            </div>
+            <button type="button" class="btn soft" data-wiz-ocr-read @click="readOcrText">اقرأ السطور</button>
+            <label class="field">
+              <span class="label">رقم فاتورة التاجر مكتوب فوق — أو:</span>
+              <span><input type="checkbox" v-model="ocrNoNumber" data-wiz-ocr-no-number
+                :disabled="draft.documentRef.trim() !== ''" /> الفاتورة دي من غير رقم</span>
+            </label>
+            <div v-if="ocrLines.length" class="table-wrap">
+              <table class="t" data-wiz-ocr-lines>
+                <thead><tr><th>الصنف</th><th class="ta-n">الكمية</th><th class="ta-n">سعر الجملة</th><th>الحالة</th><th>راجعتها</th></tr></thead>
+                <tbody>
+                  <tr v-for="line in ocrLines" :key="line.key"
+                      :class="{ 'wiz-ocr-low': line.confidence < LOW_CONFIDENCE && !line.reviewed }">
+                    <td>
+                      <input :value="line.name" @input="patchOcrLine(line.key, { name: ($event.target as HTMLInputElement).value })" />
+                      <small v-if="line.matchedProductId" class="muted">موجود في الكتالوج</small>
+                      <small v-else class="muted">صنف جديد</small>
+                    </td>
+                    <td class="ta-n"><input type="number" min="1" :value="line.quantity"
+                      @input="patchOcrLine(line.key, { quantity: Number(($event.target as HTMLInputElement).value) })" /></td>
+                    <td class="ta-n"><input :value="moneyInputValue(line.unitCostMinor)"
+                      @input="patchOcrLine(line.key, { unitCostMinor: parseMoney(($event.target as HTMLInputElement).value) ?? line.unitCostMinor })" /></td>
+                    <td>{{ line.confidence < LOW_CONFIDENCE ? 'مش متأكد — راجعها' : 'مقروءة' }}</td>
+                    <td><input type="checkbox" :checked="line.reviewed"
+                      @change="patchOcrLine(line.key, { reviewed: ($event.target as HTMLInputElement).checked })" /></td>
+                  </tr>
+                </tbody>
+              </table>
+              <button type="button" class="btn primary" data-wiz-ocr-accept @click="acceptOcrLines">
+                ضيف السطور المراجعة للفاتورة
+              </button>
+            </div>
+          </template>
+        </div>
+
         <!-- سطور الفاتورة -->
         <div v-if="draft.lines.length === 0" class="muted wiz-empty" data-wiz-lines-empty>
           لسه مفيش سطور. ضيف أول صنف من فوق — صنف واحد بس؟ دي فاتورة من سطر واحد، عادي.
@@ -1259,7 +1438,12 @@ onMounted(async () => {
   color: var(--danger);
   font-weight: 600;
 }
+.wiz-ocr { margin: 16px 0; display: grid; gap: 10px; justify-items: start; }
+.wiz-ocr-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; width: 100%; align-items: start; }
+.wiz-ocr-img { max-width: 100%; max-height: 320px; border: 1px solid var(--border-strong); border-radius: 8px; }
+.wiz-ocr-low { background: var(--warn-soft); }
 @media (max-width: 720px) {
+  .wiz-ocr-grid { grid-template-columns: 1fr; }
   .wiz-cards {
     grid-template-columns: 1fr;
   }

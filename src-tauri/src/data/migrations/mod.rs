@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 71;
+pub const CURRENT_SCHEMA_VERSION: i64 = 72;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -343,3 +343,6 @@ pub const BIOMETRIC_APPROVAL: &str = include_str!("0070_biometric_approval.sql")
 /// strong-biometric prompt), and every `0070` designation cleared so the
 /// owner re-designates with a registered key + PIN.
 pub const BIOMETRIC_APPROVER_KEY: &str = include_str!("0071_biometric_approver_key.sql");
+
+/// `0072`: paper-invoice OCR drafts in the companion inbox (`ADR-063`).
+pub const INVOICE_OCR_INTAKE: &str = include_str!("0072_invoice_ocr_intake.sql");

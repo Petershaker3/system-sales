@@ -25,7 +25,7 @@ pub struct DeviceRow {
     /// That manager's display name, joined for the settings list.
     pub approver_name: Option<String>,
     /// Base64 SPKI DER of the handset's Keystore approver public key
-    /// (`0071`). `None` until the phone registers one; designation and
+    /// (`0072`). `None` until the phone registers one; designation and
     /// deciding both require it.
     pub approver_public_key: Option<String>,
     /// When that key was registered over the signed envelope.
@@ -344,7 +344,7 @@ pub async fn set_setting_system(
 }
 
 /// Mark (or unmark) a handset as a biometric approver for one manager
-/// (`0070`, key required since `0071`). Only a live device that holds a
+/// (`0070`, key required since `0072`). Only a live device that holds a
 /// credential **and** has registered its Keystore approver public key can
 /// be marked: both `IS NOT NULL` guards live in the statement, so neither
 /// a hand-typed label nor a keyless phone can become an approver by a
@@ -379,7 +379,7 @@ pub async fn set_device_approver(
 }
 
 /// Register (or re-register) a handset's Keystore approver public key
-/// (`0071`), from the signed LAN envelope. The same key again is
+/// (`0072`), from the signed LAN envelope. The same key again is
 /// idempotent and keeps any designation; a **different** key clears the
 /// designation in the same statement — the owner approved that handset
 /// with that key, and a new key (new enrollment, new phone internals) is
@@ -433,7 +433,7 @@ pub async fn manager_has_pin(
 
 /// Designated approver handsets that could answer right now: marked, not
 /// revoked, holding a credential **and a registered approver key**
-/// (`0071`), and answering for a manager who is still active and still
+/// (`0072`), and answering for a manager who is still active and still
 /// holds a PIN. A designation whose manager was demoted, disabled or left
 /// PIN-less simply stops being offered — fail closed.
 pub async fn list_approval_devices(
@@ -611,4 +611,104 @@ pub async fn expire_stale_approval_requests(
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected())
+}
+
+/// Confirmation lines for an accepted invoice draft (`ADR-063`): what landed,
+/// and the stock on hand after it, read back from the ledger.
+pub async fn invoice_confirmation_lines(
+    conn: &mut SqliteConnection,
+    purchase_invoice_id: &str,
+) -> Result<Vec<(String, i64, i64)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT p.name, m.quantity_delta, COALESCE(s.quantity, 0) \
+         FROM stock_movements m \
+         JOIN products p ON p.id = m.product_id \
+         LEFT JOIN stock_levels s ON s.product_id = m.product_id \
+         WHERE m.purchase_invoice_id = ?1 ORDER BY m.occurred_at, m.id",
+    )
+    .bind(purchase_invoice_id)
+    .fetch_all(&mut *conn)
+    .await
+}
+
+
+/// Independent confirmation facts for an accepted paper invoice, read back
+/// from SQLite after receiving committed (`ADR-063`): the invoice header,
+/// its receipt movements, and whether every moved product's stock row
+/// agrees with its full movement ledger. The accept path compares these
+/// against the draft before «اتسجل في المخزن» may be said.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvoiceConfirmationFacts {
+    pub total_minor: i64,
+    pub paid_minor: i64,
+    pub document_ref: Option<String>,
+    pub movement_count: i64,
+    pub movement_quantity: i64,
+    pub movement_cost_minor: i64,
+    /// Products whose stock row is missing or disagrees with the ledger.
+    pub stock_mismatches: i64,
+}
+
+pub async fn invoice_confirmation_facts(
+    conn: &mut SqliteConnection,
+    purchase_invoice_id: &str,
+) -> Result<Option<InvoiceConfirmationFacts>, sqlx::Error> {
+    let header: Option<(i64, i64, Option<String>)> = sqlx::query_as(
+        "SELECT total_minor, paid_minor, document_ref FROM purchase_invoices WHERE id = ?1",
+    )
+    .bind(purchase_invoice_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    let Some((total_minor, paid_minor, document_ref)) = header else {
+        return Ok(None);
+    };
+    let (movement_count, movement_quantity, movement_cost_minor): (i64, i64, i64) =
+        sqlx::query_as(
+            "SELECT COUNT(*), COALESCE(SUM(quantity_delta), 0), \
+                    COALESCE(SUM(cost_delta_minor), 0) \
+             FROM stock_movements WHERE purchase_invoice_id = ?1",
+        )
+        .bind(purchase_invoice_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let stock_mismatches: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM ( \
+             SELECT DISTINCT m.product_id FROM stock_movements m \
+             WHERE m.purchase_invoice_id = ?1 \
+         ) moved \
+         LEFT JOIN stock_levels s ON s.product_id = moved.product_id \
+         WHERE s.product_id IS NULL \
+            OR s.quantity <> ( \
+                SELECT COALESCE(SUM(all_m.quantity_delta), 0) \
+                FROM stock_movements all_m \
+                WHERE all_m.product_id = moved.product_id \
+            )",
+    )
+    .bind(purchase_invoice_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(Some(InvoiceConfirmationFacts {
+        total_minor,
+        paid_minor,
+        document_ref,
+        movement_count,
+        movement_quantity,
+        movement_cost_minor,
+        stock_mismatches,
+    }))
+}
+
+/// The server-side owner-review stamp for a decided intake: who decided
+/// on the PC and when, plus the applied reference. Never phone-supplied.
+pub async fn intake_decision_stamp(
+    conn: &mut SqliteConnection,
+    id: &str,
+) -> Result<Option<(String, Option<String>, Option<i64>, Option<String>)>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT status, decided_by, decided_at, applied_ref \
+         FROM companion_intakes WHERE id = ?1",
+    )
+    .bind(id)
+    .fetch_optional(&mut *conn)
+    .await
 }
