@@ -298,13 +298,19 @@ pub fn parse_nav_order(raw: &str) -> Option<String> {
     Some(seen.join(","))
 }
 
-/// The till's quick actions, in the order they sit beside the search box.
-///
-/// `camera` reads a barcode or an IMEI into the search box, `repair` opens a
-/// maintenance/software ticket without leaving the invoice, and `imei` opens the
-/// IMEI check. They are three buttons of one row, so one setting hides any of
-/// them (`ui.pos_hidden_buttons`).
-pub const POS_QUICK_BUTTONS: [&str; 3] = ["camera", "repair", "imei"];
+/// The till's quick-action buttons, in their default order beside the
+/// search box. The owner reorders and shows/hides every one of them from
+/// Settings (Peter, 2026-12-31); the first ones sit beside the large search
+/// box and the rest live in the three-dots menu at the far left.
+pub const POS_QUICK_BUTTONS: [&str; 7] = [
+    "camera",
+    "repair",
+    "part",
+    "imei",
+    "services",
+    "expense",
+    "correction",
+];
 
 /// Default: nothing hidden — the row this build ships.
 pub const DEFAULT_POS_HIDDEN_BUTTONS: &str = "";
@@ -318,35 +324,75 @@ pub const MAX_EXPENSE_REASON_CHARS: usize = 40;
 /// Default: none kept — the chips come from the shop's own history.
 pub const DEFAULT_EXPENSE_REASONS: &str = "";
 
-/// Validate and canonicalize the hidden-quick-action list.
+/// Validate and canonicalize the quick-action order/visibility.
 ///
-/// Every token must be one of [`POS_QUICK_BUTTONS`] and none may repeat; an
-/// empty string is a real answer («hide nothing»), because that is the state a
-/// shop is in until it says otherwise. A key that hid nothing before a later
-/// build added a fourth button still shows that button — the list names what to
-/// hide, never what to keep.
+/// New format: `v2:` plus the owner's order, comma separated, `!` before a
+/// hidden button (`v2:services,camera,!imei,...`). The order is the owner's
+/// and is preserved exactly; missing buttons are appended shown, so a button
+/// a later build adds appears instead of being silently missing. The old
+/// format — a plain hidden list like `camera,imei` — still validates and is
+/// canonicalized into v2 with the default order. An empty string is the
+/// shipped default. Unknown or repeated tokens are refused.
 pub fn parse_pos_hidden_buttons(raw: &str) -> Option<String> {
-    let mut seen: Vec<&str> = Vec::new();
-    for part in raw.split(',') {
+    let text = raw.trim();
+    if text.is_empty() {
+        return Some(String::new());
+    }
+    let (body, v2) = match text
+        .get(..3)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("v2:"))
+    {
+        Some(_) => (&text[3..], true),
+        None => (text, false),
+    };
+    let mut seen: Vec<(&str, bool)> = Vec::new();
+    for part in body.split(',') {
         let token = part.trim();
         if token.is_empty() {
-            continue;
+            return None;
         }
+        let (name, hidden) = match token.strip_prefix('!') {
+            Some(rest) if v2 => (rest.trim(), true),
+            _ => (token, !v2),
+        };
         let canonical = POS_QUICK_BUTTONS
             .iter()
             .copied()
-            .find(|candidate| candidate.eq_ignore_ascii_case(token))?;
-        if seen.contains(&canonical) {
+            .find(|candidate| candidate.eq_ignore_ascii_case(name))?;
+        if seen.iter().any(|(id, _)| *id == canonical) {
             return None;
         }
-        seen.push(canonical);
+        seen.push((canonical, hidden));
     }
-    let ordered: Vec<&str> = POS_QUICK_BUTTONS
+    if seen.is_empty() {
+        return None;
+    }
+    if !v2 {
+        // Old hidden list: default order, named buttons hidden.
+        let hidden: Vec<&str> = seen.iter().map(|(id, _)| *id).collect();
+        seen = POS_QUICK_BUTTONS
+            .iter()
+            .copied()
+            .map(|id| (id, hidden.contains(&id)))
+            .collect();
+    } else {
+        for id in POS_QUICK_BUTTONS {
+            if !seen.iter().any(|(seen_id, _)| *seen_id == id) {
+                seen.push((id, false));
+            }
+        }
+    }
+    let encoded: Vec<String> = seen
         .iter()
-        .copied()
-        .filter(|button| seen.contains(button))
+        .map(|(id, hidden)| {
+            if *hidden {
+                format!("!{id}")
+            } else {
+                (*id).to_string()
+            }
+        })
         .collect();
-    Some(ordered.join(","))
+    Some(format!("v2:{}", encoded.join(",")))
 }
 
 /// Validate and canonicalize the kept expense reasons.
@@ -1159,22 +1205,43 @@ mod tests {
     fn the_till_hides_only_buttons_it_knows_and_hides_nothing_by_default() {
         let mut a = Appearance::default();
         assert_eq!(a.pos_hidden_buttons, "", "the row ships complete");
-        // Canonical order, not the order the screen happened to send: the stored
-        // value is comparable, so «did the owner change it?» is a string compare.
+        // Old format (plain hidden list) canonicalizes to v2 default order.
         assert!(a.set("ui.pos_hidden_buttons", "imei, camera").is_ok());
-        assert_eq!(a.pos_hidden_buttons, "camera,imei");
+        assert_eq!(
+            a.pos_hidden_buttons,
+            "v2:!camera,repair,part,!imei,services,expense,correction"
+        );
+        // Owner order is preserved exactly; missing buttons append shown.
+        assert!(a
+            .set("ui.pos_hidden_buttons", "v2:services,camera,!imei")
+            .is_ok());
+        assert_eq!(
+            a.pos_hidden_buttons,
+            "v2:services,camera,!imei,repair,part,expense,correction"
+        );
         // Hiding everything is a real answer — a counter that only sells.
-        assert!(a.set("ui.pos_hidden_buttons", "camera,repair,imei").is_ok());
-        assert_eq!(a.pos_hidden_buttons, "camera,repair,imei");
+        assert!(a
+            .set(
+                "ui.pos_hidden_buttons",
+                "v2:!camera,!repair,!part,!imei,!services,!expense,!correction"
+            )
+            .is_ok());
+        assert_eq!(
+            a.pos_hidden_buttons,
+            "v2:!camera,!repair,!part,!imei,!services,!expense,!correction"
+        );
         // A made-up button, or the same one twice, is refused and changes nothing.
-        for bad in ["printer", "camera,camera", "camera,']"] {
+        for bad in ["printer", "camera,camera", "camera,']", "v2:camera,camera", "v2:"] {
             assert_eq!(
                 a.set("ui.pos_hidden_buttons", bad).map_err(|e| e.code()),
                 Err("SETTING_VALUE_INVALID"),
                 "{bad}"
             );
         }
-        assert_eq!(a.pos_hidden_buttons, "camera,repair,imei");
+        assert_eq!(
+            a.pos_hidden_buttons,
+            "v2:!camera,!repair,!part,!imei,!services,!expense,!correction"
+        );
         assert!(a.set("ui.pos_hidden_buttons", "").is_ok(), "showing everything again");
         assert_eq!(a.pos_hidden_buttons, "");
         assert_eq!(

@@ -3779,6 +3779,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
         lineNo: l.lineNo,
         productId: l.productId,
         productName: l.productName,
+        disposition: products.find((x) => x.id === l.productId)?.disposition ?? 'quantity',
         quantity: l.quantity,
         alreadyReturnedQty,
         remainingQty,
@@ -4226,7 +4227,53 @@ const handlers: Record<string, (args: Args) => unknown> = {
         (s) => s.id === str(args, 'originalSaleId').trim() && s.kind === 'sale'
       ) ?? fail('SALE_NOT_FOUND');
     requireInvoiceOwnership(user, orig);
-    spendOwnerApproval(op('sale_exchange', orig.id));
+    // Mirror Rust: the exchange approval binds a zero-cost quick service
+    // and/or an over-limit discount in the replacement, not just the
+    // original invoice.
+    const gateLines = (Array.isArray(args?.['newLines'])
+      ? (args['newLines'] as {
+          productId: string;
+          quantity: number;
+          discountMinor?: number | null;
+          unitPriceMinor?: number | null;
+          unitCostMinor?: number | null;
+        }[])
+      : []);
+    let gateGross = 0;
+    let gateNet = 0;
+    let zeroCostTotal = 0;
+    let hasZeroCost = false;
+    for (const line of gateLines) {
+      const x = findProduct(line.productId);
+      const price =
+        typeof line.unitPriceMinor === 'number' ? line.unitPriceMinor : (x.salePriceMinor ?? 0);
+      const grossLine = price * line.quantity;
+      const lineTotal = grossLine - (typeof line.discountMinor === 'number' ? line.discountMinor : 0);
+      gateGross += grossLine;
+      gateNet += lineTotal;
+      if (x.disposition === 'one_off' && (typeof line.unitCostMinor === 'number' ? line.unitCostMinor : 0) === 0) {
+        hasZeroCost = true;
+        zeroCostTotal += lineTotal;
+      }
+    }
+    const gateInvoiceDisc =
+      typeof args?.['newInvoiceDiscountMinor'] === 'number'
+        ? (args['newInvoiceDiscountMinor'] as number)
+        : 0;
+    const gateDiscount = gateGross - (gateNet - gateInvoiceDisc);
+    const gateLimitPct = Number(appearance.discountLimitPct ?? '5');
+    const gateDiscountNeeds =
+      gateDiscount > 0 && (gateGross <= 0 || gateDiscount * 100 > gateGross * gateLimitPct);
+    if (hasZeroCost || gateDiscountNeeds) {
+      let target = orig.id;
+      if (hasZeroCost) target += `|seller_zero_cost_service:${zeroCostTotal}`;
+      if (gateDiscountNeeds) target += `|sale_discount:${gateDiscount}`;
+      spendOwnerApproval(
+        op('sale_exchange', target, hasZeroCost ? zeroCostTotal : gateDiscount)
+      );
+    } else {
+      spendOwnerApproval(op('sale_exchange', orig.id));
+    }
     // The one approval covers the exchange whole: its inner return and any
     // discount on the new sale ride inside it, like Rust's single gate.
     approvalBypassDepth += 1;

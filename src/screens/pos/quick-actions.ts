@@ -1,38 +1,42 @@
 /**
- * The till's three quick actions, beside the search box (`2026-11-05`).
+ * The till's quick-action buttons beside the search box (Peter, 2026-12-31):
+ * every button can be reordered and shown/hidden from Settings, with full
+ * control. The search box is large; the first buttons in the owner's order
+ * sit beside it and the remaining ones live in the vertical three-dots menu
+ * at the far left of the screen.
  *
- * The owner asked for one row: the camera, «إضافة صيانة / سوفت وير», and «فحص
- * الـIMEI» — same shape, same icon language, and a switch in Settings to hide any
- * of them. They are one row of the same thing (read or start something from the
- * invoice in front of you), so the code treats them as one list: the screen
- * renders whatever is not hidden, and Settings toggles the same list.
- *
- * What is stored is what to **hide**, not what to keep. A shop that never opened
- * this setting stores an empty string, so a fourth button added by a later build
- * appears on its own instead of being silently missing from every existing shop.
+ * Storage (`ui.pos_hidden_buttons`, the key that already persists): the new
+ * format is `v2:` plus the owner's order, comma separated, with `!` before a
+ * hidden button — e.g. `v2:services,camera,!imei,part,expense,correction,repair`.
+ * The old format (a plain hidden list like `camera,imei`, from when only
+ * three buttons were hideable) still reads correctly: those buttons hidden,
+ * everything else shown in the default order. An empty value is the shipped
+ * default. A button a later build adds is appended shown, never silently
+ * missing.
  */
 
 import type { IconName } from '../../ui/icons.ts';
 
-export type PosQuickAction = 'camera' | 'repair' | 'imei';
+export type PosQuickAction =
+  | 'camera'
+  | 'repair'
+  | 'part'
+  | 'imei'
+  | 'services'
+  | 'expense'
+  | 'correction';
 
 export interface PosQuickActionMeta {
   readonly id: PosQuickAction;
   /** Shown on the button and in Settings. */
   readonly label: string;
-  /** The icon of the button — the camera and the IMEI check share one on purpose. */
   readonly icon: IconName;
   /** The line under the switch in Settings: what the button is for. */
   readonly hint: string;
+  readonly shortcut?: string;
 }
 
-/**
- * In the order they sit beside the search box.
- *
- * The camera and «فحص IMEI» carry the same `scan-barcode` icon: both read a code
- * with the camera, and two different pictures for one act is what made the row
- * look like three unrelated buttons.
- */
+/** Default order beside the search box (first = nearest the search, right in RTL). */
 export const POS_QUICK_ACTIONS: readonly PosQuickActionMeta[] = [
   {
     id: 'camera',
@@ -45,6 +49,14 @@ export const POS_QUICK_ACTIONS: readonly PosQuickActionMeta[] = [
     label: 'إضافة صيانة / سوفت وير',
     icon: 'wrench',
     hint: 'بتفتح تذكرة صيانة أو سوفت وير من غير ما تسيب الفاتورة',
+    shortcut: 'F6',
+  },
+  {
+    id: 'part',
+    label: 'إضافة قطعة / خدمة',
+    icon: 'package-plus',
+    hint: 'بتضيف قطعة من المخزون أو قطعة/خدمة سريعة للفاتورة',
+    shortcut: 'F7',
   },
   {
     id: 'imei',
@@ -52,56 +64,133 @@ export const POS_QUICK_ACTIONS: readonly PosQuickActionMeta[] = [
     icon: 'scan-barcode',
     hint: 'بتفحص رقم جهاز قبل ما تشتريه أو تبيعه',
   },
+  {
+    id: 'services',
+    label: 'خدمات',
+    icon: 'smartphone',
+    hint: 'خدمات المحافظ: سحب وإيداع وتحويل وشحن',
+    shortcut: 'F9',
+  },
+  {
+    id: 'expense',
+    label: 'مصروف سريع',
+    icon: 'receipt',
+    hint: 'بتسجل مصروف من غير ما تسيب الفاتورة',
+  },
+  {
+    id: 'correction',
+    label: 'تصحيح فاتورة',
+    icon: 'undo-2',
+    hint: 'إلغاء أو مرتجع أو استبدال لفاتورة سابقة',
+    shortcut: 'F10',
+  },
 ];
 
 const IDS: readonly string[] = POS_QUICK_ACTIONS.map((action) => action.id);
 
+export interface PosButtonState {
+  readonly id: PosQuickAction;
+  readonly hidden: boolean;
+}
+
+/** The owner's order and visibility, cleaned; missing buttons appended shown. */
+export function parsePosButtons(raw: string): PosButtonState[] {
+  const text = (raw ?? '').trim();
+  const seen = new Map<PosQuickAction, boolean>();
+  const order: PosQuickAction[] = [];
+  if (text.toLowerCase().startsWith('v2:')) {
+    for (const part of text.slice(3).split(',')) {
+      const token = part.trim().toLowerCase();
+      const hidden = token.startsWith('!');
+      const id = hidden ? token.slice(1) : token;
+      if (!IDS.includes(id) || seen.has(id as PosQuickAction)) continue;
+      seen.set(id as PosQuickAction, hidden);
+      order.push(id as PosQuickAction);
+    }
+  } else if (text !== '') {
+    // Old format: a plain list of hidden buttons.
+    const hiddenIds = new Set<string>();
+    for (const part of text.split(',')) {
+      const token = part.trim().toLowerCase();
+      if (IDS.includes(token)) hiddenIds.add(token);
+    }
+    for (const action of POS_QUICK_ACTIONS) {
+      seen.set(action.id, hiddenIds.has(action.id));
+      order.push(action.id);
+    }
+  }
+  for (const action of POS_QUICK_ACTIONS) {
+    if (!seen.has(action.id)) {
+      seen.set(action.id, false);
+      order.push(action.id);
+    }
+  }
+  return order.map((id) => ({ id, hidden: seen.get(id) === true }));
+}
+
+export function serializePosButtons(list: readonly PosButtonState[]): string {
+  return (
+    'v2:' +
+    list.map((entry) => `${entry.hidden ? '!' : ''}${entry.id}`).join(',')
+  );
+}
+
 /**
- * A stored hidden-list, cleaned: known ids only, no repeats, in the canonical
- * order.
- *
- * Unknown tokens are dropped rather than kept: the backend refuses them on write,
- * so the only way one reaches here is a database written by a newer build — and a
- * button this build does not have cannot be hidden on it.
+ * A stored value, cleaned to the canonical v2 string. Empty stays empty —
+ * that is the shipped default, and normalizing must not invent a setting.
  */
 export function hiddenButtonList(raw: string): string {
-  const seen = new Set<string>();
-  for (const part of raw.split(',')) {
-    const token = part.trim().toLowerCase();
-    if (token !== '' && IDS.includes(token)) seen.add(token);
-  }
-  return POS_QUICK_ACTIONS.filter((action) => seen.has(action.id))
-    .map((action) => action.id)
-    .join(',');
+  if ((raw ?? '').trim() === '') return '';
+  return serializePosButtons(parsePosButtons(raw));
 }
 
-/** Whether the till should show this action. */
-export function isQuickActionShown(hidden: string, id: PosQuickAction): boolean {
-  return !hiddenButtonList(hidden).split(',').includes(id);
+/** Whether the till should show this button. */
+export function isQuickActionShown(raw: string, id: PosQuickAction): boolean {
+  return parsePosButtons(raw).find((entry) => entry.id === id)?.hidden !== true;
 }
 
-/**
- * Flip one action, returning the new hidden-list.
- *
- * The list is always canonical, so «did the owner change anything?» is a string
- * compare and two devices that hid the same buttons store the same value.
- */
-export function toggleQuickAction(hidden: string, id: PosQuickAction): string {
-  const current = hiddenButtonList(hidden);
-  const hiddenIds = new Set(current === '' ? [] : current.split(','));
-  if (hiddenIds.has(id)) hiddenIds.delete(id);
-  else hiddenIds.add(id);
-  return POS_QUICK_ACTIONS.filter((action) => hiddenIds.has(action.id))
-    .map((action) => action.id)
-    .join(',');
+/** The visible buttons in the owner's order. */
+export function shownPosButtons(raw: string): PosQuickActionMeta[] {
+  const byId = new Map(POS_QUICK_ACTIONS.map((action) => [action.id, action]));
+  return parsePosButtons(raw)
+    .filter((entry) => !entry.hidden)
+    .map((entry) => byId.get(entry.id)!)
+    .filter(Boolean);
+}
+
+/** Flip one button's visibility, keeping the owner's order. */
+export function toggleQuickAction(raw: string, id: PosQuickAction): string {
+  return serializePosButtons(
+    parsePosButtons(raw).map((entry) =>
+      entry.id === id ? { ...entry, hidden: !entry.hidden } : entry
+    )
+  );
+}
+
+/** Move one button one step earlier (-1, toward the search) or later (+1). */
+export function moveQuickAction(
+  raw: string,
+  id: PosQuickAction,
+  direction: -1 | 1
+): string {
+  const list = parsePosButtons(raw);
+  const at = list.findIndex((entry) => entry.id === id);
+  const to = at + direction;
+  if (at < 0 || to < 0 || to >= list.length) return serializePosButtons(list);
+  const next = [...list];
+  const [moved] = next.splice(at, 1);
+  next.splice(to, 0, moved!);
+  return serializePosButtons(next);
 }
 
 /** How the row reads in Settings: «الكل ظاهر» or the names of the hidden ones. */
-export function hiddenButtonsSummary(hidden: string): string {
-  const list = hiddenButtonList(hidden);
-  if (list === '') return 'الكل ظاهر';
-  const names = POS_QUICK_ACTIONS.filter((action) => list.split(',').includes(action.id)).map(
-    (action) => action.label
+export function hiddenButtonsSummary(raw: string): string {
+  const list = parsePosButtons(raw);
+  const hidden = list.filter((entry) => entry.hidden);
+  if (hidden.length === 0) return 'الكل ظاهر';
+  if (hidden.length === list.length) return 'كلهن مخفيين';
+  const names = hidden.map(
+    (entry) => POS_QUICK_ACTIONS.find((action) => action.id === entry.id)?.label ?? entry.id
   );
-  return names.length === POS_QUICK_ACTIONS.length ? 'كلهن مخفيين' : `مخفي: ${names.join('، ')}`;
+  return `مخفي: ${names.join('، ')}`;
 }

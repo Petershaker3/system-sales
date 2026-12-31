@@ -18,7 +18,7 @@ import {
 import * as lifecycle from '../api/lifecycle';
 import { asCommandError, describeError, ErrorCode } from '../api/errors';
 import type { ApprovalOperation, UserSummary } from '../api/identity';
-import { num, toLatinDigits } from '../ui/format';
+import { money, num, toLatinDigits } from '../ui/format';
 import Icon from '../ui/Icon.vue';
 import Modal from '../ui/Modal.vue';
 import PinPad from '../ui/PinPad.vue';
@@ -280,6 +280,9 @@ onBeforeUnmount(() => {
     @close="emit('cancel')"
   >
     <div class="approve">
+      <p v-if="operation.amountMinor != null" class="approve-amount num" data-approval-amount>
+        {{ money(operation.amountMinor) }}
+      </p>
       <form v-if="setup" class="stack setup-form" @submit.prevent="submitSetup">
         <p class="muted">
           البيع شغال من غير حساب عادي، بس العملية دي للمالك. اعمل حسابك والـ PIN
@@ -416,6 +419,7 @@ onBeforeUnmount(() => {
 
 <style scoped>
 .approve { text-align: center; }
+.approve-amount { font-size: 1.6rem; font-weight: 800; margin: 0 0 10px; }
 .biometric-wait {
   display: flex;
   flex-wrap: wrap;

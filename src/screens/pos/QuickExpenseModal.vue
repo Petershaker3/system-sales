@@ -15,6 +15,7 @@ import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
 import { DEFAULT_EXPENSE_CATEGORIES } from './shift';
+import { defaultQuickExpenseSource, quickExpenseSources } from './quick-expense';
 
 const props = defineProps<{
   /** Manager account may record outside-drawer expenses; a seller drawer only. */
@@ -23,26 +24,51 @@ const props = defineProps<{
 
 const emit = defineEmits<{ close: []; recorded: [] }>();
 
-const category = ref<string>(DEFAULT_EXPENSE_CATEGORIES[0]);
+/** No default category: the operator picks or types the بند explicitly. */
+const category = ref<string>('');
 const amountText = ref('');
 const noteText = ref('');
 const showNote = ref(false);
-const paidFrom = ref<PaidFrom>('drawer');
+/**
+ * No default source when both «من الدرج» and «من برّه الدرج» are available:
+ * the operator chooses explicitly, so money never leaves a place nobody
+ * picked. A single available source is pre-selected.
+ */
+const paidFrom = ref<PaidFrom | null>(null);
 const shiftOpen = ref<boolean | null>(null);
 const busy = ref(false);
 
-const drawerDisabled = computed(() => shiftOpen.value === false);
+/** Fail closed: drawer stays disabled until an open shift is actually known. */
+const drawerDisabled = computed(() => shiftOpen.value !== true);
+const shiftUnknown = computed(() => shiftOpen.value === null);
 const outsideDisabled = computed(() => !props.isManager);
+const bothSourcesAvailable = computed(() => {
+  const sources = quickExpenseSources(props.isManager, shiftOpen.value);
+  return sources.drawer && sources.outside;
+});
+const needsSourceChoice = computed(
+  () => paidFrom.value === null && bothSourcesAvailable.value
+);
 
 onMounted(async () => {
   try {
     const state = await currentShiftSummary();
     shiftOpen.value = state.openShift !== null;
-    if (!shiftOpen.value && props.isManager) paidFrom.value = 'outside';
+    // Only fill a still-unchosen source: a choice made while loading stands.
+    if (paidFrom.value === null) {
+      paidFrom.value = defaultQuickExpenseSource(props.isManager, shiftOpen.value);
+    }
   } catch {
+    // Fail closed: unknown shift state never enables the drawer source.
     shiftOpen.value = null;
   }
 });
+
+/** While saving, the window cannot close — reopening mid-save could record twice. */
+function requestClose(): void {
+  if (busy.value) return;
+  emit('close');
+}
 
 async function submit(): Promise<void> {
   if (busy.value) return;
@@ -56,13 +82,23 @@ async function submit(): Promise<void> {
     toast('اكتب مبلغ المصروف بشكل صحيح', 'err');
     return;
   }
-  if (paidFrom.value === 'drawer' && drawerDisabled.value) {
+  const source = paidFrom.value;
+  if (source === null) {
+    toast(
+      bothSourcesAvailable.value
+        ? 'اختار مصدر الفلوس الأول: من الدرج ولا من برّه الدرج'
+        : 'مفيش مصدر متاح للمصروف دلوقتي — افتح وردية الأول',
+      'err'
+    );
+    return;
+  }
+  if (source === 'drawer' && shiftOpen.value !== true) {
     toast('مفيش وردية مفتوحة — افتح وردية أو سجّله من برّه الدرج', 'err');
     return;
   }
   busy.value = true;
   try {
-    if (paidFrom.value === 'drawer') {
+    if (source === 'drawer') {
       const outcome = await withOwnerApproval(
         () => recordExpense(label, amountMinor, noteText.value.trim() || null),
         `مصروف من الدرج بمبلغ ${money(amountMinor)}`,
@@ -84,7 +120,7 @@ async function submit(): Promise<void> {
 </script>
 
 <template>
-  <Modal title="مصروف سريع" sub="سجّل المصروف وارجع للفاتورة على طول" size="md" @close="emit('close')">
+  <Modal title="مصروف سريع" sub="سجّل المصروف وارجع للفاتورة على طول" size="md" :closable="!busy" @close="requestClose">
     <form data-quick-expense @submit.prevent="submit">
       <div class="field">
         <label class="lbl">بند المصروف</label>
@@ -96,6 +132,7 @@ async function submit(): Promise<void> {
             class="chip"
             :class="{ on: category === cat }"
             :data-quick-expense-chip="cat"
+            :disabled="busy"
             @click="category = cat"
           >
             {{ cat }}
@@ -106,6 +143,7 @@ async function submit(): Promise<void> {
           class="in"
           placeholder="مثلًا: شاي وضيافة، مواصلات، أكياس..."
           data-quick-expense-category
+          :disabled="busy"
         />
       </div>
 
@@ -117,6 +155,7 @@ async function submit(): Promise<void> {
           inputmode="decimal"
           placeholder="0"
           data-quick-expense-amount
+          :disabled="busy"
         />
       </div>
 
@@ -125,7 +164,7 @@ async function submit(): Promise<void> {
           <button
             type="button"
             :class="{ active: paidFrom === 'outside' }"
-            :disabled="outsideDisabled"
+            :disabled="outsideDisabled || busy"
             data-quick-expense-paid-from="outside"
             @click="paidFrom = 'outside'"
           >
@@ -134,7 +173,7 @@ async function submit(): Promise<void> {
           <button
             type="button"
             :class="{ active: paidFrom === 'drawer' }"
-            :disabled="drawerDisabled"
+            :disabled="drawerDisabled || busy"
             data-quick-expense-paid-from="drawer"
             @click="paidFrom = 'drawer'"
           >
@@ -146,9 +185,10 @@ async function submit(): Promise<void> {
           class="btn sm ghost"
           data-quick-expense-note-toggle
           :aria-expanded="showNote"
+          :disabled="busy"
           @click="showNote = !showNote"
         >
-          <Icon name="plus" /> ملاحظة
+          <Icon name="plus" /> ملاحظة<span v-if="noteText.trim() !== ''" class="note-dot" data-quick-expense-note-indicator aria-label="في ملاحظة مكتوبة">●</span>
         </button>
         <input
           v-if="showNote"
@@ -158,18 +198,39 @@ async function submit(): Promise<void> {
           maxlength="300"
           placeholder="ملاحظة (اختياري)"
           data-quick-expense-note
+          :disabled="busy"
           style="flex: 1; min-width: 120px"
         />
+        <button
+          v-if="showNote && noteText !== ''"
+          type="button"
+          class="btn sm ghost"
+          data-quick-expense-note-clear
+          :disabled="busy"
+          @click="noteText = ''"
+        >
+          مسح
+        </button>
       </div>
-      <p v-if="drawerDisabled" class="muted" style="margin: 8px 0 0; font-size: 0.85rem">
+      <p v-if="needsSourceChoice" class="muted" style="margin: 8px 0 0; font-size: 0.85rem" data-quick-expense-source-hint>
+        اختار مصدر الفلوس: من الدرج ولا من برّه الدرج.
+      </p>
+      <p v-if="shiftUnknown" class="muted" style="margin: 8px 0 0; font-size: 0.85rem" data-quick-expense-shift-unknown>
+        لسه بنتأكد من حالة الوردية — المصروف من الدرج مقفول لحد ما نتأكد.
+      </p>
+      <p v-else-if="drawerDisabled" class="muted" style="margin: 8px 0 0; font-size: 0.85rem">
         مفيش وردية مفتوحة، فالمصروف من الدرج مقفول.
       </p>
 
       <div class="row" style="justify-content: flex-end; margin-top: 14px">
-        <button type="submit" class="btn primary" :disabled="busy" data-quick-expense-submit>
+        <button type="submit" class="btn primary" :disabled="busy || needsSourceChoice" data-quick-expense-submit>
           <Icon name="plus" /> سجّل المصروف
         </button>
       </div>
     </form>
   </Modal>
 </template>
+
+<style scoped>
+.note-dot { color: var(--accent-text); font-size: .6rem; margin-inline-start: 4px; }
+</style>

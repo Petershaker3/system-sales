@@ -1,17 +1,11 @@
 <script setup lang="ts">
-// «زراير شاشة البيع» — which of the till's quick actions are shown beside the
-// search box (owner, 2026-11-05; `ui.pos_hidden_buttons`).
-//
-// The row is three buttons — camera, «إضافة صيانة / سوفت وير», «فحص IMEI» — that
-// a shop may want shorter: a counter with a barcode printer and no camera, or a
-// shop that never opens a maintenance ticket, should be able to take the button
-// away instead of living with it. What is stored is what to **hide**, so a button
-// a later build adds appears on its own.
-//
-// «خدمات» and «تصحيح فاتورة» are not here: they are doors of the invoice
-// itself, and hiding them would hide part of the sale.
+// «زراير شاشة البيع» — full control (Peter, 2026-12-31): reorder every
+// quick-action button and show/hide each one. The search box is large; the
+// first buttons in this order sit beside it and the remaining ones live in
+// the vertical three-dots menu at the far left of the sale screen. Hiding a
+// button hides the button only — its keyboard shortcut still works.
 
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 
 import { describeError } from '../../api/errors';
 import { appearance, setAppearance } from '../../ui/appearance';
@@ -19,29 +13,63 @@ import Icon from '../../ui/Icon.vue';
 import { toast } from '../../ui/toast';
 import {
   hiddenButtonsSummary,
-  isQuickActionShown,
+  moveQuickAction,
+  parsePosButtons,
   POS_QUICK_ACTIONS,
   toggleQuickAction,
+  type PosQuickAction,
 } from '../pos/quick-actions';
 
-const hidden = computed(() => appearance.posHiddenButtons);
-const summary = computed(() => hiddenButtonsSummary(hidden.value));
+const raw = computed(() => appearance.posHiddenButtons);
+const summary = computed(() => hiddenButtonsSummary(raw.value));
+const busy = ref(false);
 
-async function toggle(id: (typeof POS_QUICK_ACTIONS)[number]['id']): Promise<void> {
-  const next = toggleQuickAction(hidden.value, id);
-  const action = POS_QUICK_ACTIONS.find((candidate) => candidate.id === id);
-  const willHide = !isQuickActionShown(next, id);
+const rows = computed(() =>
+  parsePosButtons(raw.value).map((entry, index, list) => ({
+    ...entry,
+    index,
+    first: index === 0,
+    last: index === list.length - 1,
+    meta: POS_QUICK_ACTIONS.find((action) => action.id === entry.id)!,
+  }))
+);
+
+async function save(next: string, message: string): Promise<void> {
+  if (busy.value) return;
+  busy.value = true;
   try {
     await setAppearance({ posHiddenButtons: next });
-    toast(
-      willHide
-        ? `اتخفت «${action?.label ?? id}» من شاشة البيع — بترجعها من هنا في أي وقت`
-        : `رجعت «${action?.label ?? id}» لشاشة البيع`,
-      'info',
-    );
+    toast(message, 'info');
   } catch (err) {
     toast(describeError(err), 'err');
+  } finally {
+    busy.value = false;
   }
+}
+
+function toggle(id: PosQuickAction): void {
+  const action = POS_QUICK_ACTIONS.find((candidate) => candidate.id === id);
+  const willHide = rows.value.find((row) => row.id === id)?.hidden !== true;
+  void save(
+    toggleQuickAction(raw.value, id),
+    willHide
+      ? `اتخفت «${action?.label ?? id}» من شاشة البيع — بترجعها من هنا في أي وقت`
+      : `رجعت «${action?.label ?? id}» لشاشة البيع`
+  );
+}
+
+function move(id: PosQuickAction, direction: -1 | 1): void {
+  const action = POS_QUICK_ACTIONS.find((candidate) => candidate.id === id);
+  void save(
+    moveQuickAction(raw.value, id, direction),
+    direction < 0
+      ? `«${action?.label ?? id}» قربت من خانة البحث`
+      : `«${action?.label ?? id}» بعدت عن خانة البحث`
+  );
+}
+
+function reset(): void {
+  void save('', 'رجعت زراير شاشة البيع للترتيب الافتراضي والكل ظاهر');
 }
 </script>
 
@@ -49,45 +77,83 @@ async function toggle(id: (typeof POS_QUICK_ACTIONS)[number]['id']): Promise<voi
   <section class="card" data-pos-buttons-card>
     <h3>زراير شاشة البيع</h3>
     <p class="muted" style="margin: 0 0 12px">
-      الزراير اللي جنب خانة البحث في البيع. اخفي اللي مش بتستخدمه، والباقي بيفضل مكانه —
-      «خدمات» و«تصحيح فاتورة» مالهمش علاقة، دول أبواب الفاتورة نفسها.
+      رتّب الزراير زي ما تحب واخفي اللي مش بتستخدمه. خانة البحث كبيرة، وأول زراير في
+      الترتيب بيظهروا جنبها والباقي في قائمة الثلاث نقط على الشمال. إخفاء الزرار بيخفي
+      الزرار بس، واختصاره من الكيبورد شغال.
     </p>
 
     <div
-      v-for="action in POS_QUICK_ACTIONS"
-      :key="action.id"
+      v-for="row in rows"
+      :key="row.id"
       class="s-row"
-      :data-pos-button-row="action.id"
+      :data-pos-button-row="row.id"
     >
       <div class="t">
-        <b><Icon :name="action.icon" /> {{ action.label }}</b>
-        <small>{{ action.hint }}</small>
+        <b><Icon :name="row.meta.icon" /> {{ row.meta.label }}</b>
+        <small>{{ row.meta.hint }}</small>
       </div>
-      <div class="seg" role="group" :aria-label="action.label">
+      <div class="row" style="gap: 6px; align-items: center; flex-wrap: wrap">
         <button
           type="button"
-          :data-pos-button-show="action.id"
-          :class="{ active: isQuickActionShown(hidden, action.id) }"
-          :aria-pressed="isQuickActionShown(hidden, action.id)"
-          @click="!isQuickActionShown(hidden, action.id) && toggle(action.id)"
+          class="icon-btn sm"
+          :data-pos-button-up="row.id"
+          :disabled="busy || row.first"
+          title="قرّبه من خانة البحث"
+          aria-label="قرّبه من خانة البحث"
+          @click="move(row.id, -1)"
         >
-          ظاهر
+          <Icon name="chevron-up" />
         </button>
         <button
           type="button"
-          :data-pos-button-hide="action.id"
-          :class="{ active: !isQuickActionShown(hidden, action.id) }"
-          :aria-pressed="!isQuickActionShown(hidden, action.id)"
-          @click="isQuickActionShown(hidden, action.id) && toggle(action.id)"
+          class="icon-btn sm"
+          :data-pos-button-down="row.id"
+          :disabled="busy || row.last"
+          title="بعّده عن خانة البحث"
+          aria-label="بعّده عن خانة البحث"
+          @click="move(row.id, 1)"
         >
-          مخفي
+          <Icon name="chevron-down" />
         </button>
+        <div class="seg" role="group" :aria-label="row.meta.label">
+          <button
+            type="button"
+            :data-pos-button-show="row.id"
+            :class="{ active: !row.hidden }"
+            :aria-pressed="!row.hidden"
+            :disabled="busy"
+            @click="row.hidden && toggle(row.id)"
+          >
+            ظاهر
+          </button>
+          <button
+            type="button"
+            :data-pos-button-hide="row.id"
+            :class="{ active: row.hidden }"
+            :aria-pressed="row.hidden"
+            :disabled="busy"
+            @click="!row.hidden && toggle(row.id)"
+          >
+            مخفي
+          </button>
+        </div>
       </div>
     </div>
 
-    <div class="note" style="margin-top: 12px">
-      <Icon name="info" />
-      <span data-pos-buttons-summary>{{ summary }}</span>
+    <div class="row" style="gap: 8px; align-items: center; margin-top: 12px; flex-wrap: wrap">
+      <div class="note" style="flex: 1; min-width: 200px">
+        <Icon name="info" />
+        <span data-pos-buttons-summary>{{ summary }}</span>
+      </div>
+      <button
+        type="button"
+        class="btn sm ghost"
+        data-pos-buttons-reset
+        :disabled="busy || raw === ''"
+        @click="reset"
+      >
+        الترتيب الافتراضي
+      </button>
     </div>
   </section>
 </template>

@@ -21,6 +21,8 @@ const props = defineProps<{
   invoice: Invoice;
   selectedLineIndex: number;
   initialScope?: 'invoice' | 'line';
+  /** A zero-cost quick service rides this invoice: one combined approval at payment, not two PINs. */
+  deferApproval?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -144,7 +146,7 @@ async function apply(): Promise<void> {
     return;
   }
 
-  if (exceedsLimit.value && disc > 0) {
+  if (exceedsLimit.value && disc > 0 && !props.deferApproval) {
     busy.value = true;
     try {
       const approved = await requestOwnerApproval(
@@ -304,7 +306,7 @@ function clearDiscount(): void {
         <span>
           إجمالي الخصم ({{ effectivePctText }}) معدي حد البيّاع ({{
             limitPct
-          }}%) — هيطلب <b>PIN المالك</b> للموافقة.
+          }}%) — هيطلب <b>موافقة المالك</b>{{ deferApproval ? ' مرة واحدة عند الدفع مع الخدمة' : ' للموافقة' }}.
         </span>
       </div>
 
@@ -319,9 +321,9 @@ function clearDiscount(): void {
         :disabled="busy"
         @click="apply"
       >
-        <Icon v-if="exceedsLimit && (parsedMinor ?? 0) > 0" name="lock" />
+        <Icon v-if="exceedsLimit && (parsedMinor ?? 0) > 0 && !deferApproval" name="lock" />
         {{
-          exceedsLimit && (parsedMinor ?? 0) > 0
+          exceedsLimit && (parsedMinor ?? 0) > 0 && !deferApproval
             ? 'موافقة المالك وتطبيق الخصم'
             : 'تطبيق الخصم'
         }}

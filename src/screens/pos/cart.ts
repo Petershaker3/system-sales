@@ -755,3 +755,50 @@ export function saleApproval(
     operation: { kind: 'sale_discount', amountMinor: totalDiscountMinor },
   };
 }
+
+/**
+ * The exchange approval descriptor, mirroring Rust exactly. An ordinary
+ * exchange binds only the original invoice. When the replacement carries a
+ * zero-cost quick service (`zeroCostServiceTotalMinor` non-null, zero
+ * included) and/or an over-limit discount, both amounts bind into the one
+ * approval: amount = the zero-cost total when present, otherwise the
+ * discount; target = original id plus `|seller_zero_cost_service:<minor>`
+ * and/or `|sale_discount:<minor>`.
+ */
+export function exchangeApproval(
+  originalSaleId: string,
+  zeroCostServiceTotalMinor: number | null,
+  totalDiscountMinor: number,
+  discountNeedsApproval: boolean
+): {
+  label: string;
+  operation: { kind: 'sale_exchange'; target: string; amountMinor?: number };
+} {
+  if (zeroCostServiceTotalMinor === null && !discountNeedsApproval) {
+    return {
+      label: 'موافقة المالك على استبدال الفاتورة',
+      operation: { kind: 'sale_exchange', target: originalSaleId },
+    };
+  }
+  let target = originalSaleId;
+  if (zeroCostServiceTotalMinor !== null) {
+    target += `|seller_zero_cost_service:${zeroCostServiceTotalMinor}`;
+  }
+  if (discountNeedsApproval) {
+    target += `|sale_discount:${totalDiscountMinor}`;
+  }
+  const label =
+    zeroCostServiceTotalMinor !== null && discountNeedsApproval
+      ? 'موافقة المالك على الاستبدال وخدمة بتكلفة صفر وخصم الفاتورة'
+      : zeroCostServiceTotalMinor !== null
+        ? 'موافقة المالك على الاستبدال وخدمة سريعة بتكلفة صفر'
+        : 'موافقة المالك على الاستبدال وخصم الفاتورة';
+  return {
+    label,
+    operation: {
+      kind: 'sale_exchange',
+      target,
+      amountMinor: zeroCostServiceTotalMinor ?? totalDiscountMinor,
+    },
+  };
+}

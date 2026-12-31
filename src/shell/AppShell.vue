@@ -53,6 +53,7 @@ import DrawerExpenseModal from './DrawerExpenseModal.vue';
 import RemindersModal from './RemindersModal.vue';
 import { dismissOwnerBanner, openModeHint, openMode, ownerBannerDismissed } from './open-mode';
 import ShiftModal from './ShiftModal.vue';
+import WindowControls from './WindowControls.vue';
 import { isPhone } from './device';
 import {
   avatarColour,
@@ -420,19 +421,19 @@ async function restartNow(): Promise<void> {
     </nav>
 
     <main class="main">
-      <header class="topbar">
+      <header class="topbar" data-tauri-drag-region>
         <!-- اللوجو واسم المحل أقصى اليمين (أول الشريط في RTL)، واختيار الشخص
              آخر عنصر في الشريط فبيقع أقصى الشمال (طلب المالك). -->
-        <div class="logo topbar-logo" aria-hidden="true">
+        <div class="logo topbar-logo" aria-hidden="true" data-tauri-drag-region>
           <img v-if="shopLogo" :src="shopLogo" alt="" />
           <span v-else>{{ (appearance.shopName || 'م').trim().charAt(0) }}</span>
         </div>
-        <span class="shop" data-topbar-shop-name>{{ appearance.shopName }}</span>
-        <h1>{{ TITLES[screen] }}</h1>
+        <span class="shop" data-topbar-shop-name data-tauri-drag-region>{{ appearance.shopName }}</span>
+        <h1 data-tauri-drag-region>{{ TITLES[screen] }}</h1>
         <span v-if="demo" class="status fresh-tag" title="نسخة للتجربة في المتصفح. البيانات وهمية ومش بتتحفظ">
           <Icon name="info" /> نسخة تجربة: بيانات وهمية
         </span>
-        <div class="sp" />
+        <div class="sp" data-tauri-drag-region />
         <span
           v-if="appearance.printerEnabled === 'on'"
           class="status hide-sm"
@@ -580,6 +581,7 @@ async function restartNow(): Promise<void> {
             </div>
           </div>
         </div>
+        <WindowControls />
       </header>
 
       <!--

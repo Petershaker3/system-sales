@@ -114,6 +114,12 @@ pub mod approval_kind {
     pub const SELLER_ZERO_COST_SERVICE: &str = "seller_zero_cost_service";
     pub const SALE_CANCEL: &str = "sale_cancel";
     pub const SALE_RETURN: &str = "sale_return";
+    /// Exchange: target is the original sale id. When the replacement
+    /// carries a zero-cost quick service and/or an over-limit discount, the
+    /// target appends `|seller_zero_cost_service:<minor>` and/or
+    /// `|sale_discount:<minor>` and the amount is the zero-cost total (or
+    /// the discount when there is no zero-cost line), so the one approval
+    /// binds the original invoice and both amounts exactly.
     pub const SALE_EXCHANGE: &str = "sale_exchange";
     pub const STOCK_OPENING_RECEIVE: &str = "stock_opening_receive";
     pub const STOCK_COUNT_RECONCILE: &str = "stock_count_reconcile";

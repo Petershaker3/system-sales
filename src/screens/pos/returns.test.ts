@@ -15,6 +15,7 @@ function makeLine(overrides: Partial<ReturnableSaleLine> = {}): ReturnableSaleLi
     lineNo: 1,
     productId: 'p-1',
     productName: 'Anker Cable',
+    disposition: 'quantity',
     quantity: 3,
     alreadyReturnedQty: 0,
     remainingQty: 3,

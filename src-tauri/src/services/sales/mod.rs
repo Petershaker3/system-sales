@@ -1514,6 +1514,10 @@ pub struct ReturnableSaleLineView {
     pub line_no: i64,
     pub product_id: String,
     pub product_name: String,
+    /// `quantity` / `serialized` / `one_off` as recorded on the line, so an
+    /// exchange/edit screen can name a zero-cost quick service in the
+    /// approval descriptor without guessing from the catalogue.
+    pub disposition: String,
     pub quantity: i64,
     pub already_returned_qty: i64,
     pub remaining_qty: i64,
@@ -2293,16 +2297,9 @@ pub async fn record_sale_exchange_with_extras(
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::Sell)?;
     let now = Timestamp::now();
-    let approval = session.require_sensitivity_for(
-        &ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(original_sale_id),
-        now,
-    )?;
     let actor = session.user_id();
 
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await.map_err(map_busy)?;
-    let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval)
-        .await?
-        .ok_or(DomainError::OwnerApprovalRequired)?;
 
     let snapshot = settings_repo::load_snapshot(&mut *tx)
         .await
@@ -2311,6 +2308,110 @@ pub async fn record_sale_exchange_with_extras(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     let prefix = snapshot.invoice_prefix.clone();
+
+    // The exchange approval binds more than the original invoice when the
+    // replacement itself carries sensitive money (ChatGPT review,
+    // 2026-12-31): a quick part/service at zero cost (absent cost included)
+    // and/or an over-limit discount. The plain descriptor named only the
+    // original sale, so an approval granted for an ordinary exchange could
+    // spend on one whose replacement quietly added a zero-cost service or a
+    // large discount. Compute both amounts from the catalogue inside this
+    // transaction — before the return writes anything and before the
+    // approval is spent — and bind them exactly: amount = the zero-cost
+    // total when present, otherwise the discount; target carries the
+    // original id plus `seller_zero_cost_service:<minor>` and/or
+    // `sale_discount:<minor>`. An ordinary exchange keeps the plain
+    // descriptor it always had.
+    let mut gate_gross_minor: i64 = 0;
+    let mut gate_lines_net_minor: i64 = 0;
+    let mut zero_cost_service_total_minor: i64 = 0;
+    let mut has_zero_cost_service = false;
+    for (line_idx, line) in new_lines.iter().enumerate() {
+        if line.quantity <= 0 {
+            return Err(SaleError::InvalidQuantity.into());
+        }
+        let id = Uuid::parse_str(&line.product_id).map_err(|_| SaleError::InvalidProductId)?;
+        let product = product_repo::find_by_id(&mut *tx, ProductId::from_uuid(id))
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+            .ok_or(CatalogError::NoProductWithThisId)?;
+        if product.status == ProductStatus::Archived {
+            return Err(SaleError::ProductArchived.into());
+        }
+        if product.disposition == Disposition::Serialized {
+            return Err(SaleError::DispositionNotSupported.into());
+        }
+        let typed_cost = typed_line_cost_minor(
+            &session,
+            product.disposition,
+            new_line_unit_costs_minor.get(line_idx).copied().flatten(),
+        )?;
+        let unit_price_minor = match new_line_price_overrides_minor
+            .get(line_idx)
+            .copied()
+            .flatten()
+        {
+            Some(typed) => {
+                session.authorize(Permission::ManageCatalog)?;
+                SalePrice::new_minor(typed)?.as_minor()
+            }
+            None => product
+                .sale_price
+                .ok_or(SaleError::PriceNotSet)?
+                .as_minor(),
+        };
+        let gross_line_minor = unit_price_minor
+            .checked_mul(line.quantity)
+            .ok_or(CostError::Overflow)?;
+        let line_discount_minor = new_line_discounts_minor.get(line_idx).copied().unwrap_or(0);
+        let line_total_minor = validate_line_discount(gross_line_minor, line_discount_minor)?;
+        gate_gross_minor = gate_gross_minor
+            .checked_add(gross_line_minor)
+            .ok_or(CostError::Overflow)?;
+        gate_lines_net_minor = gate_lines_net_minor
+            .checked_add(line_total_minor)
+            .ok_or(CostError::Overflow)?;
+        if product.disposition == Disposition::OneOff && typed_cost.unwrap_or(0) == 0 {
+            has_zero_cost_service = true;
+            zero_cost_service_total_minor = zero_cost_service_total_minor
+                .checked_add(line_total_minor)
+                .ok_or(CostError::Overflow)?;
+        }
+    }
+    let gate_net_minor =
+        validate_invoice_discount(gate_lines_net_minor, new_invoice_discount_minor)?;
+    let gate_total_discount_minor = gate_gross_minor
+        .checked_sub(gate_net_minor)
+        .ok_or(CostError::Overflow)?;
+    let discount_needs_approval = discount_exceeds_limit(
+        gate_gross_minor,
+        gate_total_discount_minor,
+        appearance.discount_limit_pct_num(),
+    );
+    let approval_operation = if has_zero_cost_service || discount_needs_approval {
+        let mut target = original_sale_id.to_string();
+        if has_zero_cost_service {
+            target.push_str(&format!(
+                "|seller_zero_cost_service:{zero_cost_service_total_minor}"
+            ));
+        }
+        if discount_needs_approval {
+            target.push_str(&format!("|sale_discount:{gate_total_discount_minor}"));
+        }
+        ApprovalOperation::new(approval_kind::SALE_EXCHANGE)
+            .with_target(target)
+            .with_amount(if has_zero_cost_service {
+                zero_cost_service_total_minor
+            } else {
+                gate_total_discount_minor
+            })
+    } else {
+        ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(original_sale_id)
+    };
+    let approval = session.require_sensitivity_for(&approval_operation, now)?;
+    let approved_by = approval_service::consume_in_tx(&mut tx, &session, approval)
+        .await?
+        .ok_or(DomainError::OwnerApprovalRequired)?;
 
     // Step 1: Execute the return first so any intact items are restored to stock
     // before the replacement sale consumes stock.
@@ -2844,6 +2945,7 @@ pub async fn inspect_sale_for_return(
             line_no: l.line_no,
             product_id: l.product_id,
             product_name: l.product_name,
+            disposition: l.disposition,
             quantity: l.quantity,
             already_returned_qty,
             remaining_qty,

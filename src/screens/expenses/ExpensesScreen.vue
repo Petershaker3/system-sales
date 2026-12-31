@@ -422,7 +422,7 @@ onMounted(() => {
           :aria-expanded="showNote"
           @click="showNote = !showNote"
         >
-          <Icon name="plus" /> ملاحظة
+          <Icon name="plus" /> ملاحظة<span v-if="noteText.trim() !== ''" data-expenses-note-indicator aria-label="في ملاحظة مكتوبة" style="color: var(--accent-text); font-size: .6rem; margin-inline-start: 4px">●</span>
         </button>
         <input
           v-if="showNote"
@@ -434,6 +434,15 @@ onMounted(() => {
           data-expenses-note
           style="flex: 1; min-width: 180px"
         />
+        <button
+          v-if="showNote && noteText !== ''"
+          type="button"
+          class="btn sm ghost"
+          data-expenses-note-clear
+          @click="noteText = ''"
+        >
+          مسح
+        </button>
         </div>
         <p class="muted" style="margin: 0 0 10px" data-expenses-drawer-note>
           {{ drawerAvailabilityNote(openShiftId) }}
