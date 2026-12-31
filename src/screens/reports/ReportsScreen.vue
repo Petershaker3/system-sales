@@ -195,13 +195,13 @@ function availabilityMessagesFor(input: ReportAvailabilityInput, periodProfit: R
       case 'history_limit': return `وصل سجل المبيعات إلى حد التحميل (${num(HISTORY_LIMIT)} سجل)، لذلك قد تكون هناك فواتير لم تدخل في التحليل.`;
       case 'sales_costs_missing': {
         const missing = missingSalesCostsInWindow(history.value, costWindow);
-        return `بيانات التكلفة أو الربح غير مكتملة في ${num(missing)} فاتورة داخل الفترة المعروضة.`;
+        return `تكلفة ناقصة في ${num(missing)} فاتورة داخل الفترة المعروضة؛ الربح والصافي معروضان حسب المسجل.`;
       }
       case 'sales_reversals': return periodProfit
         ? 'توجد مرتجعات أو إلغاءات. الملخص المؤرخ يعرض أثرها، والتفاصيل والمقارنات تظهر مع تنبيه عند اختلاف مصدرها.'
         : 'توجد مرتجعات أو إلغاءات، وتعذّر تحميل ملخص الحركة؛ تعرض الأقسام المتاحة مع توضيح النقص.';
       case 'sales_history_evidence_missing': return 'دليل بعض الفواتير غير مكتمل. تظل تفاصيل السجل والمقارنات معروضة مع تنبيه، ولا تُستبدل القيم المفقودة بصفر.';
-      case 'repair_profit_missing': return 'بيانات تكلفة أو ربح الصيانة غير مكتملة؛ تعرض بقية الحسابات، وصافي الصيانة يظل غير محسوم.';
+      case 'repair_profit_missing': return 'بيانات تكلفة أو ربح الصيانة غير مكتملة؛ صافي الصيانة معروض حسب المسجل ويحتاج مراجعة.';
     }
   });
 }
@@ -210,7 +210,7 @@ const activeAvailabilityMessages = computed(() => {
   const messages = availabilityMessagesFor(input, eventProfit.value, activeTab.value === 'today' ? dayCostWindow.value : monthCostWindow.value);
   const settled = (activeTab.value === 'today' ? dayState.value : monthState.value) !== 'loading';
   if (settled && activeExpenses.value === null) {
-    messages.push('بيانات المصاريف غير متاحة؛ صافي الفترة يظل غير محسوم حتى يصل مصدر المصاريف.');
+    messages.push('بيانات المصاريف لم تصل؛ صافي الفترة متوقف على مصدر المصاريف.');
   }
   return messages;
 });
@@ -611,6 +611,16 @@ const todayServicesProfitMinor = computed(() => {
   );
 });
 
+/** Services profit as recorded: final net, else the recorded profit. */
+const todayServicesRecordedProfitMinor = computed(() => {
+  const repairs = todayRepairs.value;
+  if (!repairs) return null;
+  const hardware = repairs.hardware.netProfitMinor ?? repairs.hardware.recordedProfitMinor;
+  const software = repairs.software.netProfitMinor ?? repairs.software.recordedProfitMinor;
+  if (hardware == null || software == null) return null;
+  return hardware + software;
+});
+
 const todayExpensesMinor = computed(() => todayExpenses.value?.totalMinor ?? 0);
 const todayDrawerExpensesMinor = computed(() => todayExpenses.value?.drawerMinor ?? 0);
 const todayOutsideExpensesMinor = computed(() => todayExpenses.value?.outsideMinor ?? 0);
@@ -627,7 +637,7 @@ const todayRating = computed(() =>
   rateDay({
     salesMinor: todayData.value.salesMinor,
     goodsProfitMinor: todayGoodsProfitMinor.value,
-    servicesProfitMinor: todayServicesProfitMinor.value,
+    servicesProfitMinor: todayServicesRecordedProfitMinor.value,
     walletFeesMinor: todayServicesFeeMinor.value,
     expensesMinor: todayExpensesMinor.value,
     invoices: todayData.value.invoices,
@@ -649,17 +659,20 @@ const expensesInMonthOnly = computed(() => appearance.expensesDeduct === 'month'
 
 /** One line that says the same thing as the word, in money. */
 const todayRatingLine = computed(() => {
-  if (!todayLegacyNetReady.value) {
-    return todayRepairs.value !== null && todayServicesProfitMinor.value === null
-      ? 'صافي اليوم غير محسوم بسبب تكلفة صيانة غير مكتملة'
-      : 'صافي اليوم غير محسوم لعدم اكتمال أحد مصادر الفترة';
+  const net = dayTopNetMinor.value;
+  if (net === null) {
+    return `صافي اليوم متوقف على مصدر ناقص: ${todayNetBlockerText.value}.`;
   }
   const r = todayRating.value;
-  if (r.idle) return 'لسه مفيش حركة النهارده — التقييم بيبدأ أول ما تبيع أو تستلم شغل';
-  if (r.netMinor < 0) {
-    return `صافي النهارده ${money(r.netMinor)} — المصاريف سبقت الربح`;
+  if (r.idle && !dayNetRecorded.value) return 'لسه مفيش حركة النهارده — التقييم بيبدأ أول ما تبيع أو تستلم شغل';
+  const recorded = dayNetRecorded.value ? ' حسب المسجل' : '';
+  const warning = !daySalesCostsComplete.value && baseState.value === 'ready'
+    ? ' — تكلفة ناقصة في فاتورة مباعة النهارده'
+    : '';
+  if (net < 0) {
+    return `صافي النهارده${recorded} ${money(net)} — المصاريف سبقت الربح${warning}`;
   }
-  return `صافي النهارده ${money(r.netMinor)} بعد ${money(todayExpensesMinor.value)} مصاريف`;
+  return `صافي النهارده${recorded} ${money(net)} بعد ${money(todayExpensesMinor.value)} مصاريف${warning}`;
 });
 
 const dayEventSummaryReady = computed(() => {
@@ -683,18 +696,18 @@ const todayNetBlockerText = computed(() => {
   const reasons: string[] = [];
   const blockers = todayRepairNetBlockers.value;
   if (dayState.value === 'failed') reasons.push('تعذر تحميل بيانات اليوم');
-  if (baseState.value !== 'ready') reasons.push('مصدر التقرير الأساسي غير متاح');
-  else if (!daySalesCostsComplete.value) reasons.push('تكلفة صنف مباع غير مكتملة داخل اليوم');
-  if (todayRepairs.value === null) reasons.push('بيانات الصيانة غير متاحة');
-  if (dayWalletFeesByEvent.value === null) reasons.push('رسوم المحافظ غير متاحة');
-  if (todayExpenses.value === null) reasons.push('بيانات المصروفات غير متاحة');
+  if (baseState.value !== 'ready') reasons.push('مصدر التقرير الأساسي لم يصل بعد');
+  else if (!daySalesCostsComplete.value) reasons.push(`تكلفة ناقصة في ${num(missingSalesCostsInWindow(history.value, dayCostWindow.value))} فاتورة داخل اليوم`);
+  if (todayRepairs.value === null) reasons.push('بيانات الصيانة لم تصل بعد');
+  if (dayWalletFeesByEvent.value === null) reasons.push('رسوم المحافظ لم تصل بعد');
+  if (todayExpenses.value === null) reasons.push('بيانات المصروفات لم تصل بعد');
   if (blockers && blockers.unavailableBuckets > 0) {
     const parts: string[] = [];
     if (blockers.pendingPartsCount > 0) parts.push(`تسوية قطع معلقة: ${num(blockers.pendingPartsCount)}`);
-    if (blockers.unresolvedRefundCount > 0) parts.push(`استرداد غير محسوم: ${num(blockers.unresolvedRefundCount)}`);
+    if (blockers.unresolvedRefundCount > 0) parts.push(`استرداد معلّق: ${num(blockers.unresolvedRefundCount)}`);
     reasons.push(parts.length > 0 ? parts.join('، ') : 'بيانات ربح الصيانة غير مكتملة');
   }
-  return reasons.length > 0 ? reasons.join('، ') : 'تعذر اعتماد صافي اليوم من البيانات الحالية';
+  return reasons.length > 0 ? reasons.join('، ') : 'بيانات اليوم لسه بتتحمّل';
 });
 
 const dayRecordedNet = computed<number | null>(() => {
@@ -756,59 +769,80 @@ const monthRepairNetBlockers = computed(() => {
 const monthRepairNetBlockerText = computed(() => {
   const blockers = monthRepairNetBlockers.value;
   const reasons: string[] = [];
-  if (baseState.value !== 'ready') reasons.push('مصدر التقرير الأساسي غير متاح');
-  else if (!monthSalesCostsComplete.value) reasons.push('تكلفة صنف مباع غير مكتملة داخل الشهر');
+  if (baseState.value !== 'ready') reasons.push('مصدر التقرير الأساسي لم يصل بعد');
+  else if (!monthSalesCostsComplete.value) reasons.push(`تكلفة ناقصة في ${num(missingSalesCostsInWindow(history.value, monthCostWindow.value))} فاتورة داخل الشهر`);
   if (monthState.value === 'failed') reasons.push('تعذر تحميل بيانات الشهر');
-  if (monthRepairs.value === null) reasons.push('بيانات الصيانة غير متاحة');
-  if (monthWalletFeesByEvent.value === null) reasons.push('رسوم المحافظ غير متاحة');
-  if (monthExpenses.value === null) reasons.push('بيانات المصروفات غير متاحة');
+  if (monthRepairs.value === null) reasons.push('بيانات الصيانة لم تصل بعد');
+  if (monthWalletFeesByEvent.value === null) reasons.push('رسوم المحافظ لم تصل بعد');
+  if (monthExpenses.value === null) reasons.push('بيانات المصروفات لم تصل بعد');
   if (blockers && blockers.unavailableBuckets > 0) {
     const parts: string[] = [];
     if (blockers.pendingPartsCount > 0) {
       parts.push(`تسوية قطع معلقة: ${num(blockers.pendingPartsCount)}`);
     }
     if (blockers.unresolvedRefundCount > 0) {
-      parts.push(`استرداد غير محسوم: ${num(blockers.unresolvedRefundCount)}`);
+      parts.push(`استرداد معلّق: ${num(blockers.unresolvedRefundCount)}`);
     }
     reasons.push(parts.length > 0 ? parts.join('، ') : 'بيانات ربح الصيانة غير مكتملة');
   }
-  return reasons.length > 0 ? reasons.join('، ') : 'تعذر اعتماد قيمة الصافي من البيانات الحالية';
+  return reasons.length > 0 ? reasons.join('، ') : 'بيانات الشهر لسه بتتحمّل';
 });
 
 /**
  * What the month made after the money that left it (`ADR-047`). Like the
  * day, a repair bucket whose final net is still open (pending parts or an
  * unresolved refund) contributes its recorded profit and the result is
- * labelled «حسب المسجل» instead of the month net disappearing.
+ * labelled «حسب المسجل» instead of the month net disappearing. A sale
+ * with no recorded cost does the same (owner, 2026-12-31): the recorded
+ * profit shows with a «تكلفة ناقصة» warning, never «غير محسوم». Only a
+ * source that never loaded keeps the net null.
  */
 const monthNet = computed(() => {
-  if (!monthSalesCostsComplete.value || monthState.value !== 'ready') return null;
+  if (baseState.value !== 'ready' || monthState.value !== 'ready') return null;
   return periodNetProfit({
     goodsProfitMinor: monthRep.value.T.profitMinor,
     hardware: monthRepairs.value?.hardware,
     software: monthRepairs.value?.software,
     walletFeesMinor: monthWalletFeesByEvent.value,
     expensesMinor: monthExpenses.value?.totalMinor,
+    goodsCostsComplete: monthSalesCostsComplete.value,
   });
 });
 const monthNetMinor = computed(() => monthNet.value?.netMinor ?? null);
 const monthNetRecorded = computed(() => monthNet.value?.recorded ?? false);
 
+/**
+ * Day net from the loaded sources alone, recorded profit included — the
+ * last fallback so a missing cost or an open repair bucket never hides
+ * the day's net behind «غير محسوم» (owner, 2026-12-31).
+ */
+const dayPeriodNet = computed(() => {
+  if (baseState.value !== 'ready' || dayState.value !== 'ready') return null;
+  return periodNetProfit({
+    goodsProfitMinor: todayData.value.profitMinor,
+    hardware: todayRepairs.value?.hardware,
+    software: todayRepairs.value?.software,
+    walletFeesMinor: dayWalletFeesByEvent.value,
+    expensesMinor: expensesInMonthOnly.value ? 0 : todayExpenses.value?.totalMinor,
+    goodsCostsComplete: daySalesCostsComplete.value,
+  });
+});
+
 /** Day net for the top summary: final, else event-based, else recorded. */
 const dayTopNetMinor = computed<number | null>(() =>
   todayLegacyNetReady.value
     ? todayNetProfitMinor.value
-    : (dayEventRating.value?.netMinor ?? dayRecordedNet.value),
+    : (dayEventRating.value?.netMinor ?? dayRecordedNet.value ?? dayPeriodNet.value?.netMinor ?? null),
 );
+/** «حسب المسجل» whenever the shown day net is not the final legacy net. */
 const dayNetRecorded = computed(() =>
-  !todayLegacyNetReady.value && !dayEventRating.value &&
-  dayRecordedNet.value !== null &&
-  (todayRepairs.value?.hardware.netProfitMinor == null ||
-    todayRepairs.value?.software.netProfitMinor == null),
+  dayTopNetMinor.value !== null && !todayLegacyNetReady.value,
 );
 
-// ملخص الأرباح العام أول الشاشة: نفس قيم الكروت التفصيلية تحت، والقيمة اللي
-// مصدرها مش جاهز بتفضل null وتتعرض «غير متاح» — مش صفر.
+// ملخص الأرباح العام أول الشاشة: نفس قيم الكروت التفصيلية تحت. الربح
+// والصافي بيظهروا حسب المسجل طول ما البيانات اتحمّلت، و«تكلفة ناقصة»
+// تحذير جنب الرقم مش سبب يخفيه. القيمة اللي مصدرها ما وصلش بتفضل null
+// وتتعرض «مصدر ناقص» — مش صفر.
 const reportsSummary = computed(() =>
   reportsSummaryItems(
     activeTab.value,
@@ -816,15 +850,13 @@ const reportsSummary = computed(() =>
       ? {
           salesMinor: baseState.value === 'ready' ? todayData.value.salesMinor : null,
           invoices: baseState.value === 'ready' ? todayData.value.invoices : null,
-          profitMinor: daySalesCostsComplete.value ? todayData.value.profitMinor : null,
-          netProfitMinor: todayLegacyNetReady.value
-            ? todayNetProfitMinor.value
-            : (dayEventRating.value?.netMinor ?? null),
+          profitMinor: baseState.value === 'ready' ? todayData.value.profitMinor : null,
+          netProfitMinor: dayTopNetMinor.value,
         }
       : {
           salesMinor: baseState.value === 'ready' ? monthRep.value.T.salesMinor : null,
           invoices: baseState.value === 'ready' ? monthRep.value.T.invoices : null,
-          profitMinor: monthSalesCostsComplete.value ? monthRep.value.T.profitMinor : null,
+          profitMinor: baseState.value === 'ready' ? monthRep.value.T.profitMinor : null,
           netProfitMinor: monthNetMinor.value,
         },
   ),
@@ -850,8 +882,8 @@ const dailyWhatsAppSummaryText = computed(() => {
       `ملخص اليوم حسب المسجل: ${fmtLong(dayDate.value)}، ${appearance.shopName || 'المحل'}`,
       `صافي مبيعات البضاعة: ${money(dayEventProfit.value.netSalesMinor)}.`,
       `مجمل ربح البضاعة: ${money(dayEventProfit.value.grossProfitMinor)}.`,
-      `ربح الصيانة حسب المسجل: ${hardware == null ? 'غير متاح' : money(hardware)}.`,
-      `ربح السوفت وير حسب المسجل: ${software == null ? 'غير متاح' : money(software)}.`,
+      `ربح الصيانة حسب المسجل: ${hardware == null ? 'لا يوجد ربح مسجل' : money(hardware)}.`,
+      `ربح السوفت وير حسب المسجل: ${software == null ? 'لا يوجد ربح مسجل' : money(software)}.`,
       `عمولات المحافظ: ${money(dayWalletFeesByEvent.value!)}.`,
       expensesInMonthOnly.value ? 'المصاريف تخص ملخص الشهر حسب إعداد المحل.' : `مصاريف اليوم: ${money(todayExpensesMinor.value)}.`,
       `صافي اليوم حسب المسجل: ${money(dayRecordedNet.value)}.`,
@@ -1388,7 +1420,7 @@ function exportCsv(): void {
     ['إيراد السوفت وير (ج.م)', String(monthSoftwareRevenueMinor.value / 100)],
     ['عمولات المحافظ (ج.م)', String(monthWalletFeesMinor.value / 100)],
     ['مصاريف الشهر (ج.م)', String(monthExpensesMinor.value / 100)],
-    [monthNetRecorded.value ? 'صافي الشهر حسب المسجل التقديري غير المُطابَق (ج.م)' : 'صافي الشهر التقديري غير المُطابَق (ج.م)', monthNetMinor.value === null ? 'غير محسوم' : String(monthNetMinor.value / 100)],
+    [monthNetRecorded.value ? 'صافي الشهر حسب المسجل التقديري غير المُطابَق (ج.م)' : 'صافي الشهر التقديري غير المُطابَق (ج.م)', monthNetMinor.value === null ? 'مصدر ناقص' : String(monthNetMinor.value / 100)],
   ];
   const csv = lines.map((row) => row.join(',')).join('\n');
   if (
@@ -1519,11 +1551,11 @@ onBeforeUnmount(() => {
           class="rts-net num"
           :class="{ 'danger-t': dayTopNetMinor !== null && dayTopNetMinor < 0 }"
           data-reports-top-day-net
-        >{{ dayTopNetMinor === null ? 'غير محسوم' : money(dayTopNetMinor) }}</strong>
+        >{{ dayTopNetMinor === null ? (baseState === 'loading' || dayState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : money(dayTopNetMinor) }}</strong>
         <div class="rts-sub">
           مبيعات {{ money(todayData.salesMinor) }} · ربح البضاعة
-          {{ daySalesCostsComplete ? money(todayData.profitMinor) : 'غير متاح' }} ·
-          {{ num(todayData.invoices) }} فاتورة<template v-if="dayNetRecorded"> · حسب المسجل</template>
+          {{ money(todayData.profitMinor) }} ·
+          {{ num(todayData.invoices) }} فاتورة<template v-if="dayNetRecorded"> · حسب المسجل</template><template v-if="baseState === 'ready' && !daySalesCostsComplete"> — تكلفة ناقصة</template>
         </div>
       </div>
       <div class="rts-panel month" data-reports-top-month>
@@ -1535,11 +1567,11 @@ onBeforeUnmount(() => {
           class="rts-net num"
           :class="{ 'danger-t': monthNetMinor !== null && monthNetMinor < 0 }"
           data-reports-top-month-net
-        >{{ monthNetMinor === null ? 'غير محسوم' : money(monthNetMinor) }}</strong>
+        >{{ monthNetMinor === null ? (baseState === 'loading' || monthState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : money(monthNetMinor) }}</strong>
         <div class="rts-sub">
           مبيعات {{ money(monthRep.T.salesMinor) }} · ربح البضاعة
-          {{ monthSalesCostsComplete ? money(monthRep.T.profitMinor) : 'غير متاح' }} ·
-          {{ num(monthRep.T.invoices) }} فاتورة<template v-if="monthNetRecorded"> · حسب المسجل</template>
+          {{ money(monthRep.T.profitMinor) }} ·
+          {{ num(monthRep.T.invoices) }} فاتورة<template v-if="monthNetRecorded"> · حسب المسجل</template><template v-if="baseState === 'ready' && !monthSalesCostsComplete"> — تكلفة ناقصة</template>
         </div>
       </div>
       <div class="rts-items">
@@ -1551,7 +1583,7 @@ onBeforeUnmount(() => {
         >
           <span>{{ item.label }}</span>
           <b class="num" :class="{ 'danger-t': item.key === 'net-profit' && item.value !== null && item.value < 0 }">
-            {{ item.value === null ? 'غير متاح' : item.kind === 'count' ? num(item.value) : money(item.value) }}
+            {{ item.value === null ? (baseState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : item.kind === 'count' ? num(item.value) : money(item.value) }}
           </b>
         </div>
       </div>
@@ -1561,7 +1593,7 @@ onBeforeUnmount(() => {
       <p v-if="activeAvailability === 'loading'">بيتحمّل التقرير…</p>
       <template v-else>
         <p v-if="activeTab === 'today' && dayEventRating">تفاصيل المنتجات وطرق الدفع والمقارنات التاريخية غير مكتملة. صافي اليوم والتقييم وملخص واتساب أدناه محسوبة من الحركات المؤرخة، ولم نستبدل أي قيمة مفقودة بصفر:</p>
-        <p v-else>التقرير يعرض البيانات المتاحة، والتحذيرات التالية تشرح الحقول غير المكتملة. التصدير والطباعة يظلان متاحين، والقيمة التي لم يصل مصدرها تظهر فارغة أو غير متاحة بدل الصفر:</p>
+        <p v-else>التقرير يعرض البيانات المتاحة، والربح والصافي حسب المسجل، والتحذيرات التالية تشرح النقص. التصدير والطباعة يظلان متاحين، والقيمة التي لم يصل مصدرها تظهر «مصدر ناقص» بدل الصفر:</p>
         <ul data-reports-unavailable-reasons>
           <li v-for="message in activeAvailabilityMessages" :key="message">{{ message }}</li>
         </ul>
@@ -1720,13 +1752,13 @@ onBeforeUnmount(() => {
               <tr>
                 <th scope="row">صيانة هاردوير</th>
                 <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.hardware.totalRevenueMinor) }}</td>
-                <td>{{ activeRepairReport?.hardware.recordedProfitMinor == null ? (activeRepairReport == null && activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.hardware.recordedProfitMinor) }}<span v-if="activeRepairReport?.hardware.netProfitMinor === null">، حسب المسجل ويحتاج مراجعة</span></td>
+                <td>{{ activeRepairReport?.hardware.recordedProfitMinor == null ? (activeRepairReport == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : 'لا يوجد ربح مسجل') : money(activeRepairReport.hardware.recordedProfitMinor) }}<span v-if="activeRepairReport?.hardware.netProfitMinor === null">، حسب المسجل ويحتاج مراجعة</span></td>
                 <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'بيتحمّل المصدر…' : 'تعذر تحميل المصدر') : `${num(activeRepairReport.hardware.deliveredCount)} تسليم` }}</td>
               </tr>
               <tr>
                 <th scope="row">سوفت وير</th>
                 <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.software.totalRevenueMinor) }}</td>
-                <td>{{ activeRepairReport?.software.recordedProfitMinor == null ? (activeRepairReport == null && activePeriodState === 'loading' ? 'جاري التحميل…' : 'غير متاح') : money(activeRepairReport.software.recordedProfitMinor) }}<span v-if="activeRepairReport?.software.netProfitMinor === null">، حسب المسجل ويحتاج مراجعة</span></td>
+                <td>{{ activeRepairReport?.software.recordedProfitMinor == null ? (activeRepairReport == null ? (activePeriodState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : 'لا يوجد ربح مسجل') : money(activeRepairReport.software.recordedProfitMinor) }}<span v-if="activeRepairReport?.software.netProfitMinor === null">، حسب المسجل ويحتاج مراجعة</span></td>
                 <td>{{ activeRepairReport == null ? (activePeriodState === 'loading' ? 'بيتحمّل المصدر…' : 'تعذر تحميل المصدر') : `${num(activeRepairReport.software.deliveredCount)} تسليم` }}</td>
               </tr>
               <tr>
@@ -1744,7 +1776,7 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
         </div>
-        <p class="muted">تكلفة غير متاحة تظهر كغير متاح. التقرير معاينة تشغيلية، ولا يثبت مطابقة النقدية أو المخزون.</p>
+        <p class="muted">الربح معروض حسب المسجل، و«تكلفة ناقصة» تحذير جنب الرقم. التقرير معاينة تشغيلية، ولا يثبت مطابقة النقدية أو المخزون.</p>
       </section>
       <p>الجدول يعرض البضاعة والصيانة والسوفت وير وعمولات المحافظ والمصروفات كل قسم على حدة. الأرقام لا تثبت مطابقة النقدية أو المخزون. تفاصيل المنتجات والرسوم البيانية القديمة تعرض سجل الفواتير، وقد تختلف عن صافي الحركات المؤرخة عند وجود مرتجع أو إلغاء.</p>
     </section>
@@ -1894,17 +1926,17 @@ onBeforeUnmount(() => {
       <section
         v-show="activeSection === 'day-overview'"
         class="card day-rating"
-        :class="!todayLegacyNetReady ? 'warn' : todayRating.tone"
+        :class="dayNetRecorded || dayTopNetMinor === null ? 'warn' : todayRating.tone"
         data-reports-day-rating
-        :data-day-rating="!todayLegacyNetReady ? 'incomplete' : todayRating.key"
+        :data-day-rating="dayTopNetMinor === null ? 'incomplete' : todayRating.key"
       >
         <div class="dr-word">
           <small>تقييم النهارده</small>
-          <strong data-day-rating-word>{{ !todayLegacyNetReady ? 'غير محسوم' : todayRating.word }}</strong>
+          <strong data-day-rating-word>{{ dayTopNetMinor === null ? (baseState === 'loading' || dayState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : todayRating.word }}</strong>
         </div>
         <div class="dr-body">
           <p class="dr-line" data-day-rating-line>{{ todayRatingLine }}</p>
-          <ul v-if="todayLegacyNetReady && todayRating.reasons.length" class="dr-reasons">
+          <ul v-if="dayTopNetMinor !== null && todayRating.reasons.length" class="dr-reasons">
             <li v-for="(why, i) in todayRating.reasons" :key="i">{{ why }}</li>
           </ul>
         </div>
@@ -1917,7 +1949,7 @@ onBeforeUnmount(() => {
         role="status"
         data-reports-day-net-blocker
       >
-        <p>صافي اليوم غير محسوم بسبب {{ todayNetBlockerText }}.</p>
+        <p>{{ dayTopNetMinor !== null ? `صافي اليوم حسب المسجل وقد يتغير بعد المراجعة: ${todayNetBlockerText}.` : `صافي اليوم متوقف على مصدر ناقص: ${todayNetBlockerText}.` }}</p>
         <button
           v-if="(todayRepairNetBlockers?.pendingPartsCount ?? 0) > 0"
           type="button"
@@ -1946,7 +1978,7 @@ onBeforeUnmount(() => {
             </span>
             <span class="sp"></span>
             <b class="num">{{ money(todayData.salesMinor) }}</b>
-            <small class="muted">ربح {{ daySalesCostsComplete ? money(todayGoodsProfitMinor) : 'غير متاح' }}</small>
+            <small class="muted">ربح {{ money(todayGoodsProfitMinor) }}<template v-if="baseState === 'ready' && !daySalesCostsComplete"> حسب المسجل — تكلفة ناقصة</template></small>
           </div>
           <div class="li" data-day-section="hardware">
             <span>صيانة</span>
@@ -1954,7 +1986,7 @@ onBeforeUnmount(() => {
             <b class="num">{{ todayRepairs == null ? 'غير متاح' : money(todayHardwareRevenueMinor) }}</b>
             <small class="muted">
               صافي
-              {{ todayRepairs?.hardware.netProfitMinor == null ? 'غير محسوم' : money(todayRepairs.hardware.netProfitMinor) }}
+              {{ todayRepairs == null ? 'مصدر ناقص' : (todayRepairs.hardware.netProfitMinor ?? todayRepairs.hardware.recordedProfitMinor) == null ? 'لا يوجد ربح مسجل' : money((todayRepairs.hardware.netProfitMinor ?? todayRepairs.hardware.recordedProfitMinor)!) }}<template v-if="todayRepairs?.hardware.netProfitMinor == null && todayRepairs?.hardware.recordedProfitMinor != null"> حسب المسجل</template>
             </small>
           </div>
           <div class="li" data-day-section="software">
@@ -1963,7 +1995,7 @@ onBeforeUnmount(() => {
             <b class="num">{{ todayRepairs == null ? 'غير متاح' : money(todaySoftwareRevenueMinor) }}</b>
             <small class="muted">
               صافي
-              {{ todayRepairs?.software.netProfitMinor == null ? 'غير محسوم' : money(todayRepairs.software.netProfitMinor) }}
+              {{ todayRepairs == null ? 'مصدر ناقص' : (todayRepairs.software.netProfitMinor ?? todayRepairs.software.recordedProfitMinor) == null ? 'لا يوجد ربح مسجل' : money((todayRepairs.software.netProfitMinor ?? todayRepairs.software.recordedProfitMinor)!) }}<template v-if="todayRepairs?.software.netProfitMinor == null && todayRepairs?.software.recordedProfitMinor != null"> حسب المسجل</template>
             </small>
           </div>
           <div class="li" data-day-section="wallets">
@@ -1985,11 +2017,11 @@ onBeforeUnmount(() => {
             </small>
           </div>
         </div>
-        <div class="dr-total" :class="!todayLegacyNetReady ? 'warn' : todayRating.netMinor < 0 ? 'danger-t' : 'ok-t'">
+        <div class="dr-total" :class="dayTopNetMinor === null || dayNetRecorded ? 'warn' : dayTopNetMinor < 0 ? 'danger-t' : 'ok-t'">
           <span data-day-net-label>
-            {{ expensesInMonthOnly ? 'صافي النهارده قبل المصاريف (المصاريف في ملخص الشهر)' : 'صافي النهارده بعد المصاريف' }}
+            {{ expensesInMonthOnly ? 'صافي النهارده قبل المصاريف (المصاريف في ملخص الشهر)' : 'صافي النهارده بعد المصاريف' }}<template v-if="dayNetRecorded"> — حسب المسجل</template>
           </span>
-          <strong class="num" data-day-net>{{ !todayLegacyNetReady ? 'غير محسوم' : money(todayRating.netMinor) }}</strong>
+          <strong class="num" data-day-net>{{ dayTopNetMinor === null ? (baseState === 'loading' || dayState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : money(dayTopNetMinor) }}</strong>
         </div>
       </section>
 
@@ -2025,29 +2057,24 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="card kpi" data-reports-today-kpi="profit">
-          <div class="label">الربح</div>
-          <div class="value num">{{ daySalesCostsComplete ? money(todayData.profitMinor) : 'غير متاح' }}</div>
+          <div class="label">الربح<template v-if="baseState === 'ready' && !daySalesCostsComplete"> حسب المسجل</template></div>
+          <div class="value num">{{ money(todayData.profitMinor) }}</div>
           <div class="sub muted">
-            هامش
-            {{
-              daySalesCostsComplete
-                ? `${num(todayData.salesMinor ? Math.round((todayData.profitMinor / todayData.salesMinor) * 100) : 0)}%`
-                : 'غير متاح'
-            }}
+            هامش {{ num(todayData.salesMinor ? Math.round((todayData.profitMinor / todayData.salesMinor) * 100) : 0) }}%<template v-if="baseState === 'ready' && !daySalesCostsComplete"> — تكلفة ناقصة</template>
           </div>
         </div>
 
         <div class="card kpi" data-reports-today-kpi="net-profit">
-          <div class="label">صافي الربح</div>
-          <div class="value num" :class="{ 'danger-t': todayLegacyNetReady && todayNetProfitMinor < 0 }">
-            {{ !todayLegacyNetReady ? 'غير مكتمل' : money(todayNetProfitMinor) }}
+          <div class="label">صافي الربح<template v-if="dayNetRecorded"> حسب المسجل</template></div>
+          <div class="value num" :class="{ 'danger-t': dayTopNetMinor !== null && dayTopNetMinor < 0 }">
+            {{ dayTopNetMinor === null ? (baseState === 'loading' || dayState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : money(dayTopNetMinor) }}
           </div>
           <div class="sub muted" data-today-net-sub>
             {{
               expensesInMonthOnly
                 ? 'قبل المصاريف — المصاريف بتظهر في ملخص الشهر'
                 : todayExpenses == null
-                  ? 'مصدر المصروفات غير متاح'
+                  ? 'مصدر المصروفات لم يصل بعد'
                   : `بعد ${money(todayExpensesMinor)} مصاريف النهارده`
             }}
           </div>
@@ -2411,11 +2438,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="card kpi" data-reports-kpi="profit">
-          <div class="label">الربح</div>
-          <div class="value num">{{ monthSalesCostsComplete ? money(monthRep.T.profitMinor) : 'غير متاح' }}</div>
-          <div class="sub muted">هامش {{ monthSalesCostsComplete ? `${num(monthMarginPct)}%` : 'غير متاح' }}</div>
+          <div class="label">الربح<template v-if="baseState === 'ready' && !monthSalesCostsComplete"> حسب المسجل</template></div>
+          <div class="value num">{{ money(monthRep.T.profitMinor) }}</div>
+          <div class="sub muted">هامش {{ num(monthMarginPct) }}%<template v-if="baseState === 'ready' && !monthSalesCostsComplete"> — تكلفة ناقصة</template></div>
           <div
-            v-if="monthSalesCostsComplete && chProfit !== null"
+            v-if="chProfit !== null"
             class="sub"
             :class="chProfit >= 0 ? 'ok-t' : 'danger-t'"
           >
@@ -2425,11 +2452,11 @@ onBeforeUnmount(() => {
         </div>
 
         <div class="card kpi" data-reports-kpi="net-profit">
-          <div class="label">صافي الربح</div>
+          <div class="label">صافي الربح<template v-if="monthNetRecorded"> حسب المسجل</template></div>
           <div class="value num" :class="{ 'danger-t': monthNetMinor !== null && monthNetMinor < 0 }">
-            {{ monthNetMinor === null ? 'غير محسوم' : money(monthNetMinor) }}
+            {{ monthNetMinor === null ? (baseState === 'loading' || monthState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : money(monthNetMinor) }}
           </div>
-          <div class="sub muted">{{ monthExpenses == null ? 'مصدر المصروفات غير متاح' : `بعد ${money(monthExpensesMinor)} مصاريف الشهر` }}<template v-if="monthNetRecorded"> · حسب المسجل</template></div>
+          <div class="sub muted">{{ monthExpenses == null ? 'مصدر المصروفات لم يصل بعد' : `بعد ${money(monthExpensesMinor)} مصاريف الشهر` }}<template v-if="monthNetRecorded"> · حسب المسجل</template><template v-if="baseState === 'ready' && !monthSalesCostsComplete"> — تكلفة ناقصة</template></div>
         </div>
 
         <div
@@ -2838,7 +2865,7 @@ onBeforeUnmount(() => {
               <template v-else>
                 {{ num(monthRepairs.hardware.deliveredCount) }} جهاز مُسلّم ·
                 صافي ربح
-                {{ monthRepairs.hardware.netProfitMinor == null ? 'غير محسوم' : money(monthRepairs.hardware.netProfitMinor) }}
+                {{ (monthRepairs.hardware.netProfitMinor ?? monthRepairs.hardware.recordedProfitMinor) == null ? 'لا يوجد ربح مسجل' : money((monthRepairs.hardware.netProfitMinor ?? monthRepairs.hardware.recordedProfitMinor)!) }}<template v-if="monthRepairs.hardware.netProfitMinor == null && monthRepairs.hardware.recordedProfitMinor != null"> حسب المسجل</template>
               </template>
             </div>
           </div>
@@ -2851,7 +2878,7 @@ onBeforeUnmount(() => {
               <template v-else>
                 {{ num(monthRepairs.software.deliveredCount) }} عملية سوفت ·
                 صافي ربح
-                {{ monthRepairs.software.netProfitMinor == null ? 'غير محسوم' : money(monthRepairs.software.netProfitMinor) }}
+                {{ (monthRepairs.software.netProfitMinor ?? monthRepairs.software.recordedProfitMinor) == null ? 'لا يوجد ربح مسجل' : money((monthRepairs.software.netProfitMinor ?? monthRepairs.software.recordedProfitMinor)!) }}<template v-if="monthRepairs.software.netProfitMinor == null && monthRepairs.software.recordedProfitMinor != null"> حسب المسجل</template>
               </template>
             </div>
           </div>
@@ -2879,7 +2906,7 @@ onBeforeUnmount(() => {
 
         <div class="dr-total" :class="monthNetMinor === null ? 'warn' : monthNetMinor < 0 ? 'danger-t' : 'ok-t'">
           <span>صافي الشهر بعد المصاريف (كل الأقسام)<template v-if="monthNetRecorded"> — حسب المسجل</template></span>
-          <strong class="num" data-reports-month-net>{{ monthNetMinor === null ? 'غير محسوم' : money(monthNetMinor) }}</strong>
+          <strong class="num" data-reports-month-net>{{ monthNetMinor === null ? (baseState === 'loading' || monthState === 'loading' ? 'جاري التحميل…' : 'مصدر ناقص') : money(monthNetMinor) }}</strong>
         </div>
       </div>
 
@@ -2994,8 +3021,8 @@ onBeforeUnmount(() => {
                     {{ chgFormat(m.ch).text }}
                   </span>
                 </td>
-                <td class="ta-n num">{{ m.costsComplete ? money(m.profitMinor) : 'غير متاح' }}</td>
-                <td class="ta-n num">{{ m.costsComplete ? `${num(m.margin)}%` : 'غير متاح' }}</td>
+                <td class="ta-n num">{{ money(m.profitMinor) }}<small v-if="!m.costsComplete" class="muted"> حسب المسجل — تكلفة ناقصة</small></td>
+                <td class="ta-n num">{{ num(m.margin) }}%</td>
                 <td class="ta-n num">{{ num(m.invoices) }}</td>
                 <td class="ta-n num">{{ money(m.perDayMinor) }}</td>
               </tr>

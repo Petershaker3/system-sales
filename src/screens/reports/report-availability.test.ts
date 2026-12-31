@@ -244,4 +244,18 @@ test('month net falls back to recorded repair profit and says so', async () => {
     ...base, expensesMinor: null,
     hardware: { netProfitMinor: 1 }, software: { netProfitMinor: 1 },
   }), null);
+  // A sale with no recorded cost (owner, 2026-12-31): the recorded goods
+  // profit still shows in the net, labelled recorded («تكلفة ناقصة» is a
+  // warning beside the number) — never hidden as unavailable.
+  assert.deepEqual(periodNetProfit({
+    ...base, goodsCostsComplete: false,
+    hardware: { netProfitMinor: 20_000, recordedProfitMinor: 20_000 },
+    software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
+  }), { netMinor: 97_000, recorded: true });
+  // Incomplete costs plus an open repair bucket: one recorded net.
+  assert.deepEqual(periodNetProfit({
+    ...base, goodsCostsComplete: false,
+    hardware: { netProfitMinor: null, recordedProfitMinor: 18_000 },
+    software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
+  }), { netMinor: 95_000, recorded: true });
 });

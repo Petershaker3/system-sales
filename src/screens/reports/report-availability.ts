@@ -62,8 +62,12 @@ export interface PeriodNetProfit {
  * A period's net the way the day already shows it: when a repair bucket's
  * final net is still open (pending parts or an unresolved refund), the
  * recorded profit stands in and the result is labelled «حسب المسجل»
- * instead of vanishing. A bucket with neither value keeps the net
- * unavailable — missing is never read as zero.
+ * instead of vanishing. The same for goods: a sale whose cost was never
+ * recorded contributes its recorded profit (the aggregator sums what is
+ * recorded) and flags the result recorded — «تكلفة ناقصة» is a warning
+ * beside the number, never a reason to hide it (owner, 2026-12-31).
+ * A bucket with neither value keeps the net unavailable — a source that
+ * never loaded is not read as zero.
  */
 export function periodNetProfit(input: {
   readonly goodsProfitMinor: number | null | undefined;
@@ -71,6 +75,8 @@ export function periodNetProfit(input: {
   readonly software: RepairProfitBucket | null | undefined;
   readonly walletFeesMinor: number | null | undefined;
   readonly expensesMinor: number | null | undefined;
+  /** False when a sale in the period has no recorded cost. */
+  readonly goodsCostsComplete?: boolean;
 }): PeriodNetProfit | null {
   const hardware = input.hardware?.netProfitMinor ?? input.hardware?.recordedProfitMinor;
   const software = input.software?.netProfitMinor ?? input.software?.recordedProfitMinor;
@@ -86,6 +92,7 @@ export function periodNetProfit(input: {
   return {
     netMinor,
     recorded:
+      input.goodsCostsComplete === false ||
       (input.hardware?.netProfitMinor == null && input.hardware?.recordedProfitMinor != null) ||
       (input.software?.netProfitMinor == null && input.software?.recordedProfitMinor != null),
   };
