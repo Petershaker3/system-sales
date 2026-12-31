@@ -59,6 +59,8 @@ const saving = ref(false);
 const category = ref('');
 const amountText = ref('');
 const noteText = ref('');
+/** Note is minor: hidden behind a small button beside the source toggle. */
+const showNote = ref(false);
 const chosenPaidFrom = ref<PaidFrom>('outside');
 const fixedExpenses = ref<FixedExpense[]>([]);
 const fixedStorageError = ref('');
@@ -227,6 +229,7 @@ function fillFixed(entry: FixedExpense): boolean {
   category.value = entry.category;
   amountText.value = entry.amountMinor === null ? '' : moneyInputValue(entry.amountMinor);
   noteText.value = entry.note ?? '';
+  showNote.value = noteText.value !== '';
   chosenPaidFrom.value = entry.paidFrom;
   toast('راجع البند والمصدر ثم سجّل المصروف', 'info');
   return true;
@@ -391,18 +394,8 @@ onMounted(() => {
             data-expenses-amount
           />
         </label>
-        <label class="field">
-          <span>ملاحظة (اختياري)</span>
-          <input
-            v-model="noteText"
-            type="text"
-            maxlength="300"
-            placeholder="مثال: إيجار شهر أكتوبر — دفعت لمحمد"
-            data-expenses-note
-          />
-        </label>
-
-        <div class="seg" role="radiogroup" aria-label="مصدر الفلوس" style="margin: 4px 0 8px">
+        <div class="row" style="gap: 8px; align-items: center; margin: 4px 0 8px; flex-wrap: wrap">
+        <div class="seg" role="radiogroup" aria-label="مصدر الفلوس">
           <button
             type="button"
             :class="{ active: paidFrom === 'outside' }"
@@ -421,6 +414,26 @@ onMounted(() => {
           >
             من الدرج
           </button>
+        </div>
+        <button
+          type="button"
+          class="btn sm ghost"
+          data-expenses-note-toggle
+          :aria-expanded="showNote"
+          @click="showNote = !showNote"
+        >
+          <Icon name="plus" /> ملاحظة
+        </button>
+        <input
+          v-if="showNote"
+          v-model="noteText"
+          type="text"
+          maxlength="300"
+          placeholder="ملاحظة (اختياري) — مثال: دفعت لمحمد"
+          class="in sm"
+          data-expenses-note
+          style="flex: 1; min-width: 180px"
+        />
         </div>
         <p class="muted" style="margin: 0 0 10px" data-expenses-drawer-note>
           {{ drawerAvailabilityNote(openShiftId) }}

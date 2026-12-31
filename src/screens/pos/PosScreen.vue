@@ -58,6 +58,7 @@ import { posSnapshot, rememberPosSnapshot } from './pos-cache';
 import { isSellableInPos, posOnHand } from './sellable';
 import { holdPendingTradeIn, takePendingTradeIn, tradeInByInvoiceId as sharedTradeInByInvoiceId } from './pendingTradeIn';
 import ServicesModal from './ServicesModal.vue';
+import QuickExpenseModal from './QuickExpenseModal.vue';
 import { exactCashPayments } from './payments';
 import VariantPickerModal from './VariantPickerModal.vue';
 import { collapseFamilies, familyPriceSummary, type PosTileEntry } from './variants';
@@ -86,7 +87,7 @@ const query = ref('');
 const highlighted = ref(0);
 const chip = ref<string>('top');
 const modal = ref<
-  null | 'pay' | 'qty' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns' | 'part-service'
+  null | 'pay' | 'qty' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns' | 'part-service' | 'quick-expense'
 >(null);
 /** «إضافة صيانة / سوفت وير» من غير ما يسيب الفاتورة (2026-11-02). */
 const quickRepair = ref(false);
@@ -1373,6 +1374,15 @@ const KEYS: readonly [string, string][] = [
         >
           <Icon name="smartphone" /><span>خدمات</span><kbd>F9</kbd>
         </button>
+        <button
+          type="button"
+          class="btn sm soft quick-btn"
+          data-open-quick-expense
+          title="سجّل مصروف بسرعة من غير ما تسيب الفاتورة"
+          @click="modal = 'quick-expense'"
+        >
+          <Icon name="receipt" /><span>مصروف سريع</span>
+        </button>
         <!-- «تصحيح فاتورة» بابه الأساسي «المبيعات» (على الفاتورة نفسها)، لكن
              الاستبدال بيتم مع السلة اللي في إيد الكاشير، فالباب نفسه مفتوح هنا كمان. -->
         <button
@@ -1860,6 +1870,12 @@ const KEYS: readonly [string, string][] = [
     <ServicesModal
       v-if="modal === 'services'"
       :is-manager="isOwner"
+      @close="closeModal"
+      @recorded="emit('shift-changed')"
+    />
+    <QuickExpenseModal
+      v-if="modal === 'quick-expense'"
+      :is-manager="isManagerAccount"
       @close="closeModal"
       @recorded="emit('shift-changed')"
     />
