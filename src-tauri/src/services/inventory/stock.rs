@@ -2122,6 +2122,11 @@ pub struct StockPositionView {
     /// Counted by the database, so a screen never derives it from a unit
     /// list it may not have loaded.
     pub registered_unit_count: i64,
+    pub brand_id: Option<String>,
+    pub model: Option<String>,
+    pub device_type: Option<String>,
+    pub storage_gb: Option<i64>,
+    pub ram_gb: Option<i64>,
 }
 
 impl StockPositionView {
@@ -2150,6 +2155,12 @@ impl StockPositionView {
 /// manager who has only just signed in is refused until the password is proven
 /// again. Reading stock and reading its cost are deliberately not the same
 /// permission.
+///
+/// One scoped exception: a pending owner approval for editing *this* product
+/// also opens its position, without spending the approval. The owner proves
+/// himself once with PIN/biometric, sees quantity/cost/merchant, edits, and
+/// the same approval is spent by the save — no password wall hiding the
+/// fields, and no second PIN for one edit.
 pub async fn position(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -2157,7 +2168,12 @@ pub async fn position(
 ) -> Result<StockPositionView, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    session.authorize(Permission::ViewCostAndProfit)?;
+    if session.authorize(Permission::ViewCostAndProfit).is_err() {
+        session.require_sensitivity_for(
+            &ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(product_id),
+            Timestamp::now(),
+        )?;
+    }
 
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
 
@@ -2194,6 +2210,11 @@ pub async fn position(
         supplier_name: fields.supplier_name,
         sale_price_minor: fields.sale_price_minor,
         registered_unit_count,
+        brand_id: fields.brand_id,
+        model: fields.model,
+        device_type: fields.device_type,
+        storage_gb: fields.storage_gb,
+        ram_gb: fields.ram_gb,
     };
 
     // Validate before returning, so a contradiction is reported by the read
@@ -3375,6 +3396,19 @@ pub struct OwnerEditInput {
     pub disposition: Option<Disposition>,
     pub barcode: Option<Option<String>>,
     pub category_id: Option<Option<String>>,
+    /// A phone model's own details, edited in the same save. Absent leaves
+    /// them; present replaces all five (nulls clear), triggers validate.
+    pub phone: Option<PhoneEdit>,
+}
+
+/// Brand/model/type/storage/RAM of a phone product, as the owner typed them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PhoneEdit {
+    pub brand_id: Option<String>,
+    pub model: Option<String>,
+    pub device_type: Option<String>,
+    pub storage_gb: Option<i64>,
+    pub ram_gb: Option<i64>,
 }
 
 /// The item's position after an owner edit (`0060`).
@@ -3439,6 +3473,16 @@ pub async fn owner_edit_stock(
     if input.clear_supplier && input.supplier_id.is_some() {
         return Err(StockError::SupplierConflict.into());
     }
+    if let Some(phone) = &input.phone {
+        if let Some(kind) = &phone.device_type {
+            if kind != "touch" && kind != "keypad" {
+                return Err(CatalogError::PriceNegative.into());
+            }
+        }
+        if phone.storage_gb.is_some_and(|v| v <= 0) || phone.ram_gb.is_some_and(|v| v <= 0) {
+            return Err(CatalogError::PriceNegative.into());
+        }
+    }
 
     let (session, approval) = authorize(
         pool,
@@ -3489,6 +3533,21 @@ pub async fn owner_edit_stock(
     } else {
         None
     };
+    if let Some(phone) = &input.phone {
+        // Same transaction: a bad brand/type rolls the whole edit back.
+        sqlx::query(
+            "UPDATE products SET brand_id = ?, model = ?, device_type = ?,              storage_gb = ?, ram_gb = ? WHERE id = ?",
+        )
+        .bind(&phone.brand_id)
+        .bind(phone.model.as_deref().map(str::trim).filter(|m| !m.is_empty()))
+        .bind(&phone.device_type)
+        .bind(phone.storage_gb)
+        .bind(phone.ram_gb)
+        .bind(product_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    }
     collapse_legacy_in_tx(&mut tx, &actor, product_id, now).await?;
     let stored = load_position(&mut tx, product_id).await?;
     let row_existed = stored.is_some();

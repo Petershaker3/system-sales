@@ -21,7 +21,6 @@ import CameraScanButton from '../../ui/CameraScanButton.vue';
 import type { ScanReading } from '../../ui/scan';
 import Modal from '../../ui/Modal.vue';
 import { beep, toast } from '../../ui/toast';
-import { asIconName } from '../pos/icons';
 import {
   addVariantValue,
   barcodeProblem,
@@ -86,9 +85,6 @@ const dim2Suggs = computed(() =>
   )
 );
 
-function iconOf(name: string) {
-  return asIconName(name) ?? 'package';
-}
 
 async function load(): Promise<void> {
   try {
@@ -345,19 +341,11 @@ onMounted(async () => {
     <form v-else id="ni-form" class="stack new-item" @submit.prevent="save">
       <div class="ni-row">
         <span class="label">التصنيف</span>
-        <div id="ni-cats" class="chips wrap">
-          <button
-            v-for="c in cats"
-            :key="c.id"
-            type="button"
-            class="chip"
-            :class="{ on: categoryId === c.id }"
-            :aria-pressed="categoryId === c.id"
-            @click="categoryId = c.id"
-          >
-            <Icon :name="iconOf(c.icon)" /><bdi>{{ c.name }}</bdi>
-          </button>
-          <button v-if="newCategory === null" type="button" class="chip ghost-chip" @click="newCategory = ''">
+        <div id="ni-cats" style="display:flex;gap:8px;flex:1;min-width:0">
+          <select v-model="categoryId" data-ni-category style="flex:1;min-width:0" aria-label="التصنيف">
+            <option v-for="c in cats" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+          <button v-if="newCategory === null" type="button" class="btn sm soft" @click="newCategory = ''">
             <Icon name="plus" /> تصنيف جديد
           </button>
           <span v-else class="ni-inline">

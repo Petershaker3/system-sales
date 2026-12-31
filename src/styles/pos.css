@@ -3,8 +3,21 @@
    class names and values are kept so the real screens match the mockup (DESIGN.md). */
 /* ===== شاشة البيع ===== */
 .pos-wrap { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100%; }
-.pos { display: grid; grid-template-columns: minmax(0, 1fr) 440px; min-height: 0; }
-.catalog { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 12px 16px 0; gap: 12px; }
+/* الفاتورة كارت بارز فوق خلفية الشاشة (طلب بيتر 2026-12-31، الشكل اتوافق
+   عليه قبل التنفيذ): العمود 460 = كارت 440 + هامش 10 من كل ناحية، فعرض
+   الكارت نفسه ما اتغيرش، وناحية الأصناف على لون الخلفية. */
+.pos { display: grid; grid-template-columns: minmax(0, 1fr) 460px; min-height: 0; background: var(--bg); }
+.catalog { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 12px 16px 0; gap: 12px; background: var(--bg); }
+/* أزرار التصنيفات قد بعض وتحت بعض بالظبط (طلب بيتر 2026-12-31): شبكة
+   أعمدة متساوية، فكل زرار نفس العرض والارتفاع واللي تحته على نفس الخط. */
+.catalog .chips.cats, .catalog .chips.subcats {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px;
+}
+.catalog .chips.cats .chip, .catalog .chips.subcats .chip {
+  width: 100%; height: 38px; justify-content: center; padding: 0 10px; min-width: 0;
+}
+.catalog .chips .chip bdi { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; min-width: 0; }
+.catalog .chips .chip svg.i, .catalog .chips .chip .cnt { flex: none; }
 /* شريط البحث بعرض الشاشة كلها فوق العمودين، وخانة البحث كبيرة (طلب بيتر
    2026-12-31): أول زراير في ترتيب الإعدادات جنبها، والباقي في قائمة الثلاث
    نقط العمودية أقصى الشمال (آخر عمود في RTL). */
@@ -86,7 +99,10 @@
 .tiles-empty { grid-column: 1 / -1; display: grid; justify-items: center; align-content: center; gap: 6px; padding: 40px 16px; color: var(--muted); text-align: center; border: 1.5px dashed var(--border-strong); border-radius: var(--r-l); }
 .tiles-empty svg.i { width: 34px; height: 34px; }
 .tiles-empty b { color: var(--text); }
-.cart { display: flex; flex-direction: column; min-height: 0; background: var(--surface); border-inline-start: 1px solid var(--border); }
+.cart {
+  display: flex; flex-direction: column; min-height: 0; margin: 10px; overflow: hidden;
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-l); box-shadow: var(--shadow);
+}
 .inv-tabs { display: flex; gap: 6px; padding: 10px 12px 0; overflow-x: auto; flex: none; scrollbar-width: none; }
 .inv-tab {
   flex: none; display: inline-flex; align-items: center; gap: 6px; height: 34px; padding: 0 12px; border-radius: var(--r-s);
@@ -144,12 +160,22 @@
 .cart-actions .btn { padding: 0 8px; gap: 6px; min-width: 0; }
 .cart-actions .btn-pay { grid-column: 1 / -1; height: 60px; font-size: 1.2rem; border-radius: var(--r-m); }
 .btn-pay .amt { font-weight: 700; }
+/* شريط الاختصارات اللي تحت خالص: الاختصارات متوسّطة في القطعة البيضاء
+   نفسها، وعلامة الـ i معاهم في نفس السطر مش سطر لوحدها (طلب بيتر
+   2026-12-31). سطر واحد دايمًا: لو الشاشة ضاقت الشريط بيتلف أفقي
+   بدل ما يلف على سطرين ويكبّر القطعة. */
 .keys-bar {
-  display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; padding: 7px 16px; border-top: 1px solid var(--border);
+  display: flex; flex-wrap: nowrap; align-items: center; justify-content: center;
+  gap: 6px 10px; min-height: 42px; padding: 6px 12px; border-top: 1px solid var(--border);
   background: var(--surface); font-size: .8rem; color: var(--muted);
+  overflow-x: auto; scrollbar-width: none;
 }
+.keys-bar::-webkit-scrollbar { display: none; }
+.keys-bar > * { flex: none; }
 .keys-bar span { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; }
 .keys-bar svg.i { width: 15px; height: 15px; }
+/* لوحة الـ i بتتفتح لجوه الشاشة، مش برّه الشمال. */
+.keys-bar .info-tip-panel { inset-inline-start: auto; inset-inline-end: 0; }
 /* الأسهم مرسومة بأيقونات، مش رموز من الخط (بعض الخطوط مفيهاش الأسهم فبتظهر مربعات) */
 kbd .kbd-ar { display: inline-flex; gap: 1px; vertical-align: -2px; }
 kbd .kbd-ar svg.i { width: 12px; height: 12px; }
@@ -176,9 +202,11 @@ kbd .kbd-ar svg.i { width: 12px; height: 12px; }
 .cust-row .cb { margin-inline-start: 8px; color: var(--warn); font-weight: 600; }
 .totals .grand { font-size: 1.8rem; }
 
-/* «لافتة الشارع»: الشريط الجانبي لوح بلون المحل بإطار رفيع جوّه، وزرار الدفع لوح تاني */
+/* «لافتة الشارع»: الشريط الجانبي لوح بلون المحل من غير إطار أبيض جوّه
+   (طلب بيتر 2026-12-31: الخط الأبيض يتشال)، وزرار الدفع لوح تاني بإطاره. */
 html[data-look="plate"] .rail { background: var(--accent-fill); border-inline-end: 0; position: relative; }
-html[data-look="plate"] .rail::after, html[data-look="plate"] .btn-pay::after {
+html[data-look="plate"] .rail-foot { border-top: 0; }
+html[data-look="plate"] .btn-pay::after {
   content: ''; position: absolute; inset: 5px; border: 1.5px solid color-mix(in srgb, var(--on-accent) 55%, transparent);
   border-radius: var(--r-xs); pointer-events: none;
 }

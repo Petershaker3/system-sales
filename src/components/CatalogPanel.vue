@@ -23,7 +23,8 @@ import {
   type Supplier,
 } from '../api/inventory';
 import { posCatalog } from '../api/pos';
-import { withOwnerApproval } from '../shell/approval';
+import { requestOwnerApproval, withOwnerApproval } from '../shell/approval';
+import { listBrands, type BrandEntry } from '../api/brands';
 import { useReauth } from '../shell/reauth';
 import SupplierPicker from '../screens/store/SupplierPicker.vue';
 import { listCategories } from '../api/categories';
@@ -133,7 +134,6 @@ const {
   password: reauthPassword,
   error: reauthError,
   busy: reauthBusy,
-  run: runReauth,
   confirm: confirmReauth,
   cancel: cancelReauth,
 } = useReauth();
@@ -143,6 +143,15 @@ const formUnitCost = ref('');
 const formSupplierId = ref<string | null>(null);
 const formSupplier = ref<Supplier | null>(null);
 const formReason = ref('');
+const brands = ref<BrandEntry[]>([]);
+const formBrandId = ref('');
+const formModel = ref('');
+const formDeviceType = ref<'touch' | 'keypad' | ''>('');
+const formStorageGb = ref('');
+const formRamGb = ref('');
+const isPhone = computed(
+  () => formDisposition.value === 'serialized' || (position.value?.deviceType ?? null) !== null
+);
 /** The sale price as the modal opened, so clearing it is a visible change. */
 const originalPriceMinor = ref<number | null>(null);
 
@@ -320,6 +329,11 @@ function resetForm(): void {
   formSupplierId.value = null;
   formSupplier.value = null;
   formReason.value = '';
+  formBrandId.value = '';
+  formModel.value = '';
+  formDeviceType.value = '';
+  formStorageGb.value = '';
+  formRamGb.value = '';
   originalPriceMinor.value = null;
 }
 
@@ -349,6 +363,11 @@ function startEdit(product: Product): void {
   formSupplierId.value = null;
   formSupplier.value = null;
   formReason.value = '';
+  formBrandId.value = '';
+  formModel.value = '';
+  formDeviceType.value = '';
+  formStorageGb.value = '';
+  formRamGb.value = '';
   originalPriceMinor.value = product.salePriceMinor;
   void loadPosition(product.id);
 }
@@ -362,7 +381,13 @@ async function revealPosition(): Promise<void> {
   const id = editingId.value;
   if (id === null) return;
   positionProblem.value = '';
-  await runReauth(() => loadPosition(id), 'عرض الكمية وسعر الجملة والتاجر');
+  // Owner PIN/biometric once: it opens the figures and the same approval
+  // is spent by the save — no password wall, no second PIN.
+  const approved = await requestOwnerApproval(`عرض وتعديل مخزون «${formName.value}»`, {
+    kind: 'stock_owner_edit',
+    target: id,
+  });
+  if (approved) await loadPosition(id);
 }
 
 async function loadPosition(productId: string): Promise<void> {
@@ -374,6 +399,12 @@ async function loadPosition(productId: string): Promise<void> {
     const unitCost = positionUnitCostMinor.value;
     formUnitCost.value = unitCost === null ? '' : moneyInputValue(unitCost);
     formSupplierId.value = pos.supplierId;
+    formBrandId.value = pos.brandId ?? '';
+    formModel.value = pos.model ?? '';
+    formDeviceType.value = pos.deviceType ?? '';
+    formStorageGb.value = pos.storageGb === null || pos.storageGb === undefined ? '' : String(pos.storageGb);
+    formRamGb.value = pos.ramGb === null || pos.ramGb === undefined ? '' : String(pos.ramGb);
+    if (brands.value.length === 0) brands.value = await listBrands().catch(() => []);
     if (pos.salePriceMinor !== null && formPriceMinor.value === '') {
       formPriceMinor.value = moneyInputValue(pos.salePriceMinor);
     }
@@ -429,8 +460,16 @@ async function submit(): Promise<void> {
     costChanged = unitCostMinor !== null && unitCostMinor !== positionUnitCostMinor.value;
     supplierChanged = formSupplierId.value !== pos.supplierId;
   }
+  const phoneChanged =
+    pos !== null &&
+    isPhone.value &&
+    (formBrandId.value !== (pos.brandId ?? '') ||
+      formModel.value.trim() !== (pos.model ?? '') ||
+      formDeviceType.value !== (pos.deviceType ?? '') ||
+      formStorageGb.value !== (pos.storageGb == null ? '' : String(pos.storageGb)) ||
+      formRamGb.value !== (pos.ramGb == null ? '' : String(pos.ramGb)));
   const ownerEdit =
-    quantityChanged || costChanged || supplierChanged || priceChanged;
+    quantityChanged || costChanged || supplierChanged || priceChanged || phoneChanged;
   if (ownerEdit && pos === null) {
     error.value =
       'تغيير الكمية أو سعر الجملة أو سعر البيع أو التاجر محتاج قراءة المخزون الأول — جدّد كلمة السر وحاول تاني.';
@@ -466,6 +505,15 @@ async function submit(): Promise<void> {
             clearBarcode: barcode === null,
             categoryId,
             clearCategory: categoryId === null,
+            phone: phoneChanged
+              ? {
+                  brandId: formBrandId.value === '' ? null : formBrandId.value,
+                  model: formModel.value.trim() === '' ? null : formModel.value.trim(),
+                  deviceType: formDeviceType.value === '' ? null : formDeviceType.value,
+                  storageGb: formStorageGb.value.trim() === '' ? null : Number(formStorageGb.value),
+                  ramGb: formRamGb.value.trim() === '' ? null : Number(formRamGb.value),
+                }
+              : null,
           }),
         `تعديل مخزون «${formName.value}»`,
         { kind: 'stock_owner_edit', target: productId }
@@ -686,113 +734,109 @@ onMounted(() => {
           <input v-model="formName" required autocomplete="off" data-autofocus data-edit-name />
         </label>
 
-        <!-- الكمية وسعر الجملة والتاجر: تعديل المالك، بموافقة PIN وسبب -->
-        <fieldset class="field choice-field stock-edit" data-edit-stock>
-          <legend>
-            المخزون
-            <span title="الكمية هي الرقم المعتمد في المخزن. تغييرها أو سعر الجملة أو سعر البيع أو التاجر بيحتاج موافقة المالك بالـPIN وسبب مكتوب.">ⓘ</span>
-          </legend>
-          <template v-if="position !== null">
-            <p class="hint" data-edit-position>
-              الكمية دلوقتي: <b class="num">{{ num(position.quantity) }}</b> قطعة
-              <template v-if="position.registeredUnitCount > 0">
-                · منهم <b class="num">{{ num(position.registeredUnitCount) }}</b> برقم IMEI
-              </template>
-            </p>
-            <div class="stock-grid">
-              <label class="field">
-                <span>الكمية</span>
-                <input v-model="formQuantity" inputmode="numeric" autocomplete="off" data-edit-quantity />
-              </label>
-              <label class="field">
-                <span>سعر الجملة للوحدة — {{ moneyUnitWord() }}</span>
-                <input v-model="formUnitCost" inputmode="decimal" autocomplete="off" data-edit-unit-cost />
-              </label>
-            </div>
+        <!-- الكمية وسعر الجملة وسعر البيع والتاجر: كلها ظاهرة، تعديل المالك بـPIN وسبب -->
+        <div data-edit-stock>
+          <p v-if="position !== null" class="hint" data-edit-position>
+            الكمية دلوقتي: <b class="num">{{ num(position.quantity) }}</b> قطعة
+            <template v-if="position.registeredUnitCount > 0">
+              · منهم <b class="num">{{ num(position.registeredUnitCount) }}</b> برقم IMEI
+            </template>
+          </p>
+          <div v-else-if="positionProblem !== ''" class="reveal-row" data-edit-position-problem>
+            <button type="button" class="btn primary sm" data-edit-reveal @click="revealPosition">
+              اعرض الكمية والأسعار
+            </button>
+            <span class="hint">دوس الزرار واكّد ببصمتك أو الـPIN عشان تشوف الكمية وسعر الجملة وتعدّلهم.</span>
+          </div>
+          <div class="stock-grid">
+            <label class="field">
+              <span>الكمية</span>
+              <input v-model="formQuantity" inputmode="numeric" autocomplete="off" :disabled="position === null" data-edit-quantity />
+            </label>
+            <label class="field">
+              <span>سعر الجملة للوحدة — {{ moneyUnitWord() }}</span>
+              <input v-model="formUnitCost" inputmode="decimal" autocomplete="off" :disabled="position === null" data-edit-unit-cost />
+            </label>
+            <label class="field">
+              <span>سعر البيع — {{ moneyUnitWord() }}</span>
+              <input v-model="formPriceMinor" inputmode="decimal" autocomplete="off" placeholder="فاضي = لسه مش متحدد" data-edit-price />
+            </label>
+          </div>
+          <div class="edit-grid">
             <div class="field">
               <span>التاجر</span>
               <SupplierPicker
+                variant="dropdown"
                 :model-value="formSupplierId"
                 @update:model-value="formSupplierId = $event"
                 @change="formSupplier = $event"
               />
             </div>
             <label class="field">
-              <span>سبب التعديل (إجباري لو غيّرت الكمية أو سعر الجملة أو سعر البيع أو التاجر)</span>
-              <input
-                v-model="formReason"
-                autocomplete="off"
-                placeholder="مثال: فرق جرد / تصحيح سعر شراء"
-                data-edit-reason
-              />
+              <span>سبب التعديل</span>
+              <input v-model="formReason" autocomplete="off" placeholder="مثال: فرق جرد / تصحيح سعر شراء" data-edit-reason />
             </label>
-          </template>
-          <p v-else-if="positionProblem !== ''" class="hint" data-edit-position-problem>
-            الكمية وسعر الجملة والتاجر مش ظاهرين: {{ positionProblem }}
-            <button type="button" class="btn ghost sm" data-edit-reveal @click="revealPosition">
-              أكّد كلمة السر واعرضهم
-            </button>
-          </p>
-          <p v-else class="hint">بنقرأ الكمية وسعر الجملة…</p>
-        </fieldset>
-
-
-        <fieldset class="field choice-field" data-edit-disposition>
-          <legend>النوع</legend>
-          <div class="choice-row" role="group" aria-label="نوع تتبع الصنف">
-            <button v-for="option in [
-              { value: 'quantity', label: 'كمّي' },
-              { value: 'serialized', label: 'مسلسّل' },
-              { value: 'one_off', label: 'قطعة تُباع مرة واحدة' },
-            ]" :key="option.value" type="button" class="btn sm"
-              :aria-pressed="formDisposition === option.value"
-              @click="formDisposition = option.value as Disposition">{{ option.label }}</button>
           </div>
-        </fieldset>
+        </div>
 
-        <fieldset class="field choice-field" data-edit-category>
-          <legend>التصنيف</legend>
-          <div class="choice-row" role="group" aria-label="تصنيف الصنف">
-            <button type="button" class="btn sm" :aria-pressed="formCategory === ''" @click="formCategory = ''">من غير تصنيف</button>
-            <button v-for="c in categoryOptions" :key="c.id" type="button" class="btn sm"
-              :aria-pressed="formCategory === c.id" @click="formCategory = c.id">{{ c.label }}</button>
-          </div>
-        </fieldset>
+        <div v-if="isPhone" class="edit-grid" data-edit-phone>
+          <label class="field">
+            <span>الشركة</span>
+            <select v-model="formBrandId" data-edit-brand>
+              <option value="">من غير شركة</option>
+              <option v-for="b in brands" :key="b.id" :value="b.id">{{ b.name }}</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>الموديل</span>
+            <input v-model="formModel" autocomplete="off" data-edit-model />
+          </label>
+          <label class="field">
+            <span>نوع الجهاز</span>
+            <select v-model="formDeviceType" data-edit-device-type>
+              <option value="">—</option>
+              <option value="touch">تاتش</option>
+              <option value="keypad">زراير</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>المساحة (GB)</span>
+            <input v-model="formStorageGb" inputmode="numeric" autocomplete="off" data-edit-storage />
+          </label>
+          <label class="field">
+            <span>الرام (GB)</span>
+            <input v-model="formRamGb" inputmode="numeric" autocomplete="off" data-edit-ram />
+          </label>
+        </div>
+
+        <div class="edit-grid">
+          <label class="field" data-edit-disposition>
+            <span>النوع</span>
+            <select v-model="formDisposition">
+              <option value="quantity">كمّي</option>
+              <option value="serialized">مسلسّل (IMEI)</option>
+              <option value="one_off">قطعة تُباع مرة واحدة</option>
+            </select>
+          </label>
+          <label class="field" data-edit-category>
+            <span>التصنيف</span>
+            <select v-model="formCategory">
+              <option value="">من غير تصنيف</option>
+              <option v-for="c in categoryOptions" :key="c.id" :value="c.id">{{ c.label }}</option>
+            </select>
+          </label>
+        </div>
 
         <label class="field">
           <span>الباركود (اختياري)</span>
           <div class="row" style="margin-bottom: 0">
             <input v-model="formBarcode" class="grow" dir="ltr" autocomplete="off" data-edit-barcode />
-            <CameraScanButton
-              :compact="true"
-              data-edit-barcode-scan
-              @scan="onFormBarcodeScan"
-            />
-            <button
-              type="button"
-              data-edit-generate-barcode
-              title="اعمل كود EAN-13 للمحل يبدأ بـ 2"
-              @click="generateEditShopCode"
-            >
+            <CameraScanButton :compact="true" data-edit-barcode-scan @scan="onFormBarcodeScan" />
+            <button type="button" data-edit-generate-barcode title="اعمل كود EAN-13 للمحل يبدأ بـ 2" @click="generateEditShopCode">
               اعمل كود للمحل
             </button>
           </div>
         </label>
-
-        <label class="field">
-          <span>سعر البيع (اختياري) — {{ moneyUnitWord() }}</span>
-          <input
-            v-model="formPriceMinor"
-            inputmode="decimal"
-            autocomplete="off"
-            placeholder="اتركه فارغًا إذا لم يُحدَّد السعر"
-            data-edit-price
-          />
-        </label>
-        <p class="hint">
-          ترك الحقل فارغًا يعني أن السعر غير محدد، وهو ليس نفس الصفر.
-          الصفر يعني منتجًا مجانيًا فعلًا.
-        </p>
 
         <p v-if="error" class="error" role="alert">{{ error }}</p>
       </form>
@@ -966,9 +1010,29 @@ onMounted(() => {
   flex: 1;
 }
 .panel-form {
-  margin: 1rem 0;
-  padding: 0.75rem;
-  border: 1px solid #ddd;
+  display: grid;
+  gap: 12px;
+}
+.reveal-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 10px;
+  margin: 0 0 10px;
+}
+.reveal-row button { flex: none; }
+.stock-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+.edit-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 640px) {
+  .stock-grid, .edit-grid { grid-template-columns: 1fr; }
 }
 .list {
   list-style: none;
@@ -1026,24 +1090,6 @@ onMounted(() => {
 }
 .qty-line b {
   color: var(--text);
-}
-.stock-edit {
-  display: grid;
-  gap: 10px;
-  margin-top: 6px;
-  padding: 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--r-m);
-}
-.stock-edit legend {
-  padding: 0 6px;
-  font-weight: 700;
-}
-.stock-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 10px;
-  align-items: start;
 }
 .choice-row button[aria-pressed="true"] {
   outline: 2px solid currentColor;

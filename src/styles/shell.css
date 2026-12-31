@@ -29,11 +29,16 @@
    وأيقونة بلا اسم — الاسم في الـ tooltip وفي عنوان الشاشة لما تتفتح. */
 .rail-foot {
   display: flex; flex-direction: column; align-items: center; gap: 2px;
-  width: 100%; padding-top: 8px; margin-top: 2px;
+  /* الترس والقفل تحت الأقسام بمسافة أوضح، وباهتين عنها (طلب بيتر
+     2026-12-31): دول أبواب البرنامج مش أقسام المحل، فما ياخدوش نفس
+     حضور الأقسام. بيظهروا بكامل وضوحهم عند الوقوف عليهم أو فتحهم. */
+  width: 100%; padding-top: 8px; margin-top: 40px;
   border-top: 1px solid var(--border);
 }
-.nav-btn.nav-icon { width: 46px; height: 44px; padding: 0; justify-content: center; }
-.nav-btn.nav-icon svg.i { width: 24px; height: 24px; }
+.rail-foot .nav-btn { opacity: .55; }
+.rail-foot .nav-btn:hover, .rail-foot .nav-btn.active, .rail-foot .nav-btn:focus-visible { opacity: 1; }
+.nav-btn.nav-icon { width: 42px; height: 40px; padding: 0; justify-content: center; }
+.nav-btn.nav-icon svg.i { width: 20px; height: 20px; }
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .topbar {
   height: 58px; flex: none; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; padding: 0 16px; position: relative; z-index: 30;

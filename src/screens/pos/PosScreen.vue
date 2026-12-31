@@ -1813,7 +1813,6 @@ const KEYS: readonly [string, string][] = [
 
     <div class="keys-bar">
       <span v-for="[k, label] in KEYS" :key="k"><kbd>{{ k }}</kbd>{{ label }}</span>
-      <span class="sp" />
       <InfoTip label="طرق الدفع المفعّلة">
         طرق الدفع المفعّلة: {{ enabledMethodsSummary }}
       </InfoTip>

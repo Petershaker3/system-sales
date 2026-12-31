@@ -14,7 +14,6 @@ import { shortagesOverview } from '../../api/shortages';
 import CatalogPanel from '../../components/CatalogPanel.vue';
 import { fmtDate, fmtTime, money, moneyInputValue, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
-import { hiddenCount, LIST_PAGE, windowOf } from '../../ui/list-window';
 import { toast } from '../../ui/toast';
 import { describeError } from '../../api/errors';
 import NewItemKindModal from './NewItemKindModal.vue';
@@ -24,7 +23,7 @@ import NewUsedPhoneModal from './NewUsedPhoneModal.vue';
 import ImeiCheckModal from './ImeiCheckModal.vue';
 import LabelsModal from './LabelsModal.vue';
 import ShortagesPanel from './ShortagesPanel.vue';
-import { type RegisteredUsedPhone, listBrands, type BrandEntry } from '../../api/brands';
+import { type RegisteredUsedPhone } from '../../api/brands';
 import {
   listAllProductUnits,
   listPurchaseInvoices,
@@ -55,7 +54,7 @@ const props = defineProps<{
   incomingNonce?: number;
 }>();
 
-const activeTab = ref<'items' | 'devices' | 'invoices' | 'shortages' | 'damaged'>(
+const activeTab = ref<'items' | 'invoices' | 'shortages' | 'damaged'>(
   'items'
 );
 const shortagesCount = ref(0);
@@ -92,10 +91,6 @@ const deviceProducts = ref<
     tracking?: string | null;
   }[]
 >([]);
-/** Registered IMEI pieces per model — secondary «منهم X برقم», never the count. */
-const registeredByProduct = ref<ReadonlyMap<string, number>>(new Map());
-/** Companies, for their names on the count sheet. */
-const brands = ref<readonly BrandEntry[]>([]);
 /** Cost per device in stock — absent when the session may not see cost. */
 const unitCosts = ref<readonly { unitCostMinor?: number | null }[]>([]);
 /** The whole stock at cost, in one answer from Rust. */
@@ -184,40 +179,6 @@ const owedToSuppliers = computed(() =>
   suppliers.value.filter((supplier) => supplier.balanceMinor > 0)
 );
 
-/** The shelf as a list: every mobile model with its pieces and its sale price. */
-const deviceRows = computed(() =>
-  deviceProducts.value
-    .filter(isDeviceProduct)
-    .slice()
-    .sort((a, b) => b.onHand - a.onHand)
-);
-/**
- * «من غير سعر بس» is a filter, not a second screen: 58 unpriced models are the
- * one thing this tab is for, and scrolling to find them is not a way to work.
- */
-const deviceFilter = ref<'all' | 'no-price'>('all');
-const filteredDeviceRows = computed(() =>
-  deviceFilter.value === 'no-price'
-    ? deviceRows.value.filter((row) => row.salePriceMinor === null)
-    : deviceRows.value
-);
-/** Every model stays in the filter/counts; only rendered rows are capped. */
-const deviceLimit = ref(LIST_PAGE);
-watch(deviceFilter, () => {
-  deviceLimit.value = LIST_PAGE;
-});
-const shownDeviceRows = computed(() => windowOf(filteredDeviceRows.value, deviceLimit.value));
-const deviceModels = computed(() => deviceProducts.value.filter(isDeviceProduct).length);
-/** Pieces on the phone shelf: the sum of quantities, IMEI or no IMEI. */
-const devicePieces = computed(() =>
-  deviceProducts.value.filter(isDeviceProduct).reduce((sum, row) => sum + row.onHand, 0)
-);
-const deviceRegistered = computed(() =>
-  deviceRows.value.reduce(
-    (sum, row) => sum + (registeredByProduct.value.get(row.id) ?? 0),
-    0
-  )
-);
 const deviceNoPrice = computed(
   () =>
     deviceProducts.value.filter((p) => isDeviceProduct(p) && p.salePriceMinor === null).length
@@ -246,9 +207,6 @@ const damagedTotalCostMinor = computed<number | null>(() => {
   }
   return hasCost ? sum : null;
 });
-
-const companyOf = (brandId: string | null): string =>
-  brands.value.find((brand) => brand.id === brandId)?.name ?? 'بدون شركة';
 
 /** The four figures above the tabs: wholesale value, pieces, shortages, no price. */
 const figures = computed(() =>
@@ -290,11 +248,6 @@ async function loadCosts(): Promise<void> {
   try {
     const units = await listAllProductUnits();
     unitCosts.value = units.map((u) => ({ unitCostMinor: u.unitCostMinor ?? null }));
-    const registered = new Map<string, number>();
-    for (const unit of units) {
-      registered.set(unit.productId, (registered.get(unit.productId) ?? 0) + 1);
-    }
-    registeredByProduct.value = registered;
   } catch {
     // A session that may not see cost still counts pieces; the value says «—».
     unitCosts.value = [];
@@ -319,21 +272,12 @@ async function loadReceipts(): Promise<void> {
   }
 }
 
-async function loadBrandNames(): Promise<void> {
-  try {
-    brands.value = await listBrands();
-  } catch {
-    // No company names then; the sheet shows «بدون شركة» rather than failing.
-  }
-}
-
 async function loadStoreMeta(): Promise<void> {
   await Promise.all([
     loadDamaged(),
     loadShortagesBadge(),
     loadDevices(),
     loadCosts(),
-    loadBrandNames(),
     loadReceipts(),
   ]);
 }
@@ -357,6 +301,11 @@ watch(
     }
   }
 );
+
+/** رف الموبايلات مش نسخة تانية: زر واحد يودّي لقسم الهواتف نفسه. */
+function openPhones(): void {
+  window.dispatchEvent(new CustomEvent('mshop:open-phones'));
+}
 
 function pick(kindPicked: 'phone' | 'used' | 'item'): void {
   kind.value = false;
@@ -394,15 +343,6 @@ function openReceive(productId: string): void {
 /** The wizard wrote something: every figure and list behind it is read again. */
 function onWizardSaved(): void {
   reload.value += 1;
-}
-
-/** The phones shelf's «تعديل»: the items tab, with that product's edit open. */
-const editProductId = ref<string | null>(null);
-const editNonce = ref(0);
-function editFromShelf(productId: string): void {
-  editProductId.value = productId;
-  editNonce.value += 1;
-  activeTab.value = 'items';
 }
 
 function registered(name: string, productId = ''): void {
@@ -521,12 +461,9 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       </button>
       <button
         type="button"
-        role="tab"
-        :aria-selected="activeTab === 'devices'"
-        :class="{ active: activeTab === 'devices' }"
-        data-store-tab="devices"
-        title="الموبايلات اللي عندك: كل موديل وكام قطعة وسعره"
-        @click="activeTab = 'devices'"
+        data-store-open-phones
+        title="افتح قسم الهواتف: الأجهزة والتصنيفات والبحث والجرد في شاشة واحدة"
+        @click="openPhones"
       >
         <Icon name="smartphone" /> رف الموبايلات
         <span v-if="deviceNoPrice > 0" class="inv-badge num" data-store-noprice-badge>
@@ -585,8 +522,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
       <section class="card legacy-panel">
         <CatalogPanel
           :key="`c${reload}`"
-          :open-edit-id="editProductId"
-          :open-edit-nonce="editNonce"
           @print-label="openLabelsModal($event, null)"
           @receive="openReceive"
           @changed="loadStoreMeta"
@@ -799,138 +734,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
             </tbody>
           </table>
         </div>
-      </section>
-    </template>
-
-    <!-- الجرد: بالعدد، ومقسوم زراير وتانش زي ما الرف متقسم -->
-    <template v-else-if="activeTab === 'devices'">
-      <section class="card" data-store-devices>
-        <h3><Icon name="smartphone" /> رف الموبايلات</h3>
-        <p class="sub">
-          الموبايلات اللي عندك دلوقتي: كل موديل، عنده كام قطعة، وسعره كام. القطع هي
-          الكمية المعتمدة، و«منهم برقم» اللي اتسجّل لهم IMEI. الجهاز الواحد برقمه
-          وتكلفته مكانه قسم <b>«الهواتف»</b>.
-        </p>
-        <p class="store-strip">
-          <span>الموديلات <b class="num" data-store-device-models>{{ num(deviceModels) }}</b></span>
-          <span class="dot">·</span>
-          <span title="مجموع كميات الموديلات، برقم IMEI أو من غير">
-            القطع <b class="num" data-store-device-pieces>{{ num(devicePieces) }}</b>
-            <small v-if="deviceRegistered > 0" data-store-device-registered>
-              (منهم {{ num(deviceRegistered) }} برقم IMEI)
-            </small>
-          </span>
-          <span class="dot">·</span>
-          <span :class="{ warn: deviceNoPrice > 0 }">
-            موديلات بلا سعر بيع
-            <b class="num" data-store-device-noprice>{{ num(deviceNoPrice) }}</b>
-          </span>
-        </p>
-
-        <p v-if="deviceNoPrice > 0" class="note warn">
-          <Icon name="triangle-alert" />
-          <span>
-            الموديلات اللي من غير سعر بيع مش هتقدر تتباع في واجهة البيع لحد ما تحط سعرها —
-            اضغط «من غير سعر بس» تحت، ودوس «تعديل» على الموديل وحط سعر البيع.
-          </span>
-        </p>
-
-        <div class="pills" style="margin: 12px 0" data-store-device-filter>
-          <button
-            type="button"
-            class="pill"
-            :class="{ active: deviceFilter === 'all' }"
-            data-store-device-filter-all
-            @click="deviceFilter = 'all'"
-          >
-            كل الموديلات
-            <b class="num">{{ num(deviceRows.length) }}</b>
-          </button>
-          <button
-            type="button"
-            class="pill"
-            :class="{ active: deviceFilter === 'no-price' }"
-            data-store-device-filter-noprice
-            @click="deviceFilter = 'no-price'"
-          >
-            من غير سعر بس
-            <b class="num">{{ num(deviceNoPrice) }}</b>
-          </button>
-        </div>
-
-        <div v-if="filteredDeviceRows.length === 0" class="muted" data-store-devices-empty>
-          {{
-            deviceFilter === 'no-price'
-              ? 'كل موديلات الموبايل عندها سعر بيع — تمام.'
-              : 'لسه مفيش موديلات موبايل في المخزن.'
-          }}
-        </div>
-        <div v-else class="table-wrap">
-          <table class="t" data-store-devices-table>
-            <thead>
-              <tr>
-                <th>الموديل</th>
-                <th>الشركة</th>
-                <th class="ta-n">القطع</th>
-                <th class="ta-n">سعر البيع</th>
-                <th></th>
-              </tr>
-            </thead>
-            <tbody>
-              <tr v-for="row in shownDeviceRows" :key="row.id" :data-store-device-row="row.id">
-                <td><b><bdi dir="auto">{{ row.name }}</bdi></b></td>
-                <td>{{ companyOf(row.brandId ?? null) }}</td>
-                <td class="ta-n num">
-                  <b>{{ num(row.onHand) }}</b>
-                  <small
-                    v-if="(registeredByProduct.get(row.id) ?? 0) > 0"
-                    class="registered-line"
-                    :data-store-device-registered-row="row.id"
-                  >
-                    منهم {{ num(registeredByProduct.get(row.id) ?? 0) }} برقم
-                  </small>
-                </td>
-                <td class="ta-n num">
-                  <span v-if="row.salePriceMinor === null" class="danger-t" data-device-no-price>
-                    بدون سعر
-                  </span>
-                  <span v-else>{{ money(row.salePriceMinor) }}</span>
-                </td>
-                <td>
-                  <div class="row-actions">
-                    <button
-                      type="button"
-                      class="btn sm"
-                      :data-store-device-edit="row.id"
-                      title="تعديل الكمية وسعر الجملة والتاجر وسعر البيع"
-                      @click="editFromShelf(row.id)"
-                    >
-                      <Icon name="pencil" :size="13" /> تعديل
-                    </button>
-                    <button
-                      type="button"
-                      class="btn sm soft"
-                      :data-store-device-receive="row.id"
-                      title="استلام كمية جديدة من الموديل ده في فاتورة"
-                      @click="openReceive(row.id)"
-                    >
-                      <Icon name="plus" :size="13" /> مخزون
-                    </button>
-                  </div>
-                </td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-        <button
-          v-if="filteredDeviceRows.length > shownDeviceRows.length"
-          type="button"
-          class="btn ghost sv-more"
-          data-store-devices-more
-          @click="deviceLimit += LIST_PAGE"
-        >
-          اعرض {{ num(Math.min(LIST_PAGE, hiddenCount(filteredDeviceRows.length, shownDeviceRows.length))) }} موديل كمان (فاضل {{ num(hiddenCount(filteredDeviceRows.length, shownDeviceRows.length)) }})
-        </button>
       </section>
     </template>
 
@@ -1166,17 +969,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
 }
 .pay-form .grow {
   flex: 1 1 180px;
-}
-.registered-line {
-  display: block;
-  color: var(--muted);
-  font-size: 0.74rem;
-  font-weight: 400;
-}
-.row-actions {
-  display: flex;
-  gap: 6px;
-  justify-content: flex-end;
 }
 
 .count-figs {

@@ -14,6 +14,7 @@ import {
   scopeSize,
   searchScopeCandidates,
   serializeStockCountDraft,
+  stockCountDraftKey,
   setRowCountedQty,
   sortShortagesFirst,
   toggleUnitScanned,
@@ -342,4 +343,18 @@ test('branded accessory is by-count, not IMEI scope; blank count is uncounted, n
   assert.equal(cleared[0]?.touched, false, 'blank means لسه ما اتعدّش');
   assert.equal(computeStockCountSummary(cleared).untouchedRows, 1);
   assert.equal(computeStockCountSummary(cleared).shortageQtyTotal, 0);
+});
+
+
+test('phones scope counts phones only and keeps a separate draft key', () => {
+  const rows = createStockCountRows(
+    [
+      { id: 'ph', name: 'A16', categoryId: null, categoryLabel: '', barcode: null, isSerialized: true, isPhone: true, onHand: 3 },
+      { id: 'ac', name: 'كفر', categoryId: null, categoryLabel: '', barcode: null, isSerialized: false, isPhone: false, onHand: 5 },
+    ],
+    [],
+  );
+  assert.deepEqual(rowsInScope(rows, { kind: 'phones' }).map((r) => r.productId), ['ph']);
+  assert.equal(scopeLabel({ kind: 'phones' }), 'الهواتف');
+  assert.notEqual(stockCountDraftKey('phones'), stockCountDraftKey('store'));
 });

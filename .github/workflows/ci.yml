@@ -154,6 +154,10 @@ jobs:
     timeout-minutes: 90
     env:
       RUSTUP_TOOLCHAIN: '1.98.1'
+      ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+      ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+      ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+      ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v5
       - name: System libraries Tauri CLI links against
@@ -197,7 +201,11 @@ jobs:
           # The generated manifest has no camera: a WebView without the declared
           # runtime permission cannot open it, whatever the web code asks for.
           node scripts/android-camera-permission.mjs 2>&1 | tee -a android.log
-          npx tauri android build --debug --target aarch64 --apk 2>&1 | tee -a android.log; exit ${PIPESTATUS[0]}
+          # Release, not debug: the debug .so alone was 220.9 MB unstripped.
+          # Single ABI (aarch64) already; signing/minify via android-release.mjs.
+          node scripts/android-release.mjs 2>&1 | tee -a android.log
+          npx tauri android build --target aarch64 --apk 2>&1 | tee -a android.log; exit ${PIPESTATUS[0]}
+          find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -exec ls -lh {} \;
       - name: Annotate Android build
         if: always()
         run: |

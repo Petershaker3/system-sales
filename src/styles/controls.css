@@ -81,6 +81,7 @@ input[dir="ltr"] { text-align: left; }
 .seg button.active:hover { background: var(--accent-fill); }
 .seg button kbd { background: color-mix(in srgb, currentColor 14%, transparent); border-color: color-mix(in srgb, currentColor 45%, transparent); color: inherit; }
 .chips { display: flex; gap: 8px; flex-wrap: wrap; padding-bottom: 2px; flex: none; }
+.chips > button { flex: 1 1 110px; justify-content: center; text-align: center; }
 .chips.cats, .chips.subcats { flex-wrap: wrap; overflow: visible; }
 .chip {
   border: 1px solid var(--border-strong); background: var(--surface); border-radius: var(--r-s); padding: 6px 12px; display: inline-flex;

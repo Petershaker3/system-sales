@@ -17,7 +17,6 @@ import { dg, money, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import { beep } from '../../ui/toast';
-import { asIconName } from '../pos/icons';
 import { brandsFor, phoneTitle, RAM_CHOICES, STORAGE_CHOICES, storageLabel } from './phone';
 
 const emit = defineEmits<{ close: []; created: [name: string, productId?: string] }>();
@@ -56,9 +55,6 @@ watch(device, (now) => {
   }
 });
 
-function iconOf(name: string) {
-  return asIconName(name) ?? 'smartphone';
-}
 
 async function load(): Promise<void> {
   try {
@@ -150,20 +146,12 @@ onMounted(async () => {
     <p v-if="!loaded" class="muted">لحظة…</p>
     <form v-else id="np-form" class="stack new-phone" @submit.prevent="save">
       <div v-if="phoneCategories.length > 1" class="ni-row">
-        <span class="label">التصنيف</span>
-        <div class="chips wrap">
-          <button
-            v-for="c in phoneCategories"
-            :key="c.id"
-            type="button"
-            class="chip"
-            :class="{ on: categoryId === c.id }"
-            :aria-pressed="categoryId === c.id"
-            @click="categoryId = c.id"
-          >
-            <Icon :name="iconOf(c.icon)" /><bdi>{{ c.name }}</bdi>
-          </button>
-        </div>
+        <label class="field" style="flex:1">
+          <span class="label">التصنيف</span>
+          <select v-model="categoryId" data-np-category>
+            <option v-for="c in phoneCategories" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+        </label>
       </div>
 
       <div class="ni-row">

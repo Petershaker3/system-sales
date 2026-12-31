@@ -195,6 +195,10 @@ function onOpenPosRequest(): void {
   screen.value = 'pos';
 }
 
+function onOpenPhonesRequest(): void {
+  screen.value = 'phones';
+}
+
 async function onOpenSettingsRequest(event: Event): Promise<void> {
   const detail = (event as CustomEvent<{ tab?: string }>).detail;
   await loadSettingsScreen();
@@ -363,6 +367,7 @@ onMounted(() => {
   window.addEventListener('mshop:open-settings', onOpenSettingsRequest);
   window.addEventListener('mshop:open-receive', onOpenReceiveRequest);
   window.addEventListener('mshop:open-pos', onOpenPosRequest);
+  window.addEventListener('mshop:open-phones', onOpenPhonesRequest);
 });
 onBeforeUnmount(() => {
   window.clearInterval(tick);
@@ -372,6 +377,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('mshop:open-settings', onOpenSettingsRequest);
   window.removeEventListener('mshop:open-receive', onOpenReceiveRequest);
   window.removeEventListener('mshop:open-pos', onOpenPosRequest);
+  window.removeEventListener('mshop:open-phones', onOpenPhonesRequest);
 });
 
 
@@ -388,6 +394,11 @@ async function restartNow(): Promise<void> {
 <template>
   <div class="shell">
     <nav class="rail" aria-label="الأقسام">
+      <!-- الأقسام متوسّطة عموديًا (طلب بيتر 2026-12-31): مساحة مرنة فوق
+           الكل وزيها تحت الكل، وأبواب البرنامج (الترس والقفل) نازلين تحت
+           الأقسام شوية وباهتين عنها، مش بنفس حضورها.
+           على الموبايل المساحات بتختفي والشريط بيبقى تحت الإبهام زي ما هو. -->
+      <div class="sp" />
       <button
         v-for="item in items"
         :key="item.id"
@@ -401,7 +412,6 @@ async function restartNow(): Promise<void> {
         <Icon :name="item.icon" />
         <span>{{ item.label }}</span>
       </button>
-      <div class="sp" />
       <!-- The foot of the rail: the app's own doors, apart from the shop's sections.
            The guide and light/dark live in الإعدادات ← الشريط الجانبي now: they are
            settings, not places in the shop, and a rail that mixed the two made
@@ -434,6 +444,7 @@ async function restartNow(): Promise<void> {
           <Icon name="lock-keyhole" />
         </button>
       </div>
+      <div class="sp" />
     </nav>
 
     <main class="main">

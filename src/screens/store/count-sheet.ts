@@ -4,21 +4,14 @@
 // actually sells — «زراير» (keypad) and «تانش» (touch) — so the arithmetic
 // lives here, away from the screen, and the screen only prints it.
 
+import { isPhoneProduct } from '../../ui/phone-product.ts';
+
 export type CountScope = 'all' | 'keypad' | 'touch';
 export type DeviceKind = 'touch' | 'keypad';
 
-/**
- * Is this product a phone, or an item counted by quantity?
- *
- * `tracking` decides, not `disposition`: the app's own phones are `quantity` with
- * `serial_optional` (`services/catalog/phone.rs`), and the sale path accepts only
- * `quantity`. Reading `disposition` alone would have filed every phone the app
- * created — and every phone the migration now creates — as an accessory.
- */
+/** The one shared phone classifier — `one_off` quick services are not phones. */
 export function isDeviceProduct(p: CountProductInput): boolean {
-  if (p.disposition === 'one_off') return false;
-  if (p.disposition === 'serialized') return true;
-  return p.tracking === 'serial_optional' || p.tracking === 'serial_required';
+  return isPhoneProduct(p);
 }
 
 /** A one-off occurrence keeps no balance, so it is in no count at all. */
@@ -37,6 +30,7 @@ export interface CountProductInput {
   readonly salePriceMinor: number | null;
   /** `serial_optional` / `serial_required` for anything sold by IMEI. */
   readonly tracking?: string | null;
+  readonly status?: string;
 }
 
 /** One line of the count sheet: a model and how many pieces the shop says it has. */

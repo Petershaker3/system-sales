@@ -2299,6 +2299,11 @@ const positionDto = (x: DemoProduct) => ({
   supplierName: suppliers.find((supplier) => supplier.id === x.supplierId)?.name ?? null,
   salePriceMinor: x.salePriceMinor,
   registeredUnitCount: registeredUnitCount(x.id),
+  brandId: x.brandId,
+  model: x.model,
+  deviceType: x.deviceType,
+  storageGb: x.storageGb,
+  ramGb: x.ramGb,
 });
 const purchaseInvoiceDto = (invoice: DemoPurchaseInvoice) => {
   const paidMinor =
@@ -4669,8 +4674,19 @@ const handlers: Record<string, (args: Args) => unknown> = {
       .map((row) => ({ ...row }));
   },
   get_position: (args) => {
-    requireManager(true);
-    return positionDto(findProduct(str(args, 'productId')));
+    requireManager();
+    const productId = str(args, 'productId');
+    const fresh = !claimed || now() < freshUntil;
+    if (!fresh) {
+      // Mirror Rust: a pending owner approval for this product opens its
+      // position without spending the approval; the save spends it.
+      try {
+        requireOwnerApproval(op('stock_owner_edit', productId));
+      } catch {
+        fail('REAUTHENTICATION_REQUIRED');
+      }
+    }
+    return positionDto(findProduct(productId));
   },
   list_stock_totals: () => {
     requireManager();
@@ -4796,6 +4812,14 @@ const handlers: Record<string, (args: Args) => unknown> = {
     else if (typeof edit['barcode'] === 'string') x.barcode = edit['barcode'];
     if (edit['clearCategory'] === true) x.categoryId = null;
     else if (typeof edit['categoryId'] === 'string') x.categoryId = edit['categoryId'];
+    const phone = edit['phone'] as Record<string, unknown> | null | undefined;
+    if (phone && typeof phone === 'object') {
+      x.brandId = typeof phone['brandId'] === 'string' ? phone['brandId'] : null;
+      x.model = typeof phone['model'] === 'string' && phone['model'].trim() !== '' ? phone['model'].trim() : null;
+      x.deviceType = phone['deviceType'] === 'touch' || phone['deviceType'] === 'keypad' ? phone['deviceType'] : null;
+      x.storageGb = typeof phone['storageGb'] === 'number' ? phone['storageGb'] : null;
+      x.ramGb = typeof phone['ramGb'] === 'number' ? phone['ramGb'] : null;
+    }
     return { ...positionDto(x), name: x.name };
   },
   receive_stock: (args) => {
@@ -5098,6 +5122,14 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const nextSellerName = bounded('sellerName', 120);
     const nextSellerPhone = bounded('sellerPhone', 40);
     const nextIntakeNote = bounded('intakeNote', 400);
+    const nextCost = typeof details['unitCostMinor'] === 'number' ? details['unitCostMinor'] : null;
+    if (nextCost !== null && nextCost !== unit.unitCostMinor) {
+      if (!String(details['reason'] ?? '').trim()) fail('STOCK_ADJUSTMENT_REASON_INVALID');
+      spendOwnerApproval(op('stock_owner_edit', unit.productId));
+      const product = findProduct(unit.productId);
+      product.totalCostMinor += nextCost - unit.unitCostMinor;
+      unit.unitCostMinor = nextCost;
+    }
     unit.imei = imei;
     unit.imei2 = imei2;
     unit.color = nextColor;

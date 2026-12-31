@@ -91,6 +91,11 @@ pub struct StockPositionDto {
     pub sale_price_minor: Option<i64>,
     /// Pieces on hand carrying a registered IMEI — «منهم X برقم» (`0060`).
     pub registered_unit_count: i64,
+    pub brand_id: Option<String>,
+    pub model: Option<String>,
+    pub device_type: Option<String>,
+    pub storage_gb: Option<i64>,
+    pub ram_gb: Option<i64>,
 }
 
 /// What the whole stock is worth at cost, and how many pieces it holds (`value`).
@@ -296,6 +301,11 @@ pub async fn get_position(
         supplier_name: view.supplier_name,
         sale_price_minor: view.sale_price_minor,
         registered_unit_count: view.registered_unit_count,
+        brand_id: view.brand_id,
+        model: view.model,
+        device_type: view.device_type,
+        storage_gb: view.storage_gb,
+        ram_gb: view.ram_gb,
     })
 }
 
@@ -446,6 +456,8 @@ pub struct UnitDetailsInputDto {
     pub seller_phone: Option<String>,
     pub seller_national_id: Option<String>,
     pub intake_note: Option<String>,
+    pub unit_cost_minor: Option<i64>,
+    pub reason: Option<String>,
 }
 
 #[tauri::command]
@@ -469,6 +481,8 @@ pub async fn update_unit_details(
             seller_phone: details.seller_phone,
             seller_national_id: details.seller_national_id,
             intake_note: details.intake_note,
+            unit_cost_minor: details.unit_cost_minor,
+            reason: details.reason,
         },
     )
     .await?;
@@ -920,6 +934,17 @@ pub struct OwnerEditStockInputDto {
     pub clear_barcode: Option<bool>,
     pub category_id: Option<String>,
     pub clear_category: Option<bool>,
+    pub phone: Option<PhoneEditDto>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PhoneEditDto {
+    pub brand_id: Option<String>,
+    pub model: Option<String>,
+    pub device_type: Option<String>,
+    pub storage_gb: Option<i64>,
+    pub ram_gb: Option<i64>,
 }
 
 /// The item's position after an owner edit (`0060`).
@@ -977,6 +1002,13 @@ pub async fn owner_edit_stock(
             } else {
                 edit.category_id.map(Some)
             },
+            phone: edit.phone.map(|p| use_cases::PhoneEdit {
+                brand_id: p.brand_id,
+                model: p.model,
+                device_type: p.device_type,
+                storage_gb: p.storage_gb,
+                ram_gb: p.ram_gb,
+            }),
         },
     )
     .await?;
