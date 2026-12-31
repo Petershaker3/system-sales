@@ -222,21 +222,26 @@ impl AppearanceKey {
 }
 
 /// Canonical order of all supported invoice payment methods (`ADR-020`).
-pub const CANONICAL_PAY_METHODS: [&str; 6] = [
-    "cash", "vf", "instapay", "card", "install", "credit",
+pub const CANONICAL_PAY_METHODS: [&str; 10] = [
+    "cash", "vf", "instapay", "et", "orange", "we", "bank", "card", "install", "credit",
 ];
 
 /// Where a day's expenses are taken from, by default (`ui.expenses_deduct`).
 pub const DEFAULT_EXPENSES_DEDUCT: &str = "day";
 
 /// Default enabled payment methods (`ADR-020` §1: all enabled).
-pub const DEFAULT_PAY_METHODS: &str = "cash,vf,instapay,card,install,credit";
+pub const DEFAULT_PAY_METHODS: &str = "cash,vf,instapay,et,orange,we,bank,card,install,credit";
 
 /// Validate and canonicalize a comma-separated list of enabled payment methods.
 ///
 /// `"cash"` is mandatory and cannot be disabled; every other token must be one
 /// of [`CANONICAL_PAY_METHODS`] with no duplicates.
 pub fn parse_pay_methods(raw: &str) -> Option<String> {
+    // A shop still on the pre-0074 default gets the new wallet methods too;
+    // a deliberately narrowed list is left exactly as chosen.
+    if raw.trim() == "cash,vf,instapay,card,install,credit" {
+        return Some(DEFAULT_PAY_METHODS.to_owned());
+    }
     let mut seen: Vec<&str> = Vec::new();
     for part in raw.split(',') {
         let token = part.trim();

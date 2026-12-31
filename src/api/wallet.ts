@@ -5,7 +5,7 @@
 
 import { invoke } from '@tauri-apps/api/core';
 
-export type WalletPayMethod = 'vf' | 'instapay';
+export type WalletPayMethod = 'vf' | 'instapay' | 'et' | 'orange' | 'we' | 'bank';
 export type WalletAlertState = 'ok' | 'low' | 'near' | 'over' | 'neg';
 export type WalletOpKind =
   | 'deposit'

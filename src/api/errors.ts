@@ -111,6 +111,7 @@ export const ErrorCode = {
   IMEI_LENGTH_INVALID: 'IMEI_LENGTH_INVALID',
   IMEI_CHECK_DIGIT_INVALID: 'IMEI_CHECK_DIGIT_INVALID',
   IMEI_ALREADY_REGISTERED: 'IMEI_ALREADY_REGISTERED',
+  IMEI_INSPECTION_REQUIRED: 'IMEI_INSPECTION_REQUIRED',
   IMEI_DUPLICATE_IN_BATCH: 'IMEI_DUPLICATE_IN_BATCH',
   IMEI_COUNT_EXCEEDS_QUANTITY: 'IMEI_COUNT_EXCEEDS_QUANTITY',
   IMEI_REQUIRED_FOR_ALL_UNITS: 'IMEI_REQUIRED_FOR_ALL_UNITS',
@@ -191,6 +192,7 @@ export const ErrorCode = {
   SALE_RETURN_QUANTITY_EXCEEDS_REMAINING: 'SALE_RETURN_QUANTITY_EXCEEDS_REMAINING',
   SALE_RETURN_CONDITION_INVALID: 'SALE_RETURN_CONDITION_INVALID',
   SALE_RETURN_REASON_REQUIRED: 'SALE_RETURN_REASON_REQUIRED',
+  SALE_RETURN_UNIT_REBOUGHT: 'SALE_RETURN_UNIT_REBOUGHT',
   SALE_PAYMENT_WALLET_INVALID: 'SALE_PAYMENT_WALLET_INVALID',
 
   // النسخ الاحتياطي المشفّر (ADR-003)
@@ -475,6 +477,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
   [ErrorCode.IMEI_LENGTH_INVALID]: 'الـ IMEI لازم يكون 15 رقم بالظبط.',
   [ErrorCode.IMEI_CHECK_DIGIT_INVALID]: 'رقم الـ IMEI فيه رقم غلط (فحص Luhn). راجع العلبة أو اكتب *#06#.',
   [ErrorCode.IMEI_ALREADY_REGISTERED]: 'الـ IMEI ده متسجّل بالفعل في المحل.',
+  [ErrorCode.IMEI_INSPECTION_REQUIRED]:
+    'الجهاز ده رجع تالف قبل كده، فمش هيتباع على طول. دخّله من «استلام مستعمل» واكتب قرار الفحص في ملاحظة الاستلام (اتفحص إيه واتصلّح إيه) عشان يرجع للبيع.',
   [ErrorCode.IMEI_DUPLICATE_IN_BATCH]: 'نفس الـ IMEI مكتوب مرتين.',
   [ErrorCode.IMEI_COUNT_EXCEEDS_QUANTITY]: 'عدد أرقام الـ IMEI أكتر من الكمية المستلمة.',
   [ErrorCode.IMEI_REQUIRED_FOR_ALL_UNITS]: 'وضع الـ IMEI إلزامي: سجّل IMEI لكل جهاز.',
@@ -594,6 +598,8 @@ const MESSAGES_AR: Readonly<Record<ErrorCodeValue, string>> = {
     'حالة الصنف المرتجع غير صحيحة — اختار سليم أو تالف.',
   [ErrorCode.SALE_RETURN_REASON_REQUIRED]:
     'اكتب سبب المرتجع قبل الحفظ.',
+  [ErrorCode.SALE_RETURN_UNIT_REBOUGHT]:
+    'الجهاز اللي في الفاتورة دي اشتريته مستعمل تاني بعد بيعه، فالفاتورة القديمة دي مش هينفع ترجع أو تتلغي — الجهاز اللي في المحل دلوقتي هو الشراء الجديد. لو العميل رجّع حاجة تانية، سجّلها من غير السطر ده.',
   [ErrorCode.SALE_PAYMENT_WALLET_INVALID]:
     'اختار رقم المحفظة اللي استلم المبلغ وتأكد إنه بيستقبل الطريقة دي.',
 

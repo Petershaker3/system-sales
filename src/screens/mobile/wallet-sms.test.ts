@@ -128,3 +128,37 @@ test('no-SIM account identity is always :main; label is display only', async () 
     'VF-Cash · شريحة 2',
   );
 });
+
+import { walletSmsChainGaps, walletSmsPairWarning } from './wallet-sms.ts';
+
+test('mixed send/receive sequence: direction, fee and balance chain agree', () => {
+  const bodies = [
+    // in 1000, balance 5000 -> 6000
+    'استلمت مبلغ 1000 جنيه من رقم 01000000000. رصيدك الحالي 6000 جنيه',
+    // out 500 + provider fee 5 -> 5495
+    'تم تحويل مبلغ 500 جنيه إلى رقم 01100000000 ورسوم 5 جنيه. رصيدك الحالي 5495 جنيه',
+    // in 200 with fee deducted inside the message -> 5693, still "in"
+    'استلمت مبلغ 200 جنيه. تم خصم رسوم 2 جنيه. رصيدك الحالي 5693 جنيه',
+    // out 693 + fee 7 -> 4993; fee figure named first must not become amount
+    'رسوم بمبلغ 7 جنيه. تم تحويل مبلغ 693 جنيه إلى رقم 01200000000. رصيدك الحالي 4993 جنيه',
+  ];
+  const parsed = bodies.map((body, i) =>
+    parseWalletSms({ sender: 'VF-Cash', body, dateMs: at + i * 60_000, subscriptionId: 1 })!);
+  assert.deepEqual(parsed.map((p) => p.direction), ['in', 'out', 'in', 'out']);
+  assert.deepEqual(parsed.map((p) => p.amountMinor), [100000, 50000, 20000, 69300]);
+  assert.deepEqual(parsed.map((p) => p.feeMinor), [0, 500, 200, 700]);
+  // First gap unknown (no anchor before), the rest of the chain is exact.
+  assert.deepEqual(walletSmsChainGaps(parsed), [null, 0, 0, 0]);
+  // A missing message in between shows as a gap, not a silent pass.
+  const withGap = walletSmsChainGaps([parsed[0]!, parsed[2]!]);
+  assert.equal(withGap[1], -50500);
+});
+
+test('same transfer from both sides warns; same account does not', () => {
+  const out = { direction: 'out', amountMinor: 50000, occurredAt: at, accountKey: 'VF-Cash:sim0' };
+  const inn = { direction: 'in', amountMinor: 50000, occurredAt: at + 120_000, accountKey: 'et money:sim1' };
+  assert.equal(walletSmsPairWarning(out, [inn]), true);
+  assert.equal(walletSmsPairWarning(out, [{ ...inn, accountKey: out.accountKey }]), false);
+  assert.equal(walletSmsPairWarning(out, [{ ...inn, amountMinor: 40000 }]), false);
+  assert.equal(walletSmsPairWarning(out, [{ ...inn, occurredAt: at + 3600_000 }]), false);
+});

@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 73;
+pub const CURRENT_SCHEMA_VERSION: i64 = 75;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -349,3 +349,10 @@ pub const INVOICE_OCR_INTAKE: &str = include_str!("0072_invoice_ocr_intake.sql")
 
 /// `0073`: WalletJard SMS pending review + per-wallet fee rules.
 pub const WALLET_SMS_LINK: &str = include_str!("0073_wallet_sms_link.sql");
+
+/// `0074`: Etisalat/Orange/WE/bank sale payments + tradein kind.
+pub const PAYMENT_METHODS_EXPANSION: &str = include_str!("0074_payment_methods_expansion.sql");
+
+/// `0075`: IMEI ownership cycles — a rebought device is a new `units` row
+/// chained to its prior cycle; the old sale link is never overwritten.
+pub const UNIT_OWNERSHIP_CYCLES: &str = include_str!("0075_unit_ownership_cycles.sql");

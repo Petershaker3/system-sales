@@ -66,6 +66,11 @@ test('formatShiftWhatsAppReport includes drawer math, non-cash sales, and close 
       cardSalesMinor: 0,
       installSalesMinor: 0,
       creditSalesMinor: 50_000,
+      etSalesMinor: 1_000,
+      orangeSalesMinor: 2_000,
+      weSalesMinor: 3_000,
+      bankSalesMinor: 4_000,
+      tradeinSalesMinor: 5_000,
       salesTotalMinor: 400_000,
       salesCostMinor: 300_000,
       salesCount: 4,
@@ -95,6 +100,11 @@ test('formatShiftWhatsAppReport includes drawer math, non-cash sales, and close 
   assert.match(report, /الربح غير متاح/);
   assert.match(report, /فودافون كاش/);
   assert.match(report, /إنستاباي/);
+  assert.match(report, /اتصالات كاش/);
+  assert.match(report, /أورنج كاش/);
+  assert.match(report, /وي باي/);
+  assert.match(report, /محفظة بنكية/);
+  assert.match(report, /استبدال مستعمل/);
   assert.match(report, /الدرج مظبوط تمام/);
   const reversal = formatShiftWhatsAppReport({ ...summary, totals: { ...summary.totals, servicesCashInMinor: -110, servicesCashOutMinor: -50, servicesFeeMinor: -10, drawerTransferNetMinor: -123 } }, 'محل', 0);
   assert.match(reversal, /− خدمات ومحافظ داخل الدرج \(بعد الإلغاء\)/);

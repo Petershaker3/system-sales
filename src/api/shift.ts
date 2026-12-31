@@ -33,6 +33,11 @@ export interface ShiftTotals {
   readonly cardSalesMinor: number;
   readonly installSalesMinor: number;
   readonly creditSalesMinor: number;
+  readonly etSalesMinor: number;
+  readonly orangeSalesMinor: number;
+  readonly weSalesMinor: number;
+  readonly bankSalesMinor: number;
+  readonly tradeinSalesMinor: number;
   readonly salesTotalMinor: number;
   readonly salesCostMinor: number;
   readonly salesCount: number;

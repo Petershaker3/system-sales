@@ -548,20 +548,12 @@ async function pay(): Promise<void> {
     );
     const paymentsForSale: DraftPayment[] = finalPayments.map((p) => ({ ...p }));
     if (tradeInAppliedMinor > 0) {
-      const cashIdx = paymentsForSale.findIndex((p) => p.method === 'cash');
-      if (cashIdx >= 0) {
-        const existing = paymentsForSale[cashIdx]!;
-        paymentsForSale[cashIdx] = {
-          ...existing,
-          amountMinor: existing.amountMinor + tradeInAppliedMinor,
-        };
-      } else {
-        paymentsForSale.push({
-          method: 'cash',
-          amountMinor: tradeInAppliedMinor,
-          reference: null,
-        });
-      }
+      // Device credit is not drawer cash: its own payment kind.
+      paymentsForSale.push({
+        method: 'tradein' as DraftPayment['method'],
+        amountMinor: tradeInAppliedMinor,
+        reference: null,
+      });
     }
 
     const saleTimestamp = new Date();

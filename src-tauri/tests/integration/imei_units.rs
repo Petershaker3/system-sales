@@ -21,6 +21,7 @@ use mobile_shop_system_lib::services::identity::secure_store::InMemoryTokenStore
 use mobile_shop_system_lib::services::identity::{approval, auth, bootstrap, pin, session};
 use mobile_shop_system_lib::services::inventory::stock as inventory;
 use mobile_shop_system_lib::services::organisation::categories;
+use mobile_shop_system_lib::domain::sales::SaleReturnLineInput;
 use mobile_shop_system_lib::services::sales::{
     self as sales_service, SaleLineInput, SaleLineWithUnitInput,
 };
@@ -2108,4 +2109,324 @@ async fn stock_count_conflict_refuses_instead_of_clamping_and_aba_movements_refu
     .await
     .expect_err("ABA movements must refuse");
     assert_eq!(refused.code(), "STOCK_COUNT_CHANGED_DURING_COUNT");
+}
+
+/// A sold IMEI bought back used returns as a new ownership cycle; the
+/// original sale line is never rewritten, and an in-stock IMEI still
+/// refuses a second registration.
+#[tokio::test]
+async fn sold_imei_can_be_bought_back_used_without_touching_the_old_sale() {
+    let shop = shop().await;
+    let samsung = DEFAULT_BRANDS
+        .iter()
+        .find(|b| b.name == "Samsung")
+        .map(|b| b.brand_id())
+        .expect("Samsung brand");
+    let used_cat = DEFAULT_CATEGORIES
+        .iter()
+        .find(|c| c.name == "مستعمل")
+        .map(|c| c.department_id())
+        .expect("used phones category");
+
+    let input = |cost_minor: i64| NewUsedPhone {
+        category: used_cat.clone(),
+        brand: samsung.clone(),
+        model: "Galaxy A54".to_string(),
+        device_type: DeviceType::Touch,
+        storage_gb: Some(128),
+        ram_gb: Some(8),
+        color: Some("أسود".to_string()),
+        imei: IMEI_1.to_string(),
+        imei2: None,
+        condition_grade: "A".to_string(),
+        battery_health_pct: Some(91),
+        accessories: None,
+        intake_note: None,
+        cost_minor,
+        sale_price_minor: Some(1_150_000),
+        seller_name: Some("أحمد سمير".to_string()),
+        seller_phone: Some("01012345678".to_string()),
+        seller_national_id: None,
+        is_opening_stock: false,
+        payout_from_drawer: false,
+    };
+
+    let first = phone::create_used_phone(&shop.pool, shop.tokens.as_ref(), input(950_000))
+        .await
+        .expect("register used phone");
+    assert_eq!(first.on_hand, 1);
+
+    // In stock: a second registration of the same IMEI is refused.
+    let duplicate = phone::create_used_phone(&shop.pool, shop.tokens.as_ref(), input(900_000)).await;
+    assert_eq!(
+        duplicate.err().map(|e| e.code()),
+        Some("IMEI_ALREADY_REGISTERED")
+    );
+
+    // Sell it, then buy the same device back used at a new cost.
+    let sale = sales_service::record_sale_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &[SaleLineWithUnitInput {
+            product_id: first.product.id.as_str().to_string(),
+            quantity: 1,
+            warranty_start: None,
+            warranty_end: None,
+            imei: Some(IMEI_1.to_string()),
+        }],
+        Some(1_150_000),
+    )
+    .await
+    .expect("sell the used phone");
+
+    let bought_back = phone::create_used_phone(&shop.pool, shop.tokens.as_ref(), input(800_000))
+        .await
+        .expect("buy back the sold IMEI used");
+    assert_eq!(bought_back.on_hand, 1);
+
+    let report = phone::check_imei(&shop.pool, shop.tokens.as_ref(), IMEI_1)
+        .await
+        .expect("check IMEI after buyback");
+    let local = report.local_unit.expect("unit found after buyback");
+    assert_eq!(local.status, "in_stock");
+    assert_eq!(local.unit_cost_minor, Some(800_000));
+
+    // The original sale still stands exactly as recorded.
+    let sold_lines: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sale_lines WHERE sale_id = ?1")
+            .bind(&sale.sale_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("original sale lines");
+    assert_eq!(sold_lines, 1);
+    // Ownership cycles (`0075`): two rows, the old cycle still sold and
+    // linked to the old invoice, the new cycle in stock chained to it.
+    let cycles: Vec<(String, i64, String, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT id, cycle_no, status, sale_line_id, previous_unit_id FROM units
+         WHERE imei = ?1 ORDER BY cycle_no",
+    )
+    .bind(IMEI_1)
+    .fetch_all(&shop.pool)
+    .await
+    .expect("unit cycles");
+    assert_eq!(cycles.len(), 2, "one row per ownership cycle");
+    let (old_id, _, old_status, old_sale_line, old_prev) = &cycles[0];
+    let (new_id, _, new_status, new_sale_line, new_prev) = &cycles[1];
+    assert_eq!(cycles[0].1, 1);
+    assert_eq!(cycles[1].1, 2);
+    assert_eq!(old_status, "sold", "old cycle keeps its sold state");
+    assert!(old_sale_line.is_some(), "old cycle keeps its sale link");
+    assert_eq!(old_prev, &None);
+    assert_eq!(new_status, "in_stock");
+    assert_eq!(new_sale_line, &None);
+    assert_eq!(new_prev.as_deref(), Some(old_id.as_str()));
+    assert_ne!(old_id, new_id);
+    let line_unit: Option<String> =
+        sqlx::query_scalar("SELECT unit_id FROM sale_lines WHERE sale_id = ?1")
+            .bind(&sale.sale_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("old line unit");
+    assert_eq!(
+        line_unit.as_deref(),
+        Some(old_id.as_str()),
+        "old line still points at old cycle"
+    );
+
+    // Returning or cancelling the OLD invoice after the buy-back is refused
+    // explicitly and writes nothing: stock stays the one rebought device.
+    let line_id: String = sqlx::query_scalar("SELECT id FROM sale_lines WHERE sale_id = ?1")
+        .bind(&sale.sale_id)
+        .fetch_one(&shop.pool)
+        .await
+        .expect("old line id");
+    owner_approves(
+        &shop,
+        ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id),
+    )
+    .await;
+    let refused_return = sales_service::record_sale_return(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &sale.sale_id,
+        &[SaleReturnLineInput {
+            sale_line_id: line_id,
+            quantity: 1,
+            condition: "intact".to_string(),
+        }],
+        "رجوع العميل",
+        None,
+    )
+    .await;
+    assert_eq!(
+        refused_return.err().map(|e| e.code()),
+        Some("SALE_RETURN_UNIT_REBOUGHT")
+    );
+    owner_approves(
+        &shop,
+        ApprovalOperation::new(approval_kind::SALE_CANCEL).with_target(&sale.sale_id),
+    )
+    .await;
+    let refused_cancel =
+        sales_service::cancel_sale(&shop.pool, shop.tokens.as_ref(), &sale.sale_id, "رجوع").await;
+    assert_eq!(
+        refused_cancel.err().map(|e| e.code()),
+        Some("SALE_RETURN_UNIT_REBOUGHT")
+    );
+    let (quantity, total_cost): (i64, i64) = sqlx::query_as(
+        "SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1",
+    )
+    .bind(first.product.id.as_str())
+    .fetch_one(&shop.pool)
+    .await
+    .expect("stock after refused return/cancel");
+    assert_eq!((quantity, total_cost), (1, 800_000), "no double-counted stock");
+    let returns: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM sale_returns")
+        .fetch_one(&shop.pool)
+        .await
+        .expect("returns");
+    assert_eq!(returns, 0);
+}
+
+/// A device retired as damaged never becomes sellable through ordinary
+/// receiving; only used-phone intake with a recorded inspection decision
+/// (grade + note) brings it back, as a new cycle.
+#[tokio::test]
+async fn damaged_retired_imei_needs_inspection_decision_to_sell_again() {
+    let shop = shop().await;
+    let phone_id = create_phone_product(&shop, "Galaxy A16", 925_000).await;
+    inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        1,
+        780_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_1.to_string()],
+    )
+    .await
+    .expect("receive phone");
+    let sale = sales_service::record_sale_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &[SaleLineWithUnitInput {
+            product_id: phone_id.clone(),
+            quantity: 1,
+            warranty_start: None,
+            warranty_end: None,
+            imei: Some(IMEI_1.to_string()),
+        }],
+        Some(925_000),
+    )
+    .await
+    .expect("sell phone");
+    let line_id: String = sqlx::query_scalar("SELECT id FROM sale_lines WHERE sale_id = ?1")
+        .bind(&sale.sale_id)
+        .fetch_one(&shop.pool)
+        .await
+        .expect("line id");
+    owner_approves(
+        &shop,
+        ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&sale.sale_id),
+    )
+    .await;
+    sales_service::record_sale_return(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &sale.sale_id,
+        &[SaleReturnLineInput {
+            sale_line_id: line_id,
+            quantity: 1,
+            condition: "damaged".to_string(),
+        }],
+        "شاشة مكسورة",
+        None,
+    )
+    .await
+    .expect("damaged return");
+
+    // Ordinary receiving must not revive it.
+    let refused = inventory::receive_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &phone_id,
+        1,
+        500_000,
+        ReceiptKind::Supplier,
+        Sensitivity::Routine,
+        None,
+        &[IMEI_1.to_string()],
+    )
+    .await;
+    assert_eq!(
+        refused.err().map(|e| e.code()),
+        Some("IMEI_INSPECTION_REQUIRED")
+    );
+    let (quantity, _): (i64, i64) = sqlx::query_as(
+        "SELECT quantity, total_cost_minor FROM stock_levels WHERE product_id = ?1",
+    )
+    .bind(&phone_id)
+    .fetch_one(&shop.pool)
+    .await
+    .expect("stock after refused receiving");
+    assert_eq!(quantity, 0, "refused receiving wrote no stock");
+
+    // Used-phone intake without the inspection note is refused too.
+    let samsung = DEFAULT_BRANDS
+        .iter()
+        .find(|b| b.name == "Samsung")
+        .map(|b| b.brand_id())
+        .expect("Samsung brand");
+    let used_cat = DEFAULT_CATEGORIES
+        .iter()
+        .find(|b| b.name == "مستعمل")
+        .map(|b| b.department_id())
+        .expect("used category");
+    let input = |note: Option<String>| NewUsedPhone {
+        category: used_cat.clone(),
+        brand: samsung.clone(),
+        model: "Galaxy A16".to_string(),
+        device_type: DeviceType::Touch,
+        storage_gb: Some(128),
+        ram_gb: Some(6),
+        color: None,
+        imei: IMEI_1.to_string(),
+        imei2: None,
+        condition_grade: "C".to_string(),
+        battery_health_pct: Some(70),
+        accessories: None,
+        intake_note: note,
+        cost_minor: 500_000,
+        sale_price_minor: Some(700_000),
+        seller_name: Some("أحمد سمير".to_string()),
+        seller_phone: Some("01012345678".to_string()),
+        seller_national_id: None,
+        is_opening_stock: false,
+        payout_from_drawer: false,
+    };
+    let no_note = phone::create_used_phone(&shop.pool, shop.tokens.as_ref(), input(None)).await;
+    assert_eq!(
+        no_note.err().map(|e| e.code()),
+        Some("IMEI_INSPECTION_REQUIRED")
+    );
+    let with_note = phone::create_used_phone(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        input(Some("اتفحص: شاشة اتغيرت واتجربت، صالح للبيع فئة C".to_string())),
+    )
+    .await
+    .expect("intake with inspection decision");
+    assert_eq!(with_note.on_hand, 1);
+    let cycles: Vec<(i64, String)> =
+        sqlx::query_as("SELECT cycle_no, status FROM units WHERE imei = ?1 ORDER BY cycle_no")
+            .bind(IMEI_1)
+            .fetch_all(&shop.pool)
+            .await
+            .expect("cycles");
+    assert_eq!(
+        cycles,
+        vec![(1, "retired".to_string()), (2, "in_stock".to_string())]
+    );
 }

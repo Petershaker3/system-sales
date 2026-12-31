@@ -63,7 +63,8 @@ use crate::domain::identity::{
 use crate::domain::organisation::{CostMethod, DepartmentError, DepartmentId};
 use crate::domain::supplier::{SupplierError, SupplierName};
 use crate::domain::unit::{
-    validate_optional_bounded, Imei, ReceiptKind, UnitError, UNIT_COLOR_MAX_CHARS,
+    is_damaged_retired, validate_optional_bounded, Imei, ReceiptKind, UnitError,
+    UNIT_COLOR_MAX_CHARS,
 };
 use crate::services::catalog::brands::BrandServiceError;
 use crate::services::catalog::phone as phone_use_cases;
@@ -829,6 +830,9 @@ pub(crate) async fn consume_unit_in_tx(
                 return Err(UnitError::UnitProductMismatch.into());
             }
             if unit.status != "in_stock" {
+                if is_damaged_retired(&unit.status, unit.retired_reason.as_deref()) {
+                    return Err(UnitError::InspectionRequired.into());
+                }
                 return Err(UnitError::UnitNotAvailable.into());
             }
             let cost = unit.unit_cost_minor.min(current.total_cost_minor);
@@ -872,6 +876,8 @@ pub(crate) async fn consume_unit_in_tx(
                     seller_phone: None,
                     seller_national_id: None,
                     intake_note: None,
+                    cycle_no: 1,
+                    previous_unit_id: None,
                 },
             )
             .await
@@ -1571,11 +1577,15 @@ pub async fn register_stock_unit(
     if !tracking.allows_imei() {
         return Err(UnitError::ProductNotSerialTracked.into());
     }
-    if unit_repo::find_by_imei(&mut tx, imei.as_str())
+    if let Some(existing) = unit_repo::find_by_imei(&mut tx, imei.as_str())
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
-        .is_some()
     {
+        // A damaged retirement is never made sellable by shelf registration:
+        // it needs the used-phone inspection decision (grade + note).
+        if is_damaged_retired(&existing.status, existing.retired_reason.as_deref()) {
+            return Err(UnitError::InspectionRequired.into());
+        }
         return Err(UnitError::ImeiAlreadyRegistered.into());
     }
 
@@ -1616,6 +1626,8 @@ pub async fn register_stock_unit(
         seller_phone: None,
         seller_national_id: None,
         intake_note: None,
+        cycle_no: 1,
+        previous_unit_id: None,
     };
     // Two operators can register the same number at the same moment: the check
     // above is a read, and the write is where the race is lost. The table's
@@ -1817,12 +1829,19 @@ async fn receive_in_tx(
         return Err(UnitError::ImeiRequiredForAllUnits.into());
     }
     for imei in parsed_imeis {
-        if unit_repo::find_by_imei(&mut *conn, imei.as_str())
+        if let Some(existing) = unit_repo::find_by_imei(&mut *conn, imei.as_str())
             .await
             .map_err(|_| DomainError::StorageUnavailable)?
-            .is_some()
         {
-            return Err(UnitError::ImeiAlreadyRegistered.into());
+            if existing.status == "in_stock" {
+                return Err(UnitError::ImeiAlreadyRegistered.into());
+            }
+            // Sold/retired rebuy is a new ownership cycle (`0075`), except a
+            // damaged retirement: ordinary receiving must not make it
+            // sellable again without the used-phone inspection decision.
+            if is_damaged_retired(&existing.status, existing.retired_reason.as_deref()) {
+                return Err(UnitError::InspectionRequired.into());
+            }
         }
     }
 
@@ -1913,6 +1932,8 @@ async fn receive_in_tx(
                 seller_phone: None,
                 seller_national_id: None,
                 intake_note: None,
+                cycle_no: 1,
+                previous_unit_id: None,
             },
         )
         .await

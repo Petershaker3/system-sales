@@ -102,6 +102,10 @@ pub enum SaleError {
     PaymentWalletInvalid,
     /// The original refund source cannot be proved or has insufficient funds.
     RefundSourceUnverifiable,
+    /// The device on this line was bought back used after the sale (a newer
+    /// ownership cycle exists), so returning/cancelling the old invoice
+    /// would restore the wrong cycle and double-count stock.
+    ReturnUnitRebought,
 }
 
 impl SaleError {
@@ -142,6 +146,7 @@ impl SaleError {
             SaleError::ReturnReasonRequired => "SALE_RETURN_REASON_REQUIRED",
             SaleError::PaymentWalletInvalid => "SALE_PAYMENT_WALLET_INVALID",
             SaleError::RefundSourceUnverifiable => "SALE_REFUND_SOURCE_UNVERIFIABLE",
+            SaleError::ReturnUnitRebought => "SALE_RETURN_UNIT_REBOUGHT",
         }
     }
 }
@@ -204,6 +209,9 @@ impl fmt::Display for SaleError {
                 write!(f, "payment reference exceeds maximum length")
             }
             SaleError::RefundSourceUnverifiable => write!(f, "refund source cannot be verified against the original payments"),
+            SaleError::ReturnUnitRebought => {
+                write!(f, "the device was bought back after this sale; the old invoice cannot be returned")
+            }
             SaleError::PaymentWalletInvalid => {
                 write!(f, "the wallet named for this payment does not receive that method")
             }
@@ -315,6 +323,11 @@ pub enum PaymentMethod {
     Card,
     Install,
     Credit,
+    Et,
+    Orange,
+    We,
+    Bank,
+    Tradein,
 }
 
 impl PaymentMethod {
@@ -326,6 +339,11 @@ impl PaymentMethod {
             PaymentMethod::Card => "card",
             PaymentMethod::Install => "install",
             PaymentMethod::Credit => "credit",
+            PaymentMethod::Et => "et",
+            PaymentMethod::Orange => "orange",
+            PaymentMethod::We => "we",
+            PaymentMethod::Bank => "bank",
+            PaymentMethod::Tradein => "tradein",
         }
     }
 
@@ -337,6 +355,11 @@ impl PaymentMethod {
             "card" => Ok(PaymentMethod::Card),
             "install" => Ok(PaymentMethod::Install),
             "credit" => Ok(PaymentMethod::Credit),
+            "et" => Ok(PaymentMethod::Et),
+            "orange" => Ok(PaymentMethod::Orange),
+            "we" => Ok(PaymentMethod::We),
+            "bank" => Ok(PaymentMethod::Bank),
+            "tradein" => Ok(PaymentMethod::Tradein),
             _ => Err(SaleError::PaymentMethodInvalid),
         }
     }
@@ -384,7 +407,7 @@ pub fn validate_sale_payments(
 
     for raw in raw_payments {
         let method = PaymentMethod::parse(&raw.method)?;
-        let is_enabled = method == PaymentMethod::Cash
+        let is_enabled = method == PaymentMethod::Cash || method == PaymentMethod::Tradein
             || enabled_pay_methods
                 .split(',')
                 .any(|m| m.trim() == method.as_str());
@@ -468,6 +491,53 @@ pub fn civil_ymd_from_millis(millis: i64) -> (i32, u32, u32) {
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = if m <= 2 { y + 1 } else { y };
     (year as i32, m as u32, d as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as i64;
+    let doy = (153 * mp + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn last_weekday_of_month(year: i64, month: u32, weekday: i64) -> u32 {
+    // 1970-01-01 was Thursday; weekday here is 0=Sunday .. 6=Saturday.
+    let (next_year, next_month) = if month == 12 { (year + 1, 1) } else { (year, month + 1) };
+    let last_day = (days_from_civil(next_year, next_month, 1) - days_from_civil(year, month, 1)) as u32;
+    let last_weekday = (days_from_civil(year, month, last_day) + 4).rem_euclid(7);
+    last_day - ((last_weekday - weekday).rem_euclid(7) as u32)
+}
+
+/// Africa/Cairo offset for an instant. Egypt restored DST in 2023:
+/// UTC+3 from the last Friday of April at 00:00 local standard time
+/// (Thursday 22:00 UTC) until the last Thursday of October at 24:00
+/// local daylight time (Thursday 21:00 UTC, clocks back to 23:00).
+/// Before 2023 this build keeps UTC+2; invoice dating is a present-day
+/// shop calendar, not a historical timezone database.
+pub fn cairo_offset_millis(millis: i64) -> i64 {
+    let (year, _, _) = civil_ymd_from_millis(millis);
+    if year < 2023 {
+        return 2 * 3_600_000;
+    }
+    let start_day = last_weekday_of_month(year as i64, 4, 5);
+    let end_day = last_weekday_of_month(year as i64, 10, 4);
+    let start_utc = days_from_civil(year as i64, 4, start_day) * 86_400_000 - 2 * 3_600_000;
+    let end_utc = days_from_civil(year as i64, 10, end_day) * 86_400_000 + 21 * 3_600_000;
+    if millis >= start_utc && millis < end_utc {
+        3 * 3_600_000
+    } else {
+        2 * 3_600_000
+    }
+}
+
+/// Shop-local (Africa/Cairo) calendar date. Invoice references must match
+/// the wall calendar in the shop, not UTC: a 01:00 Cairo sale is not
+/// yesterday's invoice, including in DST months.
+pub fn cairo_ymd_from_millis(millis: i64) -> (i32, u32, u32) {
+    civil_ymd_from_millis(millis + cairo_offset_millis(millis))
 }
 
 /// Build an invoice reference from its parts.

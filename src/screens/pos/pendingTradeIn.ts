@@ -36,3 +36,12 @@ export function takePendingTradeIn(): PendingTradeIn | null {
 export function peekPendingTradeIn(): PendingTradeIn | null {
   return pendingTradeIn.value;
 }
+
+/** Trade-in credit attached to an open invoice id; survives navigation like the cart. */
+export const tradeInByInvoiceId = ref<Record<string, PendingTradeIn>>({});
+
+/** Sign-out clears held trade-in credit with the held cart. */
+export function resetPendingTradeIns(): void {
+  pendingTradeIn.value = null;
+  tradeInByInvoiceId.value = {};
+}

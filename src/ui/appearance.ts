@@ -46,7 +46,7 @@ export type DayStartChoice = '0' | '3' | '5' | '6' | '8';
  * monthly summary.
  */
 export type ExpensesDeductChoice = 'day' | 'month';
-export type PayMethodId = 'cash' | 'vf' | 'instapay' | 'card' | 'install' | 'credit';
+export type PayMethodId = 'cash' | 'vf' | 'instapay' | 'et' | 'orange' | 'we' | 'bank' | 'card' | 'install' | 'credit';
 export type ReceiptModeChoice = 'wa' | 'none' | 'print' | 'both';
 export type PrinterEnabledChoice = 'on' | 'off';
 export type ReceiptPaperChoice = '80' | '58';
@@ -82,6 +82,10 @@ export const PAY_METHODS: readonly PayMethodMeta[] = [
     icon: 'zap',
     hint: 'للتحويل على حساب المحل في إنستاباي',
   },
+  { id: 'et', name: 'اتصالات كاش', icon: 'wallet', hint: 'تحويل على محفظة اتصالات المحل' },
+  { id: 'orange', name: 'أورنج كاش', icon: 'wallet', hint: 'تحويل على محفظة أورنج المحل' },
+  { id: 'we', name: 'وي باي', icon: 'wallet', hint: 'تحويل على محفظة وي المحل' },
+  { id: 'bank', name: 'محفظة بنكية', icon: 'landmark', hint: 'تحويل بنكي / محفظة بنكية للمحل' },
   {
     id: 'card',
     name: 'فيزا / ميزة',
@@ -110,7 +114,7 @@ export const INSTALLMENT_PROVIDERS: readonly string[] = [
   'كونتكت',
 ];
 
-export const DEFAULT_PAY_METHODS = 'cash,vf,instapay,card,install,credit';
+export const DEFAULT_PAY_METHODS = 'cash,vf,instapay,et,orange,we,bank,card,install,credit';
 export const DEFAULT_DISCOUNT_LIMIT_PCT = '5';
 export const DEFAULT_SHOP_NAME = 'موبايل ستور';
 export const DEFAULT_SHOP_PHONE = '01000000000';
@@ -185,7 +189,7 @@ export function discountLimitPctNum(
 }
 
 export function normalizePayMethods(raw: unknown): string {
-  if (typeof raw !== 'string') return DEFAULT_PAY_METHODS;
+  if (typeof raw !== 'string' || raw === 'cash,vf,instapay,card,install,credit') return DEFAULT_PAY_METHODS;
   const allowed = PAY_METHODS.map((m) => m.id);
   const seen = new Set<PayMethodId>();
   for (const part of raw.split(',')) {

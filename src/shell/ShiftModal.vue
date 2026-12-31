@@ -408,6 +408,26 @@ async function submitOperationalClose(): Promise<void> {
                   {{ money(shiftState.openShift.totals.instapaySalesMinor) }}
                 </td>
               </tr>
+              <tr v-if="shiftState.openShift.totals.etSalesMinor !== 0">
+                <td>اتصالات كاش</td>
+                <td class="num" style="text-align: end">{{ money(shiftState.openShift.totals.etSalesMinor) }}</td>
+              </tr>
+              <tr v-if="shiftState.openShift.totals.orangeSalesMinor !== 0">
+                <td>أورنج كاش</td>
+                <td class="num" style="text-align: end">{{ money(shiftState.openShift.totals.orangeSalesMinor) }}</td>
+              </tr>
+              <tr v-if="shiftState.openShift.totals.weSalesMinor !== 0">
+                <td>وي باي</td>
+                <td class="num" style="text-align: end">{{ money(shiftState.openShift.totals.weSalesMinor) }}</td>
+              </tr>
+              <tr v-if="shiftState.openShift.totals.bankSalesMinor !== 0">
+                <td>محفظة بنكية</td>
+                <td class="num" style="text-align: end">{{ money(shiftState.openShift.totals.bankSalesMinor) }}</td>
+              </tr>
+              <tr v-if="shiftState.openShift.totals.tradeinSalesMinor !== 0">
+                <td>استبدال مستعمل</td>
+                <td class="num" style="text-align: end">{{ money(shiftState.openShift.totals.tradeinSalesMinor) }}</td>
+              </tr>
               <tr v-if="shiftState.openShift.totals.cardSalesMinor > 0">
                 <td>فيزا / ميزة</td>
                 <td class="num" style="text-align: end">
