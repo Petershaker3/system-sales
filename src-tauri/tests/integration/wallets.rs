@@ -97,11 +97,11 @@ async fn setup_shop() -> (
 async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_software_and_sales() {
     let (pool, tokens, manager_uid, _seller_uid, product_id) = setup_shop().await;
 
-    // 1. Seeded 5 shop wallets exist (`vf`, `et`, `or`, `we`, `ip`).
+    // 1. Seeded 6 shop wallets exist (`vf`, `et`, `or`, `we`, `ip`, `bank`).
     let initial = wallet_service::wallets_overview(&pool, tokens.as_ref(), 0, 0, i64::MAX, None, 50)
         .await
         .expect("initial wallets overview");
-    assert_eq!(initial.wallets.len(), 5);
+    assert_eq!(initial.wallets.len(), 6);
 
     // 2. Owner sets Vodafone Cash opening balance to 15,000 EGP (1_500_000 minor):
     //    a documented opening adjustment, so it takes a reason and the owner PIN.

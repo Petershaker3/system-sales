@@ -1,8 +1,21 @@
+-- no-transaction
 -- 0074: sale payment methods expansion. Etisalat/Orange/WE/bank wallets can
 -- receive sale payments linked to their wallet balance, and a trade-in
 -- device credit is its own payment kind ('tradein'), never drawer cash.
 -- Historical rows are copied verbatim; only CHECK lists widen.
-PRAGMA defer_foreign_keys = ON;
+--
+-- Both rebuilt tables are FK parents with live child rows (wallet_ops,
+-- sale_payments, provenance/reviews, ...). SQLite's documented rebuild
+-- procedure therefore applies: foreign_keys OFF *before* BEGIN (the pragma
+-- is a no-op inside a transaction, and defer_foreign_keys does not forgive
+-- dropping a parent table -- the deferred violation still fails COMMIT even
+-- after the table is recreated under the same name with the same ids, which
+-- is exactly how this migration first failed on a populated schema-68 DB).
+-- The explicit BEGIN/COMMIT keeps the rebuild atomic; foreign_keys is
+-- restored ON after COMMIT, and a failed migration aborts db::open, so the
+-- pool (and its FK-off connection) is dropped rather than handed out.
+PRAGMA foreign_keys = OFF;
+BEGIN;
 PRAGMA legacy_alter_table = ON;
 
 CREATE TABLE wallets_new (
@@ -139,3 +152,5 @@ LEFT JOIN sale_wallet_provenance v ON v.payment_id=p.id
 WHERE p.method IN ('vf','instapay','et','orange','we','bank');
 
 PRAGMA legacy_alter_table = OFF;
+COMMIT;
+PRAGMA foreign_keys = ON;

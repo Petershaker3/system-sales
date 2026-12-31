@@ -9,7 +9,7 @@ use mobile_shop_system_lib::data::repositories::sales as sales_repo;
 use mobile_shop_system_lib::domain::catalog::Disposition;
 use mobile_shop_system_lib::domain::customer::{NewCustomer, NewCustomerPayment};
 use mobile_shop_system_lib::domain::identity::{approval_kind, ApprovalOperation, Role, Sensitivity};
-use mobile_shop_system_lib::domain::sales::SalePaymentInput;
+use mobile_shop_system_lib::domain::sales::{SalePaymentInput, SaleReturnLineInput};
 use mobile_shop_system_lib::services::catalog::product::{self as catalog, NewProduct};
 use mobile_shop_system_lib::services::catalog::CatalogContext;
 use mobile_shop_system_lib::services::customer as customer_service;
@@ -20,6 +20,7 @@ use mobile_shop_system_lib::services::identity::{
 use mobile_shop_system_lib::services::inventory::stock as inventory;
 use mobile_shop_system_lib::services::sales::{self as sales, SaleLineWithUnitInput};
 use mobile_shop_system_lib::services::settings::appearance;
+use mobile_shop_system_lib::services::wallet as wallet_service;
 use sqlx::SqlitePool;
 
 const OWNER_PIN: &str = "2580";
@@ -84,7 +85,10 @@ async fn migration_0021_creates_sale_payments_and_customer_ledger_tables() {
     }
 
     let read = appearance::read(&pool).await.expect("appearance");
-    assert_eq!(read.pay_methods, "cash,vf,instapay,card,install,credit");
+    assert_eq!(
+        read.pay_methods,
+        "cash,vf,instapay,et,orange,we,bank,card,install,credit"
+    );
 }
 
 #[tokio::test]
@@ -523,4 +527,208 @@ async fn sales_role_can_list_customers_with_balances_and_record_credit_sale() {
     assert_eq!(listed.len(), 1);
     assert_eq!(listed[0].customer.id, created.id);
     assert_eq!(listed[0].balance_minor, 450_00);
+}
+
+/// 0074: Etisalat/Orange/WE/bank sale payments land in their own wallet
+/// balance (sales_in), exactly like Vodafone/InstaPay always did.
+#[tokio::test]
+async fn new_wallet_methods_move_their_wallet_balances() {
+    let (pool, tokens, product_id) = shop_with_stocked_item().await;
+
+    for (method, wallet_id) in [
+        ("et", "et"),
+        ("orange", "or"),
+        ("we", "we"),
+        ("bank", "bank"),
+    ] {
+        sales::record_sale_with_payments(
+            &pool,
+            tokens.as_ref(),
+            &[SaleLineWithUnitInput {
+                product_id: product_id.clone(),
+                quantity: 1,
+                warranty_start: None,
+                warranty_end: None,
+                imei: None,
+            }],
+            Some(450_00),
+            Some(&[SalePaymentInput {
+                method: method.to_string(),
+                amount_minor: 450_00,
+                reference: None,
+                wallet_id: Some(wallet_id.to_string()),
+            }]),
+            None,
+        )
+        .await
+        .unwrap_or_else(|e| panic!("{method} sale must record: {e:?}"));
+    }
+
+    let overview = wallet_service::wallets_overview(&pool, tokens.as_ref(), 0, 0, i64::MAX, None, 50)
+        .await
+        .expect("overview after new-method sales");
+    for wallet_id in ["et", "or", "we", "bank"] {
+        let wallet = overview
+            .wallets
+            .iter()
+            .find(|w| w.wallet.id.as_str() == wallet_id)
+            .unwrap_or_else(|| panic!("wallet {wallet_id} must exist"));
+        assert_eq!(wallet.balance_minor, 450_00, "{wallet_id} balance");
+        assert_eq!(wallet.period.sales_in_minor, 450_00, "{wallet_id} sales_in");
+    }
+}
+
+/// A trade-in credit is its own payment kind: only the cash slice reaches
+/// the drawer projection, never the device value.
+#[tokio::test]
+async fn tradein_credit_never_enters_drawer_cash() {
+    let (pool, tokens, product_id) = shop_with_stocked_item().await;
+
+    let outcome = sales::record_sale_with_payments(
+        &pool,
+        tokens.as_ref(),
+        &[SaleLineWithUnitInput {
+            product_id,
+            quantity: 1,
+            warranty_start: None,
+            warranty_end: None,
+            imei: None,
+        }],
+        Some(450_00),
+        Some(&[
+            SalePaymentInput {
+                method: "cash".to_string(),
+                amount_minor: 250_00,
+                reference: None,
+                wallet_id: None,
+            },
+            SalePaymentInput {
+                method: "tradein".to_string(),
+                amount_minor: 200_00,
+                reference: None,
+                wallet_id: None,
+            },
+        ]),
+        None,
+    )
+    .await
+    .expect("cash + tradein sale");
+
+    let drawer_cash: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(c.signed_minor), 0) FROM cash_source_postings c
+          JOIN sale_payments p ON p.id = c.source_id
+         WHERE c.source_kind = 'sale_payment' AND p.sale_id = ?1",
+    )
+    .bind(&outcome.sale_id)
+    .fetch_one(&pool)
+    .await
+    .expect("drawer cash postings");
+    assert_eq!(drawer_cash, 250_00, "only the cash slice is drawer cash");
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let net = sales_repo::net_paid_by_method(&mut conn)
+        .await
+        .expect("net paid");
+    assert_eq!(
+        net,
+        vec![
+            ("cash".to_string(), 250_00),
+            ("tradein".to_string(), 200_00)
+        ]
+    );
+}
+
+/// Returning a trade-in-paid invoice refunds each slice by its own kind:
+/// cash leaves the drawer, the trade-in slice reverses as trade-in, and
+/// neither is double-counted.
+#[tokio::test]
+async fn returning_a_tradein_paid_invoice_reverses_each_slice_by_kind() {
+    let (pool, tokens, product_id) = shop_with_stocked_item().await;
+
+    let outcome = sales::record_sale_with_payments(
+        &pool,
+        tokens.as_ref(),
+        &[SaleLineWithUnitInput {
+            product_id,
+            quantity: 1,
+            warranty_start: None,
+            warranty_end: None,
+            imei: None,
+        }],
+        Some(450_00),
+        Some(&[
+            SalePaymentInput {
+                method: "cash".to_string(),
+                amount_minor: 250_00,
+                reference: None,
+                wallet_id: None,
+            },
+            SalePaymentInput {
+                method: "tradein".to_string(),
+                amount_minor: 200_00,
+                reference: None,
+                wallet_id: None,
+            },
+        ]),
+        None,
+    )
+    .await
+    .expect("cash + tradein sale");
+
+    let line_id: String =
+        sqlx::query_scalar("SELECT id FROM sale_lines WHERE sale_id = ?1")
+            .bind(&outcome.sale_id)
+            .fetch_one(&pool)
+            .await
+            .expect("sale line");
+
+    let manager_id = session::resolve(&pool, tokens.as_ref())
+        .await
+        .expect("session")
+        .user_id();
+    approval::approve_with_owner_pin(
+        &pool,
+        tokens.as_ref(),
+        manager_id,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::SALE_RETURN).with_target(&outcome.sale_id),
+    )
+    .await
+    .expect("approve return");
+
+    let ret = sales::record_sale_return(
+        &pool,
+        tokens.as_ref(),
+        &outcome.sale_id,
+        &[SaleReturnLineInput {
+            sale_line_id: line_id,
+            quantity: 1,
+            condition: "intact".to_owned(),
+        }],
+        "رغبة العميل",
+        None,
+    )
+    .await
+    .expect("return tradein-paid invoice");
+    assert_eq!(ret.refund_minor, 450_00);
+
+    let mut conn = pool.acquire().await.expect("conn");
+    let net = sales_repo::net_paid_by_method(&mut conn)
+        .await
+        .expect("net after return");
+    assert_eq!(
+        net,
+        vec![("cash".to_string(), 0), ("tradein".to_string(), 0)],
+        "both slices net to zero by their own kind"
+    );
+    drop(conn);
+
+    let drawer_cash: i64 = sqlx::query_scalar(
+        "SELECT COALESCE(SUM(signed_minor), 0) FROM cash_source_postings
+          WHERE source_kind = 'sale_payment'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("drawer cash after return");
+    assert_eq!(drawer_cash, 0, "drawer cash in and out cancel exactly");
 }

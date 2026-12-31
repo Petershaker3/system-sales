@@ -2109,3 +2109,99 @@ async fn stock_count_conflict_refuses_instead_of_clamping_and_aba_movements_refu
     .expect_err("ABA movements must refuse");
     assert_eq!(refused.code(), "STOCK_COUNT_CHANGED_DURING_COUNT");
 }
+
+/// A sold IMEI bought back used revives in stock with its new cost; the
+/// original sale line is never rewritten, and an in-stock IMEI still
+/// refuses a second registration.
+#[tokio::test]
+async fn sold_imei_can_be_bought_back_used_without_touching_the_old_sale() {
+    let shop = shop().await;
+    let samsung = DEFAULT_BRANDS
+        .iter()
+        .find(|b| b.name == "Samsung")
+        .map(|b| b.brand_id())
+        .expect("Samsung brand");
+    let used_cat = DEFAULT_CATEGORIES
+        .iter()
+        .find(|c| c.name == "مستعمل")
+        .map(|c| c.department_id())
+        .expect("used phones category");
+
+    let input = |cost_minor: i64| NewUsedPhone {
+        category: used_cat.clone(),
+        brand: samsung.clone(),
+        model: "Galaxy A54".to_string(),
+        device_type: DeviceType::Touch,
+        storage_gb: Some(128),
+        ram_gb: Some(8),
+        color: Some("أسود".to_string()),
+        imei: IMEI_1.to_string(),
+        imei2: None,
+        condition_grade: "A".to_string(),
+        battery_health_pct: Some(91),
+        accessories: None,
+        intake_note: None,
+        cost_minor,
+        sale_price_minor: Some(1_150_000),
+        seller_name: Some("أحمد سمير".to_string()),
+        seller_phone: Some("01012345678".to_string()),
+        seller_national_id: None,
+        is_opening_stock: false,
+        payout_from_drawer: false,
+    };
+
+    let first = phone::create_used_phone(&shop.pool, shop.tokens.as_ref(), input(950_000))
+        .await
+        .expect("register used phone");
+    assert_eq!(first.on_hand, 1);
+
+    // In stock: a second registration of the same IMEI is refused.
+    let duplicate = phone::create_used_phone(&shop.pool, shop.tokens.as_ref(), input(900_000)).await;
+    assert_eq!(
+        duplicate.err().map(|e| e.code()),
+        Some("IMEI_ALREADY_REGISTERED")
+    );
+
+    // Sell it, then buy the same device back used at a new cost.
+    let sale = sales_service::record_sale_with_units(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &[SaleLineWithUnitInput {
+            product_id: first.product.id.as_str().to_string(),
+            quantity: 1,
+            warranty_start: None,
+            warranty_end: None,
+            imei: Some(IMEI_1.to_string()),
+        }],
+        Some(1_150_000),
+    )
+    .await
+    .expect("sell the used phone");
+
+    let bought_back = phone::create_used_phone(&shop.pool, shop.tokens.as_ref(), input(800_000))
+        .await
+        .expect("buy back the sold IMEI used");
+    assert_eq!(bought_back.on_hand, 1);
+
+    let report = phone::check_imei(&shop.pool, shop.tokens.as_ref(), IMEI_1)
+        .await
+        .expect("check IMEI after buyback");
+    let local = report.local_unit.expect("unit found after buyback");
+    assert_eq!(local.status, "in_stock");
+    assert_eq!(local.unit_cost_minor, Some(800_000));
+
+    // The original sale still stands exactly as recorded.
+    let sold_lines: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM sale_lines WHERE sale_id = ?1")
+            .bind(&sale.sale_id)
+            .fetch_one(&shop.pool)
+            .await
+            .expect("original sale lines");
+    assert_eq!(sold_lines, 1);
+    let units: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM units WHERE imei = ?1")
+        .bind(IMEI_1)
+        .fetch_one(&shop.pool)
+        .await
+        .expect("unit rows");
+    assert_eq!(units, 1, "same device, one revived row");
+}
