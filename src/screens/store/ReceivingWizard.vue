@@ -26,6 +26,7 @@ import {
 import { posCatalog, type PosProduct } from '../../api/pos';
 import { withOwnerApproval } from '../../shell/approval';
 import Icon from '../../ui/Icon.vue';
+import InfoTip from '../../components/InfoTip.vue';
 import Modal from '../../ui/Modal.vue';
 import { money, moneyInputValue, moneyUnitWord, num, parseCount, parseMoney } from '../../ui/format';
 import { toast } from '../../ui/toast';
@@ -1068,10 +1069,8 @@ onMounted(async () => {
             <Icon name="camera" /> فاتورة ورقية مصورة
           </button>
           <template v-if="ocrOpen">
-            <p class="muted">
-              صوّر الفاتورة أو اختارها من الصور أو ملف PDF، والبرنامج هيقراها عربي وإنجليزي وأرقام عربي ولاتيني على الجهاز نفسه من غير نت.
-              كل سطر لازم تراجعه وتعلّم عليه بنفسك قبل ما يدخل الفاتورة، حتى لو القراءة واثقة. خط اليد قراءته محاولة بس ودقتها أقل بكتير من المطبوع.
-            </p>
+            <p class="muted">صوّر الفاتورة أو اختارها من الصور أو ملف PDF.
+              <InfoTip below label="عن قراءة الفاتورة المصورة">البرنامج هيقراها عربي وإنجليزي وأرقام عربي ولاتيني على الجهاز نفسه من غير نت. كل سطر لازم تراجعه وتعلّم عليه بنفسك قبل ما يدخل الفاتورة، حتى لو القراءة واثقة. خط اليد قراءته محاولة بس ودقتها أقل بكتير من المطبوع.</InfoTip></p>
             <div v-if="ocrProgress" class="wiz-ocr-progress" data-wiz-ocr-progress>
               <span>{{ OCR_STATUS_AR[ocrProgress.status] ?? 'بيقرأ الفاتورة' }}
                 — صفحة {{ ocrProgress.page }} من {{ ocrProgress.pages }}

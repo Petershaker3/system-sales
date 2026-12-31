@@ -63,6 +63,17 @@ pub trait SecureTokenStore: Send + Sync {
     fn clear(&self) -> Result<(), SecureStoreError>;
     /// Whether the store is usable right now.
     fn is_available(&self) -> Result<(), SecureStoreError>;
+    /// Named secret (companion device secret, `0076`): Android Keystore /
+    /// Windows credential store, never SQLite. Default fails closed.
+    fn put_secret(&self, _name: &str, _value: &str) -> Result<(), SecureStoreError> {
+        Err(SecureStoreError::Unavailable("named secrets unsupported".into()))
+    }
+    fn get_secret(&self, _name: &str) -> Result<Option<String>, SecureStoreError> {
+        Err(SecureStoreError::Unavailable("named secrets unsupported".into()))
+    }
+    fn clear_secret(&self, _name: &str) -> Result<(), SecureStoreError> {
+        Err(SecureStoreError::Unavailable("named secrets unsupported".into()))
+    }
 }
 
 /// Install the platform credential store as `keyring-core`'s default.
@@ -137,7 +148,45 @@ impl KeyringTokenStore {
     }
 }
 
+impl KeyringTokenStore {
+    fn entry_named(&self, name: &str) -> Result<keyring_core::Entry, SecureStoreError> {
+        #[cfg(target_os = "windows")]
+        {
+            let modifiers: std::collections::HashMap<&str, &str> =
+                std::collections::HashMap::from([("persistence", "local")]);
+            keyring_core::Entry::new_with_modifiers(SERVICE, name, &modifiers)
+                .map_err(|e| SecureStoreError::Unavailable(e.to_string()))
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            keyring_core::Entry::new(SERVICE, name)
+                .map_err(|e| SecureStoreError::Unavailable(e.to_string()))
+        }
+    }
+}
+
 impl SecureTokenStore for KeyringTokenStore {
+    fn put_secret(&self, name: &str, value: &str) -> Result<(), SecureStoreError> {
+        self.entry_named(name)?
+            .set_secret(value.as_bytes())
+            .map_err(|e| SecureStoreError::Rejected(e.to_string()))
+    }
+    fn get_secret(&self, name: &str) -> Result<Option<String>, SecureStoreError> {
+        match self.entry_named(name)?.get_secret() {
+            Ok(bytes) => String::from_utf8(bytes)
+                .map(Some)
+                .map_err(|_| SecureStoreError::Unavailable("stored secret was not UTF-8".into())),
+            Err(keyring_core::Error::NoEntry) => Ok(None),
+            Err(e) => Err(SecureStoreError::Unavailable(e.to_string())),
+        }
+    }
+    fn clear_secret(&self, name: &str) -> Result<(), SecureStoreError> {
+        match self.entry_named(name)?.delete_credential() {
+            Ok(()) => Ok(()),
+            Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(e) => Err(SecureStoreError::Unavailable(e.to_string())),
+        }
+    }
     fn put(&self, token: &SessionToken) -> Result<(), SecureStoreError> {
         self.entry()?
             .set_secret(token.expose().as_bytes())
@@ -189,12 +238,14 @@ impl SecureTokenStore for KeyringTokenStore {
 /// on the developer's real credential store.
 pub struct InMemoryTokenStore {
     slot: std::sync::Mutex<Option<SessionToken>>,
+    secrets: std::sync::Mutex<std::collections::HashMap<String, String>>,
 }
 
 impl InMemoryTokenStore {
     pub fn new() -> Self {
         Self {
             slot: std::sync::Mutex::new(None),
+            secrets: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -220,6 +271,17 @@ impl SecureTokenStore for InMemoryTokenStore {
         Ok(())
     }
 
+    fn put_secret(&self, name: &str, value: &str) -> Result<(), SecureStoreError> {
+        self.secrets.lock().expect("poisoned").insert(name.to_string(), value.to_string());
+        Ok(())
+    }
+    fn get_secret(&self, name: &str) -> Result<Option<String>, SecureStoreError> {
+        Ok(self.secrets.lock().expect("poisoned").get(name).cloned())
+    }
+    fn clear_secret(&self, name: &str) -> Result<(), SecureStoreError> {
+        self.secrets.lock().expect("poisoned").remove(name);
+        Ok(())
+    }
     fn is_available(&self) -> Result<(), SecureStoreError> {
         Ok(())
     }

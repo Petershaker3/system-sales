@@ -25,6 +25,7 @@ import {
   type ProductUnit,
 } from '../../api/inventory';
 import SupplierPicker from '../store/SupplierPicker.vue';
+import InfoTip from '../../components/InfoTip.vue';
 import { setProductImage } from '../../api/images';
 import { posCatalog, type PosProduct } from '../../api/pos';
 import { repairsOverview, type RepairsOverview } from '../../api/repairs';
@@ -588,10 +589,7 @@ onUnmounted(() => {
         <span class="sp"></span>
         <span class="muted" style="font-size: 0.82rem">صنف أو مصروف — الكمبيوتر هو اللي بيسجّل</span>
       </div>
-      <p class="muted" style="margin-top: 0">
-        كل حاجة الموبايل بعتها بتقف هنا لحد ما تقرر. الصنف بينزل باستلام، والمصروف بيتسجل
-        في قسم المصاريف — ومفيش حاجة بتتكتب في الدفتر من غير موافقتك.
-      </p>
+      <p class="muted" style="margin-top: 0"><InfoTip below label="عن اللي وصل من الموبايل">كل حاجة الموبايل بعتها بتقف هنا لحد ما تقرر. الصنف بينزل باستلام، والمصروف بيتسجل في قسم المصاريف — ومفيش حاجة بتتكتب في الدفتر من غير موافقتك.</InfoTip></p>
 
     <div v-if="pendingIntakes.length === 0" class="muted" style="padding: 8px 0" data-companion-inbox-empty>
       مفيش مسودة واصلة من الموبايل. اللي يوصل بيستنى موافقتك هنا قبل ما ينزل في الاستلام
@@ -1305,10 +1303,7 @@ onUnmounted(() => {
       </div>
     </div>
 
-    <div class="note phones-note">
-      <Icon name="wifi" />
-      ده شغال طول ما الموبايل على Wi-Fi المحل، من غير إنترنت ومفيش قاعدة بيانات على الموبايل. متابعة المبيعات من برّه المحل (من البيت مثلاً) في المرحلة الرابعة.
-    </div>
+    <div class="phones-note"><InfoTip below label="عن ربط الموبايل">ده شغال طول ما الموبايل على Wi-Fi المحل، من غير إنترنت ومفيش قاعدة بيانات على الموبايل. متابعة المبيعات من برّه المحل (من البيت مثلاً) في المرحلة الرابعة.</InfoTip></div>
 
     <!-- The real handset screen, on the computer (`data-companion-tryout` opens it). -->
     <div v-if="showTryout" class="tryout" data-companion-tryout-screen>

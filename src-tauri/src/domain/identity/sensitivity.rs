@@ -144,6 +144,10 @@ pub mod approval_kind {
     /// deliberately has no `approval_description`, so a biometric request
     /// can never be opened for it — a phone cannot designate itself.
     pub const DEVICE_APPROVER_DESIGNATE: &str = "device_approver_designate";
+    /// Approving a freshly paired handset's link (`0076`). PIN-only like
+    /// designation: no biometric description, so a pending phone can
+    /// never approve its own link.
+    pub const DEVICE_LINK_APPROVE: &str = "device_link_approve";
 
     pub const ALL: &[&str] = &[
         SALE_DISCOUNT, SELLER_ZERO_COST_SERVICE, SALE_CANCEL, SALE_RETURN, SALE_EXCHANGE,
@@ -153,7 +157,7 @@ pub mod approval_kind {
         REPAIR_PART_DISPOSITION, REPAIR_LEGACY_PARTS_ACK, REPAIR_HISTORICAL_COST,
         REPAIR_MANUAL_CANCELLATION_DATE, REPAIR_STATUS, REPAIR_PART_LINES_CONFIRM,
         REPAIR_DELIVER, REPAIR_UPDATE, REPAIR_CANCEL_REFUND,
-        DEVICE_APPROVER_DESIGNATE,
+        DEVICE_APPROVER_DESIGNATE, DEVICE_LINK_APPROVE,
     ];
 
     pub fn is_known(kind: &str) -> bool { ALL.contains(&kind) }

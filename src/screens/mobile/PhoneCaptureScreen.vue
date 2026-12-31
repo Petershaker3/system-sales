@@ -36,6 +36,7 @@ import { posCatalog, type PosProduct } from '../../api/pos';
 import { dg, money, num, parseMoney, moneyUnitWord } from '../../ui/format';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import Icon from '../../ui/Icon.vue';
+import InfoTip from '../../components/InfoTip.vue';
 import type { ScanReading } from '../../ui/scan';
 import { toast } from '../../ui/toast';
 import { shrinkImageFile } from '../store/image.ts';
@@ -246,8 +247,12 @@ async function activateApproverKey(): Promise<void> {
   approverKeyBusy.value = true;
   try {
     const ensured = await ensureApproverKey();
+    if (ensured.status === 'no-enrolled') {
+      toast('مفيش بصمة متسجلة على الموبايل ده — سجّل بصمتك الأول من إعدادات الموبايل (الأمان ← بصمة الإصبع) وبعدين فعّل هنا', 'err');
+      return;
+    }
     if (ensured.status === 'unavailable') {
-      toast('الموبايل ده ما فيهوش بصمة أو وش قوي متسجل — الموافقة هتفضل بالـ PIN على الكمبيوتر', 'err');
+      toast('الموبايل ده ما فيهوش بصمة أو وش قوي — الموافقة هتفضل بالـ PIN على الكمبيوتر', 'err');
       return;
     }
     if (ensured.status !== 'ready') {
@@ -301,8 +306,12 @@ async function approveWithBiometric(): Promise<void> {
       toast('اتلغت الموافقة — الطلب لسه مستني، أو وافق بالـ PIN على الكمبيوتر', 'info');
       return;
     }
+    if (outcome.status === 'no-enrolled') {
+      toast('مفيش بصمة متسجلة على الموبايل ده — سجّلها من إعدادات الموبايل، ودلوقتي وافق بالـ PIN على الكمبيوتر', 'err');
+      return;
+    }
     if (outcome.status === 'unavailable') {
-      toast('الموبايل ده ما فيهوش بصمة أو وش قوي متسجل — وافق بالـ PIN على الكمبيوتر', 'err');
+      toast('الموبايل ده ما فيهوش بصمة أو وش قوي — وافق بالـ PIN على الكمبيوتر', 'err');
       return;
     }
     if (outcome.status === 'key-invalidated') {
@@ -384,10 +393,22 @@ async function probeStoredHost(): Promise<void> {
   }
 }
 
-/** The QR on the PC screen, read by this phone's camera, is the same line as pasted. */
+/**
+ * The QR on the PC screen, read by this phone's camera: one scan is the
+ * whole pairing. The code names the shop and its computer, so the phone
+ * connects at once instead of filling fields and waiting for a second tap.
+ */
 function onPairScan(reading: ScanReading): void {
   pastePayload.value = reading.raw;
-  usePastedPayload();
+  const parsed = parsePairPayload(reading.raw);
+  if (parsed === null) {
+    toast('الكود ده مش باركود ربط — امسح الكود اللي على شاشة كمبيوتر المحل', 'err');
+    return;
+  }
+  hostAddress.value = formatHostAddress(parsed.host, parsed.port);
+  hostCode.value = parsed.pairCode;
+  toast(`لقينا «${parsed.shopName}» — بنوصّل بكمبيوتر المحل…`, 'info');
+  void connectAndTest();
 }
 
 function usePastedPayload(): void {
@@ -850,13 +871,8 @@ async function tryoutLink(): Promise<void> {
         <h3><Icon name="fingerprint" /> مفتاح البصمة</h3>
         <span v-if="demo" class="tag warn">تجربة</span>
       </div>
-      <p class="muted">
-        لو الموبايل ده هو موبايل المالك، فعّل مفتاح البصمة مرة واحدة:
-        المفتاح بيتعمل جوه الموبايل ومبيطلعش منه، والكمبيوتر بيسجّل
-        نصّه العام بس. بعدها المالك يعتمد الموبايل من إعدادات الكمبيوتر
-        بالـ <bdi dir="auto">PIN</bdi>، وطلبات الموافقة توصله هنا ويوافق
-        ببصمته بدل كتابة الـ <bdi dir="auto">PIN</bdi> قدام حد.
-      </p>
+      <p class="muted">لو الموبايل ده هو موبايل المالك، فعّل مفتاح البصمة مرة واحدة.
+        <InfoTip below label="عن مفتاح البصمة">المفتاح بيتعمل جوه الموبايل ومبيطلعش منه، والكمبيوتر بيسجّل نصّه العام بس. بعدها المالك يعتمد الموبايل من إعدادات الكمبيوتر بالـ PIN، وطلبات الموافقة توصله هنا ويوافق ببصمته بدل كتابة الـ PIN قدام حد.</InfoTip></p>
       <p v-if="approverKeyFingerprint !== ''" class="muted" data-approver-key-fingerprint>
         بصمة المفتاح المسجلة:
         <bdi dir="ltr" class="mono">{{ approverKeyFingerprint.slice(0, 16) }}…</bdi>
@@ -1240,11 +1256,8 @@ async function tryoutLink(): Promise<void> {
 
     <section class="card" data-wallet-sms-card>
       <div class="card-h"><h3>رسايل المحافظ والبنك</h3></div>
-      <p class="muted">
-        اختياري: بيقرا بس رسايل VF-Cash وet money وQNB EGYPT، وبيبعت العملية
-        للكمبيوتر مستنية موافقتك في قسم المحافظ. نص الرسالة نفسه وأي كود ما
-        بيطلعوش من الموبايل، والعروض ما بتتحسبش.
-      </p>
+      <p class="muted">اختياري.
+        <InfoTip below label="عن رسايل المحافظ والبنك">بيقرا بس رسايل VF-Cash وet money وQNB EGYPT، وبيبعت العملية للكمبيوتر مستنية موافقتك في قسم المحافظ. نص الرسالة نفسه وأي كود ما بيطلعوش من الموبايل، والعروض ما بتتحسبش.</InfoTip></p>
       <div class="field">
         <label class="lbl">اسم الحساب على الموبايل ده (لتمييزه عن غيره)</label>
         <input v-model="smsLabel" class="in" placeholder="مثلاً: فودافون المحل" data-wallet-sms-label />

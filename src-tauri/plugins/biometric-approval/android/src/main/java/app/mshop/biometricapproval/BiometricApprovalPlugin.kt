@@ -82,7 +82,7 @@ class BiometricApprovalPlugin(private val activity: Activity) : Plugin(activity)
   @Command
   fun ensureApproverKey(invoke: Invoke) {
     if (!strongBiometricAvailable()) {
-      invoke.reject("BIOMETRIC_UNAVAILABLE", "BIOMETRIC_UNAVAILABLE")
+      invoke.reject(unavailableCode(), unavailableCode())
       return
     }
     try {
@@ -111,7 +111,7 @@ class BiometricApprovalPlugin(private val activity: Activity) : Plugin(activity)
     }
     val fragmentActivity = activity as? FragmentActivity
     if (fragmentActivity == null || !strongBiometricAvailable()) {
-      invoke.reject("BIOMETRIC_UNAVAILABLE", "BIOMETRIC_UNAVAILABLE")
+      invoke.reject(unavailableCode(), unavailableCode())
       return
     }
     val signature = try {
@@ -163,10 +163,10 @@ class BiometricApprovalPlugin(private val activity: Activity) : Plugin(activity)
               BiometricPrompt.ERROR_CANCELED -> "BIOMETRIC_CANCELLED"
               BiometricPrompt.ERROR_HW_NOT_PRESENT,
               BiometricPrompt.ERROR_HW_UNAVAILABLE,
-              BiometricPrompt.ERROR_NO_BIOMETRICS,
               BiometricPrompt.ERROR_NO_DEVICE_CREDENTIAL,
               BiometricPrompt.ERROR_SECURITY_UPDATE_REQUIRED -> "BIOMETRIC_UNAVAILABLE"
-              else -> "BIOMETRIC_FAILED"
+              BiometricPrompt.ERROR_NO_BIOMETRICS -> "BIOMETRIC_NO_ENROLLED"
+              else -> "BIOMETRIC_FAILED:$errorCode"
             }
             invoke.reject(code, code)
           }
@@ -191,11 +191,19 @@ class BiometricApprovalPlugin(private val activity: Activity) : Plugin(activity)
     }
   }
 
-  private fun strongBiometricAvailable(): Boolean {
-    return BiometricManager.from(activity)
-      .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) ==
-      BiometricManager.BIOMETRIC_SUCCESS
-  }
+  private fun strongBiometricAvailable(): Boolean =
+    strongBiometricState() == BiometricManager.BIOMETRIC_SUCCESS
+
+  /** Raw canAuthenticate state, so «no finger enrolled» is told apart
+   *  from «no sensor»: the fix differs (enrol in phone settings). */
+  private fun strongBiometricState(): Int =
+    BiometricManager.from(activity)
+      .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+
+  private fun unavailableCode(): String =
+    if (strongBiometricState() == BiometricManager.BIOMETRIC_ERROR_NONE_ENROLLED)
+      "BIOMETRIC_NO_ENROLLED"
+    else "BIOMETRIC_UNAVAILABLE"
 
   private fun keyStore(): KeyStore =
     KeyStore.getInstance(KEYSTORE).apply { load(null) }

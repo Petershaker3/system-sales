@@ -85,6 +85,14 @@ pub async fn pair_companion_device(
 }
 
 #[tauri::command]
+pub async fn approve_companion_device_link(
+    ctx: Ctx<'_>,
+    device_id: String,
+) -> Result<CompanionStatus, CompanionCommandError> {
+    Ok(use_cases::approve_device_link(&ctx.pool, ctx.tokens.as_ref(), &device_id).await?)
+}
+
+#[tauri::command]
 pub async fn unpair_companion_device(
     ctx: Ctx<'_>,
     device_id: String,
@@ -360,6 +368,26 @@ pub async fn companion_poll_biometric_approval(
         // The refusal text is Arabic for the phone's screen (the same
         // precedent as the link result's `detail`); it rides in `code`
         // and the frontend shows it as-is for this command.
+        .map_err(|detail| CompanionCommandError { code: detail })
+}
+
+/// The handset side: this phone's own link state read back from the
+/// computer (shop/account, owner approval, key) for the setup wizard.
+#[tauri::command]
+pub async fn companion_approver_status(
+    ctx: Ctx<'_>,
+) -> Result<Option<crate::domain::companion::ApproverStatusForPhone>, CompanionCommandError> {
+    let Some(target) =
+        use_cases::approval_phone_target(&ctx.pool, ctx.tokens.as_ref()).await?
+    else {
+        return Ok(None);
+    };
+    tauri::async_runtime::spawn_blocking(move || use_cases::lan_approver_status(&target))
+        .await
+        .map_err(|_| CompanionCommandError {
+            code: DomainError::StorageUnavailable.code().to_string(),
+        })?
+        .map(Some)
         .map_err(|detail| CompanionCommandError { code: detail })
 }
 

@@ -41,6 +41,7 @@ import * as cart from './cart';
 import type { SellableProduct } from './cart';
 import { brandChips, buildTree, inSelection, keepSelection, mainChips, mainOf, searchWords, subChips, toggle } from './categories';
 import CustomerPickerModal from './CustomerPickerModal.vue';
+import InfoTip from '../../components/InfoTip.vue';
 import DiscountModal from './DiscountModal.vue';
 import SurchargeModal from './SurchargeModal.vue';
 import { asIconName, tileIcon } from './icons';
@@ -1545,9 +1546,10 @@ const KEYS: readonly [string, string][] = [
             اعرض {{ num(Math.min(LIST_PAGE, hiddenCount(tileEntries.length, shownTileEntries.length))) }} صنف كمان (فاضل {{ num(hiddenCount(tileEntries.length, shownTileEntries.length)) }})
           </button>
 
-          <div v-if="isOwner && notYetSellable > 0" class="note tiles-note">
-            <Icon name="info" />
-            <span>{{ countWord(notYetSellable, 'صنف', 'صنفين', 'أصناف') }} بتتباع مرة واحدة (قطعة مفردة) مش ظاهرة هنا. الأجهزة اللي بالـ IMEI ظاهرة وبتبيع من نفس المكان.</span>
+          <div v-if="isOwner && notYetSellable > 0" class="tiles-note">
+            <InfoTip label="عن الأصناف اللي مش ظاهرة هنا">
+              {{ countWord(notYetSellable, 'صنف', 'صنفين', 'أصناف') }} بتتباع مرة واحدة (قطعة مفردة) مش ظاهرة هنا. الأجهزة اللي بالـ IMEI ظاهرة وبتبيع من نفس المكان.
+            </InfoTip>
           </div>
         </div>
       </section>
@@ -1812,7 +1814,9 @@ const KEYS: readonly [string, string][] = [
     <div class="keys-bar">
       <span v-for="[k, label] in KEYS" :key="k"><kbd>{{ k }}</kbd>{{ label }}</span>
       <span class="sp" />
-      <span><Icon name="banknote" /> {{ enabledMethodsSummary }}</span>
+      <InfoTip label="طرق الدفع المفعّلة">
+        طرق الدفع المفعّلة: {{ enabledMethodsSummary }}
+      </InfoTip>
     </div>
 
     <PartServiceModal

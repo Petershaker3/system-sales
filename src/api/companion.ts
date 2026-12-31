@@ -35,6 +35,8 @@ export interface PairedDevice {
    * only — masked for sellers like the designation itself.
    */
   readonly approverKeyFingerprint: string | null;
+  /** Owner approved this link on the PC (`0076`); false = pending. */
+  readonly linkApproved: boolean;
 }
 
 /** What opening a biometric approval request answered (`0070`). */
@@ -293,6 +295,11 @@ export async function companionRotatePairCode(): Promise<CompanionStatus> {
  * key and a fresh PIN approval bound to the designation (`0071`) — wrap
  * the enabling call in `withOwnerApproval`.
  */
+/** Approve a pending handset link (manager + fresh PIN, `0076`). */
+export async function approveCompanionDeviceLink(deviceId: string): Promise<CompanionStatus> {
+  return invoke<CompanionStatus>('approve_companion_device_link', { deviceId });
+}
+
 export async function setCompanionDeviceApprover(
   deviceId: string,
   enabled: boolean,
@@ -325,6 +332,22 @@ export async function biometricApprovalStatus(
 
 export async function cancelBiometricApproval(requestId: string): Promise<void> {
   return invoke<void>('cancel_biometric_approval', { requestId });
+}
+
+/** This phone's own link state read back from the computer. */
+export interface ApproverStatusForPhone {
+  readonly shopName: string;
+  readonly deviceName: string;
+  readonly approvalEnabled: boolean;
+  readonly approverName: string | null;
+  readonly keyRegistered: boolean;
+  readonly keyFingerprint: string | null;
+  readonly linkApproved: boolean;
+}
+
+/** Handset side: shop/account + owner-approval state for the setup wizard. */
+export async function companionApproverStatus(): Promise<ApproverStatusForPhone | null> {
+  return invoke<ApproverStatusForPhone | null>('companion_approver_status');
 }
 
 /** Handset side: is an approval request waiting for this phone? */

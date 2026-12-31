@@ -55,6 +55,7 @@ import { dismissOwnerBanner, openModeHint, openMode, ownerBannerDismissed } from
 import ShiftModal from './ShiftModal.vue';
 import WindowControls from './WindowControls.vue';
 import { isPhone } from './device';
+import { companionShopName, isCompanionMode } from './companion-mode';
 import {
   avatarColour,
   navSectionsFor,
@@ -76,6 +77,8 @@ const props = defineProps<{ session: Session; busy: boolean; users: readonly Use
  * with. What an open shop may *do* is decided in Rust, not here.
  */
 const open = computed(() => openMode.value.active);
+/** This phone assists the shop computer; it is not a system of its own. */
+const companion = computed(() => isCompanionMode());
 const openHint = computed(() => openModeHint());
 /** Hidden for this session only; the next start warns again (open-mode.ts). */
 const ownerBannerHidden = ref(ownerBannerDismissed());
@@ -115,12 +118,12 @@ const initialScreen = (): ScreenId => {
     ).__MSHOP_INITIAL_SCREEN__;
     if (requested) return requested;
   }
-  // The till is the first screen on every device, and on a phone that is a decision
-  // and not a default: this build used to open a handset on «الموبايل» — the desktop
-  // screen that previews the four helper screens inside phone frames (`ADR-037`) — so
-  // the owner's phone showed them a shrunken desktop page *about* their phone instead
-  // of the shop. The preview belongs on the computer that serves it.
-  return 'pos';
+  // A companion phone opens on its job — capture for the computer — not on
+  // a till of its own. A standalone phone opens on the till: this build
+  // used to open a handset on «الموبايل», the desktop preview of the helper
+  // screens (`ADR-037`), so the owner's phone showed a shrunken page
+  // *about* their phone instead of the shop.
+  return isCompanionMode() ? 'capture' : 'pos';
 };
 const screen = ref<ScreenId>(initialScreen());
 const salesFocusTarget = ref<
@@ -144,7 +147,7 @@ function openSalesMonthFromReports(key: string): void {
  */
 const items = computed(() =>
   orderSections(
-    navSectionsFor(props.session.role, isPhone()),
+    navSectionsFor(props.session.role, isPhone(), companion.value),
     parseNavOrder(appearance.navOrder),
   ),
 );
@@ -405,7 +408,7 @@ async function restartNow(): Promise<void> {
            «الإعدادات» look like one more page among nine. -->
       <div class="rail-foot" data-rail-foot>
         <button
-          v-if="settingsItem && props.session.role === 'manager'"
+          v-if="settingsItem && props.session.role === 'manager' && !companion"
           type="button"
           class="nav-btn nav-icon"
           :class="{ active: screen === 'settings' }"
@@ -625,7 +628,16 @@ async function restartNow(): Promise<void> {
       </div>
 
       <!-- The shop is open: one line, one button, and the till carries on. -->
-      <div v-if="open && !ownerBannerHidden" class="open-note" role="alert" data-open-mode-note>
+      <!-- A companion phone has no owner account to make: the account is
+           on the computer it assists, so the banner never nags it. -->
+      <div v-if="companion" class="open-note" role="status" data-companion-mode-note>
+        <Icon name="smartphone" />
+        <span class="t">
+          الموبايل ده مساعد{{ companionShopName ? ` لمحل «${companionShopName}»` : ' للمحل' }} —
+          الأصل والحسابات على كمبيوتر المحل.
+        </span>
+      </div>
+      <div v-else-if="open && !ownerBannerHidden" class="open-note" role="alert" data-open-mode-note>
         <Icon name="info" />
         <span class="t">{{ openHint }}</span>
         <button type="button" class="btn sm primary" data-open-account-btn @click="openOwnerAccountForm">

@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 75;
+pub const CURRENT_SCHEMA_VERSION: i64 = 76;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -356,3 +356,8 @@ pub const PAYMENT_METHODS_EXPANSION: &str = include_str!("0074_payment_methods_e
 /// `0075`: IMEI ownership cycles — a rebought device is a new `units` row
 /// chained to its prior cycle; the old sale link is never overwritten.
 pub const UNIT_OWNERSHIP_CYCLES: &str = include_str!("0075_unit_ownership_cycles.sql");
+
+/// `0076`: companion link pending owner approval — a scanned QR alone
+/// grants nothing until the owner approves the handset on the PC.
+pub const COMPANION_LINK_APPROVAL: &str =
+    include_str!("0076_companion_link_approval.sql");

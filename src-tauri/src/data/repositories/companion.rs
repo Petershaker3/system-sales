@@ -30,6 +30,9 @@ pub struct DeviceRow {
     pub approver_public_key: Option<String>,
     /// When that key was registered over the signed envelope.
     pub approver_key_registered_at: Option<i64>,
+    /// Owner approved this link on the PC (`0076`); `None` = pending,
+    /// intake/approval routes refuse it.
+    pub link_approved_at: Option<i64>,
 }
 
 fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> DeviceRow {
@@ -46,6 +49,7 @@ fn device_from_row(row: &sqlx::sqlite::SqliteRow) -> DeviceRow {
         approver_name: row.get("approver_name"),
         approver_public_key: row.get("approver_public_key"),
         approver_key_registered_at: row.get("approver_key_registered_at"),
+        link_approved_at: row.get("link_approved_at"),
     }
 }
 
@@ -55,7 +59,7 @@ pub async fn get_device(
     id: &str,
 ) -> Result<Option<DeviceRow>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at, d.link_approved_at FROM companion_devices d \
          LEFT JOIN users u ON u.id = d.approver_user_id WHERE d.id = ?1",
     )
     .bind(id)
@@ -69,7 +73,7 @@ pub async fn list_active_devices(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<DeviceRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at, d.link_approved_at FROM companion_devices d \
          LEFT JOIN users u ON u.id = d.approver_user_id \
          WHERE d.revoked_at IS NULL ORDER BY d.paired_at, d.id",
     )
@@ -89,8 +93,8 @@ pub async fn insert_device_if_absent(
         "INSERT INTO companion_devices \
          (id, name, model, secret_hash, paired_at, last_seen_at, revoked_at, \
           approval_enabled, approver_user_id, approver_public_key, \
-          approver_key_registered_at) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11) \
+          approver_key_registered_at, link_approved_at) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12) \
          ON CONFLICT (id) DO NOTHING",
     )
     .bind(&device.id)
@@ -104,6 +108,7 @@ pub async fn insert_device_if_absent(
     .bind(&device.approver_user_id)
     .bind(&device.approver_public_key)
     .bind(device.approver_key_registered_at)
+    .bind(device.link_approved_at)
     .execute(&mut *conn)
     .await?;
     Ok(done.rows_affected() > 0)
@@ -146,6 +151,24 @@ pub async fn revoke_device(
          approver_user_id = NULL, approver_public_key = NULL, \
          approver_key_registered_at = NULL \
          WHERE id = ?1 AND revoked_at IS NULL",
+    )
+    .bind(id)
+    .bind(now_ms)
+    .execute(&mut *conn)
+    .await?;
+    Ok(done.rows_affected() > 0)
+}
+
+/// Owner approved the link on the PC (`0076`).
+pub async fn approve_device_link(
+    conn: &mut SqliteConnection,
+    id: &str,
+    now_ms: i64,
+) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query(
+        "UPDATE companion_devices SET link_approved_at = ?2 \
+         WHERE id = ?1 AND revoked_at IS NULL AND secret_hash IS NOT NULL \
+           AND link_approved_at IS NULL",
     )
     .bind(id)
     .bind(now_ms)
@@ -440,7 +463,7 @@ pub async fn list_approval_devices(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<DeviceRow>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at FROM companion_devices d \
+        "SELECT d.id, d.name, d.model, d.secret_hash, d.paired_at, d.last_seen_at, d.revoked_at, d.approval_enabled, d.approver_user_id, u.display_name AS approver_name, d.approver_public_key, d.approver_key_registered_at, d.link_approved_at FROM companion_devices d \
          JOIN users u ON u.id = d.approver_user_id \
          JOIN user_credentials c ON c.user_id = u.id \
          WHERE d.approval_enabled = 1 AND d.revoked_at IS NULL \

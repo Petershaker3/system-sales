@@ -233,6 +233,13 @@ test('month net falls back to recorded repair profit and says so', async () => {
     hardware: { netProfitMinor: null, recordedProfitMinor: null },
     software: { netProfitMinor: 5_000 },
   }), null);
+  // Screenshot scale: goods profit 38,521 over 597 invoices, repair net
+  // still open — the month net must still show, labelled recorded.
+  assert.deepEqual(periodNetProfit({
+    goodsProfitMinor: 3_852_100, walletFeesMinor: 45_000, expensesMinor: 620_000,
+    hardware: { netProfitMinor: null, recordedProfitMinor: 210_000 },
+    software: { netProfitMinor: null, recordedProfitMinor: 95_000 },
+  }), { netMinor: 3_582_100, recorded: true });
   assert.equal(periodNetProfit({
     ...base, expensesMinor: null,
     hardware: { netProfitMinor: 1 }, software: { netProfitMinor: 1 },

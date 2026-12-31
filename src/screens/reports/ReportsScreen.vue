@@ -32,6 +32,7 @@ import {
 } from '../../ui/format';
 import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
+import InfoTip from '../../components/InfoTip.vue';
 import { affectedHistoryInWindow, missingHistoryEvidenceInWindow, missingSalesCostsInWindow, periodNetProfit, recordedDayNet, repairNetProfitBlockers, reportAvailability, reportAvailabilityIssues, reportDetailsAvailability, reportSource, reportWindowHasReversals, salesCostsCompleteInWindow, salesEventProfit, sourceErrorParts, walletFeesInWindow, type ReportAvailabilityInput, type ReportAvailabilityIssue, type ReportWindow, type SourceState } from './report-availability';
 import { reportsCategories, reportsCategoryOf, resolveReportsSection, type ReportsCategory, type ReportsSectionId } from './reports-sections';
 import { salesEventBreakdown } from './sales-event-breakdown';
@@ -1071,30 +1072,29 @@ async function loadDayAuxiliary(day: Date): Promise<void> {
       const failure = sourceErrorParts(error);
       reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
     });
+  // Each source stands alone: one failing source (wallets, say) must not
+  // null the repairs/expenses/fees that did arrive and take the period
+  // net down with it. Missing pieces stay null and are named as blockers.
   const auxiliaryLoad = (async () => {
-    try {
-      const [wOv, rOv, eOv, feeEvents] = await Promise.all([
+    const [wOv, rOv, eOv, feeEvents] = await Promise.allSettled([
       reportSource('المحافظ والخدمات', walletsOverview(fromMs, fromMs, toMs)),
       reportSource('الصيانة', repairsOverview({ fromTs: fromMs, toTs: toMs })),
       reportSource('المصاريف', expensesOverview(fromMs, toMs)),
       reportSource('حركات عمولات المحافظ', reportWalletFeeEvents(fromMs, toMsExclusive)),
-      ]);
-      if (request !== dayRequest) return;
-      todayWallets.value = wOv;
-      todayRepairs.value = rOv;
-      todayExpenses.value = eOv;
-      todayWalletFeeEvents.value = feeEvents;
-      dayState.value = 'ready';
-    } catch (error) {
-      if (request !== dayRequest) return;
-      todayWallets.value = null;
-      todayRepairs.value = null;
-      todayExpenses.value = null;
-      todayWalletFeeEvents.value = null;
-      dayState.value = 'failed';
-      const failure = sourceErrorParts(error);
+    ]);
+    if (request !== dayRequest) return;
+    todayWallets.value = wOv.status === 'fulfilled' ? wOv.value : null;
+    todayRepairs.value = rOv.status === 'fulfilled' ? rOv.value : null;
+    todayExpenses.value = eOv.status === 'fulfilled' ? eOv.value : null;
+    todayWalletFeeEvents.value = feeEvents.status === 'fulfilled' ? feeEvents.value : null;
+    const failed = [wOv, rOv, eOv, feeEvents].find(r => r.status === 'rejected');
+    if (failed?.status === 'rejected') {
+      const failure = sourceErrorParts(failed.reason);
       reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
     }
+    dayState.value =
+      todayRepairs.value !== null && todayExpenses.value !== null &&
+      todayWalletFeeEvents.value !== null ? 'ready' : 'failed';
   })();
   await Promise.all([eventLoad, detailsLoad, auxiliaryLoad]);
 }
@@ -1209,30 +1209,28 @@ async function loadMonthAuxiliary(monthDate: Date): Promise<void> {
       const failure = sourceErrorParts(error);
       reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
     });
+  // Same per-source isolation as the day: a wallets failure must not
+  // erase a month net whose repairs/expenses/fees all arrived.
   const auxiliaryLoad = (async () => {
-    try {
-      const [wOv, rOv, eOv, feeEvents] = await Promise.all([
+    const [wOv, rOv, eOv, feeEvents] = await Promise.allSettled([
       reportSource('المحافظ والخدمات', walletsOverview(todayStartMs, fromMs, toMs)),
       reportSource('الصيانة', repairsOverview({ fromTs: fromMs, toTs: toMs })),
       reportSource('المصاريف', expensesOverview(fromMs, toMs)),
       reportSource('حركات عمولات المحافظ', reportWalletFeeEvents(fromMs, toMsExclusive)),
-      ]);
-      if (request !== monthRequest) return;
-      monthWallets.value = wOv;
-      monthRepairs.value = rOv;
-      monthExpenses.value = eOv;
-      monthWalletFeeEvents.value = feeEvents;
-      monthState.value = 'ready';
-    } catch (error) {
-      if (request !== monthRequest) return;
-      monthWallets.value = null;
-      monthRepairs.value = null;
-      monthExpenses.value = null;
-      monthWalletFeeEvents.value = null;
-      monthState.value = 'failed';
-      const failure = sourceErrorParts(error);
+    ]);
+    if (request !== monthRequest) return;
+    monthWallets.value = wOv.status === 'fulfilled' ? wOv.value : null;
+    monthRepairs.value = rOv.status === 'fulfilled' ? rOv.value : null;
+    monthExpenses.value = eOv.status === 'fulfilled' ? eOv.value : null;
+    monthWalletFeeEvents.value = feeEvents.status === 'fulfilled' ? feeEvents.value : null;
+    const failed = [wOv, rOv, eOv, feeEvents].find(r => r.status === 'rejected');
+    if (failed?.status === 'rejected') {
+      const failure = sourceErrorParts(failed.reason);
       reportError.value = `${failure.source}: ${describeError(failure.cause)}`;
     }
+    monthState.value =
+      monthRepairs.value !== null && monthExpenses.value !== null &&
+      monthWalletFeeEvents.value !== null ? 'ready' : 'failed';
   })();
   await Promise.all([eventLoad, detailsLoad, auxiliaryLoad]);
 }
@@ -1807,8 +1805,7 @@ onBeforeUnmount(() => {
     </section>
 <div v-show="activeSection === 'event-ledger'" class="reports-panel" data-reports-panel="event-ledger">
 <section class="card" data-reports-event-components aria-label="حركات المبيعات حسب التاريخ">
-      <h3>حركات المبيعات حسب تاريخها — معاينة غير مُراجَعة</h3>
-      <p>الفترة يوم أو شهر عمل كامل وفق ساعة بداية اليوم وإعدادات التوقيت المحلية. المبيعات الأصلية تُسجّل في تاريخها، والمرتجعات والإلغاءات في تاريخ حركتها. يظهر مجمل ربح تقديري للبضاعة من هذه الحركات، وليس ربحاً مالياً معتمداً؛ لم تتم مطابقة مصادر الدفع والمخزون بعد.</p>
+      <h3>حركات المبيعات حسب تاريخها — معاينة غير مُراجَعة <InfoTip below label="عن حركات المبيعات حسب تاريخها">الفترة يوم أو شهر عمل كامل وفق ساعة بداية اليوم وإعدادات التوقيت المحلية. المبيعات الأصلية تُسجّل في تاريخها، والمرتجعات والإلغاءات في تاريخ حركتها. يظهر مجمل ربح تقديري للبضاعة من هذه الحركات، وليس ربحاً مالياً معتمداً؛ لم تتم مطابقة مصادر الدفع والمخزون بعد.</InfoTip></h3>
       <p v-if="eventState === 'loading'">بيتحمّل ملخص الحركات…</p>
       <p v-else-if="eventState === 'failed'" role="alert">ملخص الحركات غير متاح أو غير متسق؛ لم تُستبدل البيانات بأصفار. <button type="button" class="btn" @click="retryActiveEvents">حاول تاني</button></p>
       <dl v-else-if="eventTotals">
@@ -1827,7 +1824,7 @@ onBeforeUnmount(() => {
       </p>
       <details v-else-if="activeEventDetailsState === 'ready' && activeEventDetails" class="event-ledger" data-reports-event-ledger>
         <summary>عرض سجل الحركات التفصيلي ({{ num(activeEventDetails.length) }} صف)</summary>
-        <p class="muted">كل مستند وبند ودفعة يظهر في صف مستقل. صفوف الإجمالي والتفاصيل أدلة مختلفة، فلا تجمع مبالغها معًا. لو قيمة غير موجودة هتظهر فارغة، مش صفر.</p>
+        <p class="muted"><InfoTip below label="عن سجل الحركات التفصيلي">كل مستند وبند ودفعة يظهر في صف مستقل. صفوف الإجمالي والتفاصيل أدلة مختلفة، فلا تجمع مبالغها معًا. لو قيمة غير موجودة هتظهر فارغة، مش صفر.</InfoTip></p>
         <div class="table-wrap">
           <table class="t" aria-label="تفاصيل مستندات وبنود ودفعات المبيعات">
             <thead>
@@ -3014,8 +3011,7 @@ onBeforeUnmount(() => {
     </template>
 <div v-show="activeSection === 'invoice-ledger'" class="reports-panel" data-reports-panel="invoice-ledger">
 <section v-if="activeAvailability !== 'ready' && activeDetailsAvailability === 'ready'" class="card" data-reports-reversal-ledger>
-      <h3>سجل فواتير البيع للفترة</h3>
-      <p class="muted">هذه فواتيرها الأصلية، وليست صافي المبيعات بعد المرتجعات والإلغاءات. التفاصيل المتاحة ظاهرة للمراجعة، وأي نقص موضح في التحذير أعلى التقرير.</p>
+      <h3>سجل فواتير البيع للفترة <InfoTip below label="عن سجل فواتير الفترة">هذه فواتيرها الأصلية، وليست صافي المبيعات بعد المرتجعات والإلغاءات. التفاصيل المتاحة ظاهرة للمراجعة، وأي نقص موضح في التحذير أعلى التقرير.</InfoTip></h3>
       <div class="table-wrap">
         <table class="t">
           <thead><tr><th>الفاتورة</th><th>الوقت</th><th>البائع</th><th>العميل</th><th>المبلغ الأصلي</th><th>حالة السجل</th></tr></thead>

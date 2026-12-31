@@ -1061,6 +1061,7 @@ interface DemoPairedDevice {
   approvalEnabled: boolean;
   approverName: string | null;
   approverKeyFingerprint: string | null;
+  linkApproved: boolean;
 }
 
 const demoPairedDevices: DemoPairedDevice[] = [
@@ -1077,6 +1078,7 @@ const demoPairedDevices: DemoPairedDevice[] = [
     approverName: 'بيتر',
     // Simulation only, labelled «تجربة» wherever shown: no real key.
     approverKeyFingerprint: 'demo-simulation-no-key',
+    linkApproved: true,
   },
   {
     id: 'dev-seller-1',
@@ -1088,6 +1090,7 @@ const demoPairedDevices: DemoPairedDevice[] = [
     approvalEnabled: false,
     approverName: null,
     approverKeyFingerprint: null,
+    linkApproved: true,
   },
 ];
 
@@ -7165,7 +7168,18 @@ const handlers: Record<string, (args: Args) => unknown> = {
       approvalEnabled: false,
       approverName: null,
       approverKeyFingerprint: null,
+      linkApproved: false,
     });
+    return demoCompanionStatusDto();
+  },
+  approve_companion_device_link: (args) => {
+    requireManager();
+    const device = demoPairedDevices.find((d) => d.id === str(args, 'deviceId'));
+    if (device === undefined || !device.hasCredential) return fail('PERMISSION_DENIED');
+    if (!device.linkApproved) {
+      spendOwnerApproval(op('device_link_approve', device.id));
+      device.linkApproved = true;
+    }
     return demoCompanionStatusDto();
   },
   unpair_companion_device: (args) => {
@@ -7246,6 +7260,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       approvalEnabled: false,
       approverName: null,
       approverKeyFingerprint: null,
+      linkApproved: false,
     });
     return {
       ok: true,
@@ -7487,10 +7502,29 @@ const handlers: Record<string, (args: Args) => unknown> = {
     device.approverName = enabled ? manager.displayName : null;
     return demoCompanionStatusDto();
   },
+  companion_approver_status: () => {
+    requireUser();
+    // Simulation of the PC read-back: once the demo key is registered the
+    // demo owner approval is shown as done, so the wizard can be walked.
+    const device = demoPairedDevices[demoPairedDevices.length - 1];
+    const keyRegistered = (device?.approverKeyFingerprint ?? null) !== null;
+    // Simulation: the demo PC approves the link + designation once the
+    // key is registered, so the wizard can be walked in one browser.
+    if (device !== undefined && keyRegistered) device.linkApproved = true;
+    return {
+      shopName: appearance.shopName || 'محل النور للموبايلات',
+      deviceName: device?.name ?? 'موبايل تجريبي',
+      approvalEnabled: keyRegistered,
+      approverName: keyRegistered ? 'بيتر' : null,
+      keyRegistered,
+      keyFingerprint: device?.approverKeyFingerprint ?? null,
+      linkApproved: device?.linkApproved ?? false,
+    };
+  },
   companion_register_approver_key: () => {
     requireUser();
     // Simulation: no key exists in a browser. The fingerprint says so.
-    const device = demoPairedDevices[0];
+    const device = demoPairedDevices[demoPairedDevices.length - 1];
     if (device !== undefined) {
       device.approverKeyFingerprint = 'demo-simulation-no-key';
     }

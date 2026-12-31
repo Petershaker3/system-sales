@@ -51,7 +51,9 @@ export type ApprovalOperationKind =
   // Designating a handset as a biometric approver (`0071`): PIN-only —
   // Rust opens no biometric request for this kind, so a phone can never
   // designate itself.
-  | 'device_approver_designate';
+  | 'device_approver_designate'
+  // Approving a pending handset link (`0076`): PIN-only, same reason.
+  | 'device_link_approve';
 
 export interface ApprovalOperation {
   readonly kind: ApprovalOperationKind;

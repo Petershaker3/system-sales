@@ -225,7 +225,7 @@ async fn historical_tickets_upgrade_with_identical_money() {
         .fetch_all(&upgraded)
         .await
         .expect("ledger");
-    assert_eq!(ledger, (1..=75).collect::<Vec<i64>>());
+    assert_eq!(ledger, (1..=76).collect::<Vec<i64>>());
 }
 
 #[tokio::test]
