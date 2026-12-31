@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 72;
+pub const CURRENT_SCHEMA_VERSION: i64 = 73;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -346,3 +346,6 @@ pub const BIOMETRIC_APPROVER_KEY: &str = include_str!("0071_biometric_approver_k
 
 /// `0072`: paper-invoice OCR drafts in the companion inbox (`ADR-063`).
 pub const INVOICE_OCR_INTAKE: &str = include_str!("0072_invoice_ocr_intake.sql");
+
+/// `0073`: WalletJard SMS pending review + per-wallet fee rules.
+pub const WALLET_SMS_LINK: &str = include_str!("0073_wallet_sms_link.sql");

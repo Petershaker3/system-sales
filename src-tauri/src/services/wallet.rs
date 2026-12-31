@@ -73,7 +73,7 @@ pub struct ReportWalletFeeEvent {
 }
 
 /// Input payload for updating a shop wallet's configuration in Settings.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct UpdateWalletInput {
     pub wallet_id: String,
     pub name: String,
@@ -94,6 +94,13 @@ pub struct UpdateWalletInput {
     /// approval) only when `opening_balance_minor` differs from the wallet's
     /// effective opening; ignored otherwise.
     pub opening_reason: Option<String>,
+    /// Fee rule fields: `None` preserves the stored rule (a reorder or any
+    /// other partial update must never zero it — Arena P1).
+    pub fee_mode: Option<String>,
+    pub fee_fixed_minor: Option<i64>,
+    pub fee_percent_bp: Option<i64>,
+    pub fee_min_minor: Option<i64>,
+    pub fee_tiers: Option<String>,
 }
 
 /// Service error combining identity/session errors and wallet domain errors.
@@ -334,7 +341,9 @@ pub async fn record_wallet_op(
     if fee_minor < 0 {
         return Err(WalletError::WalletOpFeeInvalid.into());
     }
-    if kind == WalletOpKind::Withdraw && fee_minor > amount_minor {
+    // Every kind: 0 <= fee <= amount (deposit included — a fee above the
+    // operation amount is a data-entry error, never a posting).
+    if fee_minor > amount_minor {
         return Err(WalletError::WalletOpFeeExceedsAmount.into());
     }
     let note = validate_optional_note(note_raw)?;
@@ -474,7 +483,12 @@ pub async fn record_service_op(
             if fee_minor < 0 {
                 return Err(WalletError::WalletOpFeeInvalid.into());
             }
+            if fee_minor > amount_minor {
+                return Err(WalletError::WalletOpFeeExceedsAmount.into());
+            }
         }
+        // Software: amount is 0 by model and the fee IS the charge
+        // (drawer + fee), so the bound is fee > 0, checked here.
         WalletOpKind::Software => {
             if fee_minor <= 0 {
                 return Err(WalletError::WalletOpAmountInvalid.into());
@@ -881,6 +895,8 @@ pub async fn create_wallet(
         hidden: false,
         is_custom: true,
         created_at: now,
+        fee_mode: "global".to_string(), fee_fixed_minor: 0, fee_percent_bp: 0,
+        fee_min_minor: 0, fee_tiers: String::new(),
     };
 
     repo::insert_wallet(&mut tx, &wallet)
@@ -1015,6 +1031,15 @@ pub async fn update_wallet(
     let monthly_limit_minor = validate_non_negative_minor(input.monthly_limit_minor)?;
     let pay_method = WalletPayMethod::parse_optional(input.pay_method.as_deref())?;
     let company = validate_wallet_company(input.company.as_deref())?;
+    if input.fee_mode.as_deref().is_some_and(|m| !matches!(m, ""|"global"|"fixed"|"percent"|"tiers"))
+        || input.fee_fixed_minor.is_some_and(|v| v < 0)
+        || input.fee_percent_bp.is_some_and(|v| !(0..=10_000).contains(&v))
+        || input.fee_min_minor.is_some_and(|v| v < 0)
+        || input.fee_tiers.as_deref().is_some_and(|t| crate::domain::settings::appearance::parse_service_fee_tiers(t).is_none())
+        || (input.fee_mode.as_deref() == Some("tiers")
+            && input.fee_tiers.as_deref().is_some_and(|t| t.trim().is_empty())) {
+        return Err(WalletError::WalletOpFeeInvalid.into());
+    }
     let actor = session.user_id();
     let now = Timestamp::now();
 
@@ -1035,6 +1060,16 @@ pub async fn update_wallet(
         if clash.id != existing.id {
             return Err(WalletError::WalletNameDuplicate.into());
         }
+    }
+
+    // Effective fee rule after preserving absent fields must still be whole,
+    // checked before any owner approval is spent below.
+    let effective_fee_mode = input.fee_mode.as_deref()
+        .map(|m| if m.is_empty() { "global" } else { m })
+        .unwrap_or(existing.fee_mode.as_str());
+    let effective_fee_tiers = input.fee_tiers.as_deref().unwrap_or(existing.fee_tiers.as_str());
+    if effective_fee_mode == "tiers" && effective_fee_tiers.trim().is_empty() {
+        return Err(WalletError::WalletOpFeeInvalid.into());
     }
 
     let effective_opening_minor = existing.opening_balance_minor
@@ -1102,6 +1137,18 @@ pub async fn update_wallet(
     existing.company = company;
     existing.sort = input.sort;
     existing.hidden = input.hidden;
+    if let Some(mode) = &input.fee_mode {
+        existing.fee_mode = if mode.is_empty() { "global".to_string() } else { mode.clone() };
+    }
+    if let Some(v) = input.fee_fixed_minor { existing.fee_fixed_minor = v; }
+    if let Some(v) = input.fee_percent_bp { existing.fee_percent_bp = v; }
+    if let Some(v) = input.fee_min_minor { existing.fee_min_minor = v; }
+    if let Some(tiers) = &input.fee_tiers {
+        existing.fee_tiers = crate::domain::settings::appearance::parse_service_fee_tiers(tiers).unwrap_or_default();
+    }
+    if existing.fee_mode == "tiers" && existing.fee_tiers.trim().is_empty() {
+        return Err(WalletError::WalletOpFeeInvalid.into());
+    }
 
     repo::update_wallet(&mut tx, &existing)
         .await
@@ -1178,4 +1225,80 @@ pub async fn delete_wallet(
         .map_err(|_| DomainError::StorageUnavailable)?;
 
     Ok(())
+}
+
+/// Fee for a future service op: explicit override (including 0 = «من غير
+/// رسوم») wins; else per-wallet rule; else global settings tiers/single.
+/// Posted ops keep their stored fee, so rule edits never rewrite history.
+pub fn compute_fee_minor(wallet: &WalletRecord, amount_minor: i64, override_minor: Option<i64>, global_tiers: &str, global_pct: i64, global_min_minor: i64) -> i64 {
+    if let Some(fee) = override_minor { return fee.max(0); }
+    let tiers_fee = |raw: &str| -> Option<i64> {
+        if raw.trim().is_empty() { return None; }
+        for row in raw.split(',') {
+            let mut p = row.split(':');
+            let (ceil, pct, min) = (p.next()?, p.next()?, p.next()?);
+            let pct: f64 = pct.parse().ok()?;
+            let min_minor = (min.parse::<f64>().ok()? * 100.0).round() as i64;
+            if ceil == "*" || amount_minor <= ceil.parse::<i64>().ok()? * 100 {
+                return Some(((amount_minor as f64 * pct / 100.0).ceil() as i64).max(min_minor));
+            }
+        }
+        None
+    };
+    match wallet.fee_mode.as_str() {
+        "fixed" => wallet.fee_fixed_minor,
+        "percent" => ((amount_minor * wallet.fee_percent_bp + 9_999) / 10_000).max(wallet.fee_min_minor),
+        "tiers" => tiers_fee(&wallet.fee_tiers).unwrap_or(0),
+        _ => tiers_fee(global_tiers).unwrap_or_else(|| ((amount_minor * global_pct + 99) / 100).max(global_min_minor)),
+    }
+}
+
+#[cfg(test)]
+mod fee_rule_tests {
+    use super::compute_fee_minor;
+    use crate::domain::identity::Timestamp;
+    use crate::domain::wallet::{WalletId, WalletName, WalletRecord};
+
+    fn wallet(mode: &str) -> WalletRecord {
+        WalletRecord {
+            id: WalletId::generate(),
+            name: WalletName::new("تجريبية").expect("name"),
+            company: None,
+            number: String::new(),
+            color: "#000000".to_string(),
+            opening_balance_minor: 0,
+            min_alert_minor: 0,
+            max_limit_minor: 0,
+            daily_limit_minor: 0,
+            monthly_limit_minor: 0,
+            pay_method: None,
+            sort: 1,
+            hidden: false,
+            is_custom: true,
+            created_at: Timestamp::from_millis(0),
+            fee_mode: mode.to_string(),
+            fee_fixed_minor: 700,
+            fee_percent_bp: 150,
+            fee_min_minor: 500,
+            fee_tiers: "500:1:5,*:2:10".to_string(),
+        }
+    }
+
+    #[test]
+    fn fee_rules_fixed_percent_tiers_global_and_zero_override() {
+        // Fixed rule ignores amount.
+        assert_eq!(compute_fee_minor(&wallet("fixed"), 100_000, None, "", 1, 500), 700);
+        // Percent 1.5% of 1000 EGP = 15 EGP, above the 5 EGP minimum.
+        assert_eq!(compute_fee_minor(&wallet("percent"), 100_000, None, "", 1, 500), 1_500);
+        // Percent minimum binds on a small amount.
+        assert_eq!(compute_fee_minor(&wallet("percent"), 10_000, None, "", 1, 500), 500);
+        // Per-wallet tiers: 400 EGP in the 1% tier, 1000 EGP in the 2% tier.
+        assert_eq!(compute_fee_minor(&wallet("tiers"), 40_000, None, "", 1, 500), 500);
+        assert_eq!(compute_fee_minor(&wallet("tiers"), 100_000, None, "", 1, 500), 2_000);
+        // Global default: tiers when set, else percent+minimum.
+        assert_eq!(compute_fee_minor(&wallet("global"), 100_000, None, "500:1:5,*:2:10", 1, 500), 2_000);
+        assert_eq!(compute_fee_minor(&wallet("global"), 100_000, None, "", 1, 500), 1_000);
+        // «من غير رسوم»: explicit zero override beats every rule.
+        assert_eq!(compute_fee_minor(&wallet("fixed"), 100_000, Some(0), "", 1, 500), 0);
+    }
 }

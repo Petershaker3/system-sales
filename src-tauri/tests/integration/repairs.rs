@@ -329,6 +329,7 @@ async fn repair_collections_and_customer_credit_wallet_repayments_sync_with_shif
             sort: 1,
             hidden: false,
             opening_reason: Some("رصيد المحفظة الفعلي أول التشغيل".to_owned()),
+            ..Default::default()
         },
     )
     .await

@@ -50,6 +50,11 @@ pub struct WalletRecordDto {
     pub hidden: bool,
     pub is_custom: bool,
     pub created_at: i64,
+    pub fee_mode: String,
+    pub fee_fixed_minor: i64,
+    pub fee_percent_bp: i64,
+    pub fee_min_minor: i64,
+    pub fee_tiers: String,
 }
 
 impl From<WalletRecord> for WalletRecordDto {
@@ -70,6 +75,8 @@ impl From<WalletRecord> for WalletRecordDto {
             hidden: w.hidden,
             is_custom: w.is_custom,
             created_at: w.created_at.as_millis(),
+            fee_mode: w.fee_mode, fee_fixed_minor: w.fee_fixed_minor,
+            fee_percent_bp: w.fee_percent_bp, fee_min_minor: w.fee_min_minor, fee_tiers: w.fee_tiers,
         }
     }
 }
@@ -517,6 +524,11 @@ pub async fn update_wallet(
     sort: i64,
     hidden: bool,
     opening_reason: Option<String>,
+    fee_mode: Option<String>,
+    fee_fixed_minor: Option<i64>,
+    fee_percent_bp: Option<i64>,
+    fee_min_minor: Option<i64>,
+    fee_tiers: Option<String>,
 ) -> Result<WalletRecordDto, WalletCommandError> {
     let wallet = use_cases::update_wallet(
         &ctx.pool,
@@ -536,6 +548,11 @@ pub async fn update_wallet(
             sort,
             hidden,
             opening_reason,
+            fee_mode,
+            fee_fixed_minor,
+            fee_percent_bp,
+            fee_min_minor,
+            fee_tiers,
         },
     )
     .await?;

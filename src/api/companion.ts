@@ -118,6 +118,19 @@ export interface CompanionIntakeDraft {
   /** Server-stamped owner review on the PC; phone claims are cleared. */
   readonly invoiceReviewedBy: string | null;
   readonly invoiceReviewedAt: number | null;
+  readonly walletSmsJson: string;
+  readonly walletSmsDiscrepancyMinor: number | null;
+  readonly walletSmsLinkedWalletId: string | null;
+}
+export interface WalletSmsDraft {
+  messageIdentity: string; accountKey: string; accountLabel: string;
+  sender: string; direction: 'in'|'out'; amountMinor: number; feeMinor: number;
+  balanceAfterMinor: number|null; occurredAt: number;
+  counterpartyName: string; counterpartyNumber: string; reference: string;
+}
+export interface WalletSmsDecision {
+  walletId: string; classification: 'service'|'owner_in'|'owner_out'|'already_recorded';
+  feeOverrideMinor: number|null; feeReason: string; applyDiscrepancyAdjustment: boolean;
 }
 
 /** What a connection test actually measured (`ADR-042`). */
@@ -259,8 +272,9 @@ export async function companionClearOutbox(): Promise<CompanionStatus> {
 /** Apply one captured draft, through the ordinary audited receipt. */
 export async function companionAcceptIntake(
   intakeId: string,
+  walletDecision: WalletSmsDecision | null = null,
 ): Promise<CompanionIntakeApplied> {
-  return invoke<CompanionIntakeApplied>('companion_accept_intake', { intakeId });
+  return invoke<CompanionIntakeApplied>('companion_accept_intake', { intakeId, walletDecision });
 }
 
 /** Refuse one captured draft without touching the ledger. */

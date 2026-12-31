@@ -45,6 +45,7 @@ import { isPhone } from '../../shell/device';
 import { openMode } from '../../shell/open-mode';
 import { shrinkImageFile } from '../store/image.ts';
 import CompanionPairQr from './CompanionPairQr.vue';
+import WalletSmsReview from '../wallets/WalletSmsReview.vue';
 import {
   buildMobileSalesSnapshot,
   buildRemoteOwnerSnapshot,
@@ -596,8 +597,13 @@ onUnmounted(() => {
       مفيش مسودة واصلة من الموبايل. اللي يوصل بيستنى موافقتك هنا قبل ما ينزل في الاستلام
       أو في المصاريف.
     </div>
+    <WalletSmsReview
+      :drafts="pendingIntakes.filter((d) => d.kind === 'wallet_sms')"
+      :wallets="walletsData?.wallets ?? []"
+      @changed="refreshCompanion(); loadAll(); emit('changed')"
+    />
     <div
-      v-for="draft in pendingIntakes"
+      v-for="draft in pendingIntakes.filter((d) => d.kind !== 'wallet_sms')"
       :key="draft.id"
       class="s-row"
       data-companion-intake-row

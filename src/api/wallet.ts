@@ -57,6 +57,11 @@ export interface WalletRecord {
   readonly hidden: boolean;
   readonly isCustom: boolean;
   readonly createdAt: number;
+  readonly feeMode: 'global'|'fixed'|'percent'|'tiers';
+  readonly feeFixedMinor: number;
+  readonly feePercentBp: number;
+  readonly feeMinMinor: number;
+  readonly feeTiers: string;
 }
 
 export interface WalletPeriodStats {
@@ -138,6 +143,11 @@ export interface UpdateWalletPayload {
    * `openingBalanceMinor` differs from the wallet's effective opening.
    */
   readonly openingReason?: string | null;
+  readonly feeMode?: string;
+  readonly feeFixedMinor?: number;
+  readonly feePercentBp?: number;
+  readonly feeMinMinor?: number;
+  readonly feeTiers?: string;
 }
 
 export function walletsOverview(

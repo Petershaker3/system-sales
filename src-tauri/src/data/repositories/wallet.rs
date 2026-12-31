@@ -15,7 +15,7 @@ pub async fn list_wallets(conn: &mut SqliteConnection) -> Result<Vec<WalletRecor
     let rows = sqlx::query(
         "SELECT id, name, company, number, color, opening_balance_minor, min_alert_minor,
                 max_limit_minor, daily_limit_minor, monthly_limit_minor, pay_method, sort, hidden,
-                is_custom, created_at
+                is_custom, created_at, fee_mode, fee_fixed_minor, fee_percent_bp, fee_min_minor, fee_tiers
          FROM wallets
          ORDER BY sort ASC, id ASC",
     )
@@ -33,7 +33,7 @@ pub async fn find_wallet_by_id(
     let row = sqlx::query(
         "SELECT id, name, company, number, color, opening_balance_minor, min_alert_minor,
                 max_limit_minor, daily_limit_minor, monthly_limit_minor, pay_method, sort, hidden,
-                is_custom, created_at
+                is_custom, created_at, fee_mode, fee_fixed_minor, fee_percent_bp, fee_min_minor, fee_tiers
          FROM wallets
          WHERE id = ?1",
     )
@@ -55,7 +55,7 @@ pub async fn find_wallet_by_name(
     let row = sqlx::query(
         "SELECT id, name, company, number, color, opening_balance_minor, min_alert_minor,
                 max_limit_minor, daily_limit_minor, monthly_limit_minor, pay_method, sort, hidden,
-                is_custom, created_at
+                is_custom, created_at, fee_mode, fee_fixed_minor, fee_percent_bp, fee_min_minor, fee_tiers
          FROM wallets
          WHERE lower(trim(name)) = lower(trim(?1))
          LIMIT 1",
@@ -87,8 +87,9 @@ pub async fn insert_wallet(
         "INSERT INTO wallets (
             id, name, company, number, color,
             opening_balance_minor, min_alert_minor, max_limit_minor, daily_limit_minor,
-            monthly_limit_minor, pay_method, sort, hidden, is_custom, created_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            monthly_limit_minor, pay_method, sort, hidden, is_custom, created_at,
+            fee_mode, fee_fixed_minor, fee_percent_bp, fee_min_minor, fee_tiers
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
     )
     .bind(wallet.id.as_str())
     .bind(wallet.name.as_str())
@@ -105,6 +106,8 @@ pub async fn insert_wallet(
     .bind(i64::from(wallet.hidden))
     .bind(i64::from(wallet.is_custom))
     .bind(wallet.created_at.as_millis())
+    .bind(&wallet.fee_mode).bind(wallet.fee_fixed_minor).bind(wallet.fee_percent_bp)
+    .bind(wallet.fee_min_minor).bind(&wallet.fee_tiers)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -122,7 +125,7 @@ pub async fn list_payment_wallets(
     let rows = sqlx::query(
         "SELECT id, name, company, number, color, opening_balance_minor, min_alert_minor,
                 max_limit_minor, daily_limit_minor, monthly_limit_minor, pay_method, sort, hidden,
-                is_custom, created_at
+                is_custom, created_at, fee_mode, fee_fixed_minor, fee_percent_bp, fee_min_minor, fee_tiers
          FROM wallets
          WHERE pay_method = ?1 AND hidden = 0
          ORDER BY sort ASC, id ASC",
@@ -143,7 +146,7 @@ pub async fn primary_payment_wallet(
     let row = sqlx::query(
         "SELECT id, name, company, number, color, opening_balance_minor, min_alert_minor,
                 max_limit_minor, daily_limit_minor, monthly_limit_minor, pay_method, sort, hidden,
-                is_custom, created_at
+                is_custom, created_at, fee_mode, fee_fixed_minor, fee_percent_bp, fee_min_minor, fee_tiers
          FROM wallets
          WHERE pay_method = ?1
          ORDER BY hidden ASC, sort ASC, id ASC
@@ -177,7 +180,7 @@ pub async fn update_wallet(
              pay_method = ?10,
              sort = ?11,
              hidden = ?12,
-             company = ?13
+             company = ?13, fee_mode = ?14, fee_fixed_minor = ?15, fee_percent_bp = ?16, fee_min_minor = ?17, fee_tiers = ?18
          WHERE id = ?1",
     )
     .bind(wallet.id.as_str())
@@ -193,6 +196,8 @@ pub async fn update_wallet(
     .bind(wallet.sort)
     .bind(i64::from(wallet.hidden))
     .bind(wallet.company.as_deref())
+    .bind(&wallet.fee_mode).bind(wallet.fee_fixed_minor).bind(wallet.fee_percent_bp)
+    .bind(wallet.fee_min_minor).bind(&wallet.fee_tiers)
     .execute(&mut *conn)
     .await?;
     Ok(())
@@ -900,6 +905,11 @@ fn row_to_wallet(row: sqlx::sqlite::SqliteRow) -> Result<WalletRecord, sqlx::Err
         hidden: hidden_raw != 0,
         is_custom: is_custom_raw != 0,
         created_at: Timestamp::from_millis(created_at_raw),
+        fee_mode: row.try_get("fee_mode")?,
+        fee_fixed_minor: row.try_get("fee_fixed_minor")?,
+        fee_percent_bp: row.try_get("fee_percent_bp")?,
+        fee_min_minor: row.try_get("fee_min_minor")?,
+        fee_tiers: row.try_get("fee_tiers")?,
     })
 }
 

@@ -2271,6 +2271,7 @@ dependencies = [
  "tauri-build",
  "tauri-plugin-biometric-approval",
  "tauri-plugin-dialog",
+ "tauri-plugin-wallet-sms",
  "tempfile",
  "tokio",
  "uuid",
@@ -4094,6 +4095,16 @@ dependencies = [
  "thiserror 2.0.21",
  "toml 1.1.6+spec-1.1.0",
  "url",
+]
+
+[[package]]
+name = "tauri-plugin-wallet-sms"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tauri",
+ "tauri-plugin",
 ]
 
 [[package]]

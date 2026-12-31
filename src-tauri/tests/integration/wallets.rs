@@ -127,6 +127,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
             sort: 1,
             hidden: false,
             opening_reason: Some("رصيد المحفظة الفعلي أول التشغيل".to_owned()),
+            ..Default::default()
         },
     )
     .await
@@ -441,6 +442,7 @@ async fn two_numbers_of_one_company_keep_their_own_money() {
             sort: second.sort,
             hidden: false,
             opening_reason: None,
+            ..Default::default()
         },
     )
     .await
@@ -576,6 +578,7 @@ async fn every_money_flow_names_the_number_that_took_it() {
             sort: second.sort,
             hidden: false,
             opening_reason: None,
+            ..Default::default()
         },
     )
     .await
@@ -1099,6 +1102,7 @@ async fn opening_balance_change_needs_reason_and_owner_pin_and_posts_an_adjustme
         sort: 1,
         hidden: false,
         opening_reason: opening_reason.map(str::to_owned),
+    ..Default::default()
     };
 
     // No reason: refused before the PIN is even asked for.
@@ -1372,4 +1376,76 @@ async fn concurrent_same_request_id_records_exactly_one_wallet_op() {
         1,
         "exactly one audit entry was written"
     );
+}
+
+#[tokio::test]
+async fn fee_must_be_between_zero_and_amount_for_every_kind() {
+    let (pool, tokens, _manager, _seller, _wallet) = setup_shop().await;
+    for kind in ["deposit", "withdraw"] {
+        let err = wallet_service::record_wallet_op(
+            &pool, tokens.as_ref(), "vf", kind, 10_000, 10_001, None, None, None,
+        ).await.expect_err("fee above amount refused");
+        assert_eq!(err.code(), "WALLET_OP_FEE_EXCEEDS_AMOUNT", "{kind}");
+        let err = wallet_service::record_wallet_op(
+            &pool, tokens.as_ref(), "vf", kind, 10_000, -1, None, None, None,
+        ).await.expect_err("negative fee refused");
+        assert_eq!(err.code(), "WALLET_OP_FEE_INVALID", "{kind}");
+    }
+    for kind in ["bill", "card"] {
+        let err = wallet_service::record_service_op(
+            &pool, tokens.as_ref(), kind, "svc", None, 10_000, 10_001, None, None,
+        ).await.expect_err("service fee above amount refused");
+        assert_eq!(err.code(), "WALLET_OP_FEE_EXCEEDS_AMOUNT", "{kind}");
+    }
+    // Zero fee («من غير رسوم») and fee == amount stay valid.
+    wallet_service::record_wallet_op(
+        &pool, tokens.as_ref(), "vf", "withdraw", 10_000, 0, None, None, None,
+    ).await.expect("zero fee ok");
+    wallet_service::record_wallet_op(
+        &pool, tokens.as_ref(), "vf", "withdraw", 10_000, 10_000, None, None, None,
+    ).await.expect("fee == amount ok");
+}
+
+#[tokio::test]
+async fn reorder_update_without_fee_fields_preserves_fee_rule() {
+    let (pool, tokens, _manager, _seller, _product) = setup_shop().await;
+    let base = UpdateWalletInput {
+        wallet_id: "vf".to_owned(),
+        name: "فودافون كاش".to_owned(),
+        number: String::new(),
+        color: "#e60000".to_owned(),
+        opening_balance_minor: 0,
+        min_alert_minor: 300_000,
+        max_limit_minor: 9_000_000,
+        daily_limit_minor: 6_000_000,
+        monthly_limit_minor: 0,
+        pay_method: Some("vf".to_owned()),
+        company: None,
+        sort: 1,
+        hidden: false,
+        opening_reason: None,
+        fee_mode: Some("fixed".to_owned()),
+        fee_fixed_minor: Some(750),
+        fee_percent_bp: Some(150),
+        fee_min_minor: Some(500),
+        fee_tiers: Some("500:1:5,*:2:10".to_owned()),
+    };
+    wallet_service::update_wallet(&pool, tokens.as_ref(), base.clone())
+        .await.expect("set fee rule");
+    // Reorder: same update shape the settings arrows send, fee fields absent.
+    let mut reorder = base;
+    reorder.sort = 9;
+    reorder.fee_mode = None;
+    reorder.fee_fixed_minor = None;
+    reorder.fee_percent_bp = None;
+    reorder.fee_min_minor = None;
+    reorder.fee_tiers = None;
+    let after = wallet_service::update_wallet(&pool, tokens.as_ref(), reorder)
+        .await.expect("reorder update");
+    assert_eq!(after.sort, 9);
+    assert_eq!(after.fee_mode, "fixed", "reorder must not zero the fee rule");
+    assert_eq!(after.fee_fixed_minor, 750);
+    assert_eq!(after.fee_percent_bp, 150);
+    assert_eq!(after.fee_min_minor, 500);
+    assert_eq!(after.fee_tiers, "500:1:5,*:2:10");
 }

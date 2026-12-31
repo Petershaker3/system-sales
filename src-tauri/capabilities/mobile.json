@@ -9,6 +9,7 @@
     "core:default",
     "dialog:allow-open",
     "dialog:allow-save",
-    "biometric-approval:default"
+    "biometric-approval:default",
+    "wallet-sms:default"
   ]
 }

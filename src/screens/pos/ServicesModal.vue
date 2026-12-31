@@ -150,14 +150,26 @@ const svcAmtMinor = computed<number>(() => {
 
 const feeTiers = computed(() => parseFeeTiers(appearance.serviceFeeTiers));
 const activeTier = computed(() => feeTierForAmount(svcAmtMinor.value, feeTiers.value));
-const autoWalletFeeMinor = computed<number>(() =>
-  computeTieredFeeMinor(
+const autoWalletFeeMinor = computed<number>(() => {
+  // Per-wallet rule wins over the global default (`0073`); «global»
+  // keeps the settings tiers/percent exactly as before.
+  const w = selectedWallet.value?.wallet;
+  if (w && svcAmtMinor.value > 0) {
+    if (w.feeMode === 'fixed') return w.feeFixedMinor;
+    if (w.feeMode === 'percent') {
+      return Math.max(w.feeMinMinor, Math.ceil((svcAmtMinor.value * w.feePercentBp) / 10000));
+    }
+    if (w.feeMode === 'tiers') {
+      return computeTieredFeeMinor(svcAmtMinor.value, parseFeeTiers(w.feeTiers), feePctNum.value, feeMinEgp.value * 100);
+    }
+  }
+  return computeTieredFeeMinor(
     svcAmtMinor.value,
     feeTiers.value,
     feePctNum.value,
     feeMinEgp.value * 100
-  )
-);
+  );
+});
 const feeHint = computed<string>(() => {
   if (!isAutoFee.value) return 'مش ثابتة، اكتبها (لو مفيش اكتب 0)';
   const tier = activeTier.value;
@@ -410,7 +422,7 @@ async function submitWalletOp(): Promise<void> {
     svcFeeInput.value?.focus();
     return;
   }
-  if (walletType.value === 'withdraw' && feeMinor > svcAmtMinor.value) {
+  if (feeMinor < 0 || feeMinor > svcAmtMinor.value) {
     toast('العمولة أكبر من المبلغ', 'err');
     svcFeeInput.value?.focus();
     return;
@@ -751,6 +763,15 @@ async function submitBillOp(): Promise<void> {
                 @input="svcFeeTouched = true"
               />
               <small class="hint">{{ feeHint }}</small>
+              <button
+                type="button"
+                class="chip"
+                :class="{ on: svcFeeText === '0' }"
+                data-svc-no-fee
+                @click="svcFeeText = '0'; svcFeeTouched = true"
+              >
+                من غير رسوم
+              </button>
             </div>
           </div>
 

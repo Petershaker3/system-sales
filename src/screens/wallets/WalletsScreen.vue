@@ -19,6 +19,8 @@ import {
   type WalletVia,
 } from '../../api/wallet';
 import ServicesModal from '../pos/ServicesModal.vue';
+import WalletSmsReview from './WalletSmsReview.vue';
+import { companionOverview, type CompanionIntakeDraft } from '../../api/companion';
 import {
   bindFrozenOpRequest,
   BILL_TYPES,
@@ -72,6 +74,7 @@ const wallets = ref<readonly WalletSummary[]>([]);
  */
 const monthUsedMinor = ref<ReadonlyMap<string, number>>(new Map());
 const ops = ref<readonly WalletOp[]>([]);
+const pendingSms = ref<readonly CompanionIntakeDraft[]>([]);
 const period = ref<WalletPeriodKey>('today');
 const opsLimit = ref(100);
 const logQuery = ref('');
@@ -165,6 +168,10 @@ async function refresh(): Promise<void> {
     );
     wallets.value = overview.wallets;
     ops.value = overview.ops;
+    if (isOwner.value) {
+      const companion = await companionOverview().catch(() => null);
+      pendingSms.value = (companion?.pendingIntakes ?? []).filter((d) => d.kind === 'wallet_sms');
+    }
 
     const seq = ++feeStatsSeq;
     try {
@@ -673,6 +680,11 @@ onBeforeUnmount(() => {
       </details>
     </div>
 
+    <section v-if="isOwner && pendingSms.length > 0" class="card" data-wallet-sms-pending>
+      <div class="card-h"><h3>رسايل محافظ مستنية موافقتك</h3></div>
+      <p class="muted">من الموبايل المربوط — مفيش حاجة نزلت في المحافظ لحد ما توافق وتصنّفها.</p>
+      <WalletSmsReview :drafts="pendingSms" :wallets="wallets" @changed="refresh(); emit('changed')" />
+    </section>
     <!-- Wallet Cards -->
     <div class="wl-cards" data-wallets-cards>
       <button

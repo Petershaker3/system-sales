@@ -305,6 +305,12 @@ pub struct WalletRecord {
     pub hidden: bool,
     pub is_custom: bool,
     pub created_at: Timestamp,
+    /// Per-wallet fee rule (`0073`): global|fixed|percent|tiers.
+    pub fee_mode: String,
+    pub fee_fixed_minor: i64,
+    pub fee_percent_bp: i64,
+    pub fee_min_minor: i64,
+    pub fee_tiers: String,
 }
 
 /// Stored operation row in `wallet_ops`.

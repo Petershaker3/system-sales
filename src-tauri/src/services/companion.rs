@@ -42,7 +42,10 @@
 //! that asked, bound to the exact operation like a PIN approval (`0068`),
 //! and is spent once by the operation itself. The PIN prompt stays on
 //! screen the whole time: the phone is a convenience, never a dependency.
-//! Transport is signed, not encrypted — a passive listener on the shop
+//! Wallet-SMS payloads are additionally encrypted (XChaCha20-Poly1305,
+//! key derived from the per-device secret) so amounts/balances/names are
+//! not plaintext on the LAN; other drafts are signed, not encrypted — a
+//! passive listener on the shop
 //! Wi-Fi can read the description and amount (the same accepted residual
 //! as drafts, below), but cannot forge, replay or alter a decision.
 //!
@@ -79,7 +82,7 @@ use crate::data::repositories::inventory::unit as unit_repo;
 use crate::data::repositories::settings::app_settings as repo;
 use crate::domain::catalog::{Disposition, ProductId};
 use crate::domain::companion::{
-    draft_kind, format_pair_payload, parse_invoice_ocr_lines, format_remote_payload, is_online, validate_intake_draft,
+    draft_kind, format_pair_payload, parse_invoice_ocr_lines, parse_wallet_sms, format_remote_payload, is_online, validate_intake_draft,
     ApprovalRequestOpened, ApprovalRequestStatus, CompanionIntakeDraft, CompanionLinkError,
     CompanionProbe, CompanionScanItem, CompanionStatus, DraftKind, PairedDevice,
     PendingApprovalForPhone, COMPANION_BLOCKED_KEY, COMPANION_DEVICE_ID_KEY,
@@ -530,6 +533,41 @@ pub fn unwrap_device_secret(code: &str, nonce_hex: &str, wrapped_hex: &str) -> O
             },
         )
         .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+/// Wallet-SMS transport encryption: key derived from the per-device
+/// signing key (phone derives it from its secret, PC from the stored
+/// hash — the same bytes), XChaCha20-Poly1305, AAD binds device + draft
+/// so a captured envelope cannot be replayed under another draft/device.
+fn wallet_sms_enc_key(signing_key: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(signing_key, b"mshop-wallet-sms-enc-v1")
+}
+
+pub fn encrypt_wallet_sms_payload(
+    secret_hex: &str, device_id: &str, draft_id: &str, plaintext: &str,
+) -> Option<String> {
+    let signing = device_signing_key(secret_hex)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&wallet_sms_enc_key(&signing)).ok()?;
+    let nonce = random_bytes::<24>().ok()?;
+    let xnonce = XNonce::try_from(&nonce[..]).ok()?;
+    let aad = format!("mshop-wallet-sms\0{device_id}\0{draft_id}");
+    let data = cipher.encrypt(&xnonce, Payload { msg: plaintext.as_bytes(), aad: aad.as_bytes() }).ok()?;
+    Some(serde_json::json!({"enc":1,"nonce":hex_encode(&nonce),"data":hex_encode(&data)}).to_string())
+}
+
+fn decrypt_wallet_sms_payload(
+    secret_hash_hex: &str, device_id: &str, draft_id: &str, envelope: &str,
+) -> Option<String> {
+    let signing: [u8; 32] = hex_decode(secret_hash_hex)?.try_into().ok()?;
+    let value: serde_json::Value = serde_json::from_str(envelope).ok()?;
+    if value.get("enc")?.as_i64()? != 1 { return None; }
+    let nonce = hex_decode(value.get("nonce")?.as_str()?)?;
+    let data = hex_decode(value.get("data")?.as_str()?)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&wallet_sms_enc_key(&signing)).ok()?;
+    let xnonce = XNonce::try_from(&nonce[..]).ok()?;
+    let aad = format!("mshop-wallet-sms\0{device_id}\0{draft_id}");
+    let plain = cipher.decrypt(&xnonce, Payload { msg: &data, aad: aad.as_bytes() }).ok()?;
     String::from_utf8(plain).ok()
 }
 
@@ -1354,8 +1392,11 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
         note_auth_failure(&req.peer_ip, now_ms);
         return lan_error(401, "bad device credential");
     }
-    if let Err(reason) = validate_intake_draft(&draft) {
-        return lan_error(400, reason);
+    let is_wallet_sms = draft_kind(&draft) == Some(DraftKind::WalletSms);
+    if !is_wallet_sms {
+        if let Err(reason) = validate_intake_draft(&draft) {
+            return lan_error(400, reason);
+        }
     }
     let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
         return lan_error(503, "storage unavailable");
@@ -1367,6 +1408,22 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
             return response;
         }
     };
+    if is_wallet_sms {
+        // Plaintext wallet fields never travel the LAN: only the
+        // authenticated-encryption envelope is accepted, decrypted here
+        // with the per-device key, then validated like any draft.
+        let Some(secret_hash) = device.secret_hash.as_deref() else {
+            return lan_error(403, "this phone must pair again");
+        };
+        let Some(plain) = decrypt_wallet_sms_payload(secret_hash, &device.id, &draft.id, &draft.wallet_sms_json) else {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return lan_error(400, "wallet SMS payload not encrypted");
+        };
+        draft.wallet_sms_json = plain;
+        if let Err(reason) = validate_intake_draft(&draft) {
+            return lan_error(400, reason);
+        }
+    }
     // Sanitize: nothing the client claims about identity or resolution is
     // trusted. The product is resolved by the desktop (barcode or owner
     // choice), the device name is the authenticated device's, and the
@@ -1381,9 +1438,22 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
     draft.invoice_reviewed_by = None;
     draft.invoice_reviewed_at = None;
     draft.device_name = device.name.clone();
+    draft.wallet_sms_discrepancy_minor = None;
+    draft.wallet_sms_linked_wallet_id = None;
+    if draft_kind(&draft) == Some(DraftKind::WalletSms) {
+        if let Ok(sms) = parse_wallet_sms(&draft) {
+            if let Some(balance) = sms.balance_after_minor {
+                if let Ok(Some(prev)) = companion_repo::wallet_sms_previous_balance(&mut tx, &device.id, &sms.account_key, sms.occurred_at).await {
+                    let signed = if sms.direction == "in" { sms.amount_minor } else { -sms.amount_minor - sms.fee_minor };
+                    draft.wallet_sms_discrepancy_minor = Some(balance - (prev + signed));
+                }
+            }
+        }
+    }
     let kind = match draft_kind(&draft) {
         Some(DraftKind::Expense) => "expense",
         Some(DraftKind::InvoiceOcr) => "invoice_ocr",
+        Some(DraftKind::WalletSms) => "wallet_sms",
         _ => "product",
     };
     let payload = match serde_json::to_string(&draft) {
@@ -1407,6 +1477,28 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
         Ok(None) => false,
         Err(error) => return lan_storage_error(error),
     };
+    // Wallet SMS dedupe by message identity, not draft id: same SMS
+    // forwarded again (new draft id) is duplicate; same identity from
+    // another device/account is a replay/probe and refused.
+    let wallet_sms = if draft_kind(&draft) == Some(DraftKind::WalletSms) {
+        match parse_wallet_sms(&draft) { Ok(v) => Some(v), Err(r) => return lan_error(400, r) }
+    } else { None };
+    if let Some(sms) = &wallet_sms {
+        match companion_repo::get_wallet_sms_event(&mut tx, &sms.message_identity).await {
+            Ok(Some(event)) => {
+                if event.device_id != device.id || event.account_key != sms.account_key {
+                    note_auth_failure(&req.peer_ip, now_ms);
+                    return lan_error(409, "wallet SMS identity belongs to another account");
+                }
+                let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
+                if tx.commit().await.is_err() { return lan_error(503, "storage unavailable"); }
+                note_auth_success(&req.peer_ip);
+                return LanResponse::json(202, "{\"ok\":true,\"duplicate\":true}");
+            }
+            Ok(None) => {}
+            Err(error) => return lan_storage_error(error),
+        }
+    }
     if !known {
         match companion_repo::count_pending_intakes(&mut tx).await {
             Ok(pending) if pending >= MAX_INTAKE_QUEUE as i64 => {
@@ -1433,6 +1525,15 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
         Ok(inserted) => inserted,
         Err(error) => return lan_storage_error(error),
     };
+    if inserted {
+        if let Some(sms) = &wallet_sms {
+            if let Err(error) = companion_repo::insert_wallet_sms_event(
+                &mut tx, &sms.message_identity, &draft.id, &device.id, &sms.account_key,
+                &sms.sender, &sms.account_label, &sms.direction, sms.amount_minor,
+                sms.fee_minor, sms.balance_after_minor, sms.occurred_at, now_ms,
+            ).await { return lan_storage_error(error); }
+        }
+    }
     let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
     // Durable before ACK: the 202 is sent only after this commit, so a PC
     // restart between push and panel read loses nothing.
@@ -1782,7 +1883,7 @@ async fn build_status(
             last_seen_at: device.last_seen_at,
         })
         .collect();
-    let pending_intakes: Vec<CompanionIntakeDraft> = if is_manager {
+    let mut pending_intakes: Vec<CompanionIntakeDraft> = if is_manager {
         companion_repo::list_pending_intakes(conn)
             .await
             .map_err(|_| DomainError::StorageUnavailable)?
@@ -1792,12 +1893,31 @@ async fn build_status(
                     serde_json::from_str(&row.intake_json).ok()?;
                 draft.id = row.id;
                 draft.product_id = row.resolved_product_id;
+                // Linked-wallet default is PC state, stamped here for the
+                // owner review screen; never stored from the phone claim.
+                draft.wallet_sms_linked_wallet_id = None;
                 Some(draft)
             })
             .collect()
     } else {
         Vec::new()
     };
+    if is_manager {
+        // Stamp each wallet-SMS draft with its account's linked wallet.
+        for draft in pending_intakes.iter_mut().filter(|d| d.kind == "wallet_sms") {
+            if let Ok(sms) = parse_wallet_sms(draft) {
+                if let Ok(Some(event)) =
+                    companion_repo::get_wallet_sms_event(conn, &sms.message_identity).await
+                {
+                    if let Ok(linked) = companion_repo::wallet_sms_account_wallet(
+                        conn, &event.device_id, &event.account_key,
+                    ).await {
+                        draft.wallet_sms_linked_wallet_id = linked.flatten();
+                    }
+                }
+            }
+        }
+    }
     let outbox: Vec<CompanionIntakeDraft> = match repo::get(conn, COMPANION_OUTBOX_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
@@ -2678,6 +2798,11 @@ fn lan_push_draft(
     wire.pair_code = String::new();
     wire.product_id = None;
     wire.receipt_id = None;
+    if wire.kind == "wallet_sms" {
+        wire.wallet_sms_json = encrypt_wallet_sms_payload(
+            device_secret, device_id, &wire.id, &wire.wallet_sms_json,
+        ).ok_or_else(|| "رسالة المحفظة ما اتشفرتش".to_string())?;
+    }
     let body =
         serde_json::to_string(&wire).map_err(|_| "المسودة ما اتكتبش بشكل سليم".to_string())?;
     let headers = signed_headers(
@@ -3290,12 +3415,34 @@ fn draft_from_row(row: &companion_repo::IntakeRow) -> Result<CompanionIntakeDraf
 /// idempotent success; a rejected one is gone. The receive goes through the
 /// audited purchase-document path with the draft id as request identity, so
 /// the carton lands once even across a crash (`0067`).
+#[derive(Debug, Clone, Default)]
+pub struct WalletSmsDecision {
+    pub wallet_id: String,
+    /// service | owner_in | owner_out | already_recorded
+    pub classification: String,
+    /// Explicit fee override; Some(0) = «من غير رسوم». None = rule.
+    pub fee_override_minor: Option<i64>,
+    pub fee_reason: String,
+    pub apply_discrepancy_adjustment: bool,
+}
+
 pub async fn accept_intake(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
     catalog: &CatalogContext,
     data_dir: &Path,
     intake_id: &str,
+) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
+    accept_intake_decision(pool, tokens, catalog, data_dir, intake_id, None).await
+}
+
+pub async fn accept_intake_decision(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    catalog: &CatalogContext,
+    data_dir: &Path,
+    intake_id: &str,
+    wallet_decision: Option<WalletSmsDecision>,
 ) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
     let session = identity_session::resolve(pool, tokens).await?;
     require_companion_admin(&session)?;
@@ -3348,6 +3495,10 @@ pub async fn accept_intake(
     }
     if draft_kind(&draft) == Some(DraftKind::InvoiceOcr) {
         return accept_invoice_ocr_intake(pool, tokens, &draft, intake_id).await;
+    }
+    if draft_kind(&draft) == Some(DraftKind::WalletSms) {
+        let decision = wallet_decision.ok_or(CompanionLinkError::IntakeNotReceivable)?;
+        return accept_wallet_sms_intake(pool, tokens, &draft, intake_id, &row, decision).await;
     }
     if !matches!(draft.disposition.as_str(), "quantity" | "serialized") {
         return Err(CompanionLinkError::IntakeNotReceivable);
@@ -3751,6 +3902,155 @@ async fn accept_invoice_ocr_intake(
     Ok((status, applied))
 }
 
+
+/// Owner approval of a wallet SMS (`0073`): classification is the owner's,
+/// never inferred from direction alone (an incoming SMS may be a customer
+/// withdrawal service, a sale already recorded, or the owner's own money).
+/// Fee: explicit override incl. 0 («من غير رسوم») > per-wallet rule >
+/// global settings. Discrepancy posts only as an append-only `adjust`
+/// when the owner asks; history is never rewritten.
+async fn accept_wallet_sms_intake(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    draft: &CompanionIntakeDraft,
+    intake_id: &str,
+    row: &companion_repo::IntakeRow,
+    decision: WalletSmsDecision,
+) -> Result<(CompanionStatus, CompanionIntakeDraft), CompanionLinkError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    require_companion_admin(&session)?;
+    let actor = session.user_id();
+    let now_ms = Timestamp::now().as_millis();
+    let sms = parse_wallet_sms(draft).map_err(|_| CompanionLinkError::IntakeNotReceivable)?;
+    let device_id = row.device_id.clone().ok_or(CompanionLinkError::IntakeNotReceivable)?;
+    if decision.fee_override_minor.is_some_and(|f| f < 0 || f > sms.amount_minor) {
+        return Err(CompanionLinkError::IntakeNotReceivable);
+    }
+    let mut tx = pool.begin_with("BEGIN IMMEDIATE").await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let event = companion_repo::get_wallet_sms_event(&mut tx, &sms.message_identity).await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(CompanionLinkError::IntakeGone)?;
+    if event.status != "pending" || event.intake_id != intake_id {
+        return Err(CompanionLinkError::IntakeGone);
+    }
+    let wallet = crate::data::repositories::wallet::find_wallet_by_id(&mut tx, decision.wallet_id.trim()).await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .ok_or(CompanionLinkError::IntakeNotReceivable)?;
+    companion_repo::map_wallet_sms_account(&mut tx, &device_id, &sms.account_key, wallet.id.as_str(), now_ms).await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+
+    let appearance = repo::load_appearance(&mut tx).await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let global_pct: i64 = appearance.service_fee_pct.parse().unwrap_or(1);
+    let global_min: i64 = appearance.service_fee_min.parse::<i64>().unwrap_or(5) * 100;
+    let fee = crate::services::wallet::compute_fee_minor(
+        &wallet, sms.amount_minor, decision.fee_override_minor,
+        &appearance.service_fee_tiers, global_pct, global_min);
+
+    use crate::domain::wallet::{WalletOpId, WalletOpKind, WalletOpRecord, WalletVia};
+    let make_op = |kind: WalletOpKind, via: Option<WalletVia>, amount: i64, fee_minor: i64, note: String| WalletOpRecord {
+        id: WalletOpId::generate(), wallet_id: Some(wallet.id.clone()), to_wallet_id: None,
+        kind, via, service_type: None, reference: Some(sms.message_identity.clone()),
+        customer_number: (!sms.counterparty_number.trim().is_empty()).then(|| sms.counterparty_number.clone()),
+        request_id: Some(format!("wallet-sms:{}", sms.message_identity)),
+        amount_minor: amount, fee_minor, note: Some(note), created_by: actor.clone(),
+        created_at: Timestamp::from_millis(sms.occurred_at),
+        voided_by: None, voided_at: None, void_reason: None,
+    };
+    let reason = decision.fee_reason.trim();
+    let fee_note = if decision.fee_override_minor == Some(0) {
+        if reason.is_empty() { "من غير رسوم".to_string() } else { format!("من غير رسوم — {reason}") }
+    } else if reason.is_empty() { "من رسالة محفظة".to_string() } else { format!("من رسالة محفظة — {reason}") };
+
+    let mut wallet_op_id: Option<String> = None;
+    match decision.classification.as_str() {
+        "service" => {
+            // in = customer withdraw service (wallet +), out = deposit service (wallet -)
+            let kind = if sms.direction == "in" { WalletOpKind::Withdraw } else { WalletOpKind::Deposit };
+            if fee < 0 || fee > sms.amount_minor {
+                return Err(CompanionLinkError::IntakeNotReceivable);
+            }
+            let op = make_op(kind, None, sms.amount_minor, fee, fee_note);
+            crate::data::repositories::wallet::insert_wallet_op(&mut tx, &op).await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+            wallet_op_id = Some(op.id.as_str().to_string());
+        }
+        "owner_in" | "owner_out" => {
+            if (decision.classification == "owner_in") != (sms.direction == "in") {
+                return Err(CompanionLinkError::IntakeNotReceivable);
+            }
+            let kind = if sms.direction == "in" { WalletOpKind::Topup } else { WalletOpKind::Unload };
+            let op = make_op(kind, Some(WalletVia::Out), sms.amount_minor, 0, "حركة مالك من رسالة محفظة".to_string());
+            crate::data::repositories::wallet::insert_wallet_op(&mut tx, &op).await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+            wallet_op_id = Some(op.id.as_str().to_string());
+        }
+        "already_recorded" => {}
+        _ => return Err(CompanionLinkError::IntakeNotReceivable),
+    }
+
+    // Settlement is recomputed at approval against the system wallet's
+    // expected balance (balance before this op + this op's system effect),
+    // never the stale intake-time gap vs the previous SMS. The provider
+    // fee drift is inside it: the SMS balance already reflects the
+    // provider's fee, the system op does not, so the difference lands in
+    // the settlement exactly once.
+    let mut adjustment_op_id: Option<String> = None;
+    let mut settlement_minor: Option<i64> = None;
+    if decision.apply_discrepancy_adjustment {
+        let balance_after = sms.balance_after_minor
+            .ok_or(CompanionLinkError::IntakeNotReceivable)?;
+        let earlier_pending = companion_repo::wallet_sms_earlier_pending_count(
+            &mut tx, &device_id, &sms.account_key, sms.occurred_at, &sms.message_identity,
+        ).await.map_err(|_| DomainError::StorageUnavailable)?;
+        if earlier_pending > 0 {
+            return Err(CompanionLinkError::IntakeNotReceivable);
+        }
+        // The op above is already inserted in this transaction, so the
+        // live system balance is exactly the expected balance after it.
+        let expected = crate::data::repositories::wallet::compute_wallet_balance_minor(
+            &mut tx, &wallet,
+        ).await.map_err(|_| DomainError::StorageUnavailable)?;
+        let diff = balance_after - expected;
+        settlement_minor = Some(diff);
+        if diff != 0 {
+            let mut op = make_op(WalletOpKind::Adjust, None, diff, 0,
+                "تسوية فرق رصيد رسالة محفظة — المالك وافق".to_string());
+            op.request_id = Some(format!("wallet-sms-adjust:{}", sms.message_identity));
+            crate::data::repositories::wallet::insert_wallet_op(&mut tx, &op).await
+                .map_err(|_| DomainError::StorageUnavailable)?;
+            adjustment_op_id = Some(op.id.as_str().to_string());
+        }
+    }
+
+    let decided = companion_repo::decide_wallet_sms_event(
+        &mut tx, &sms.message_identity, "accepted", Some(&decision.classification),
+        wallet_op_id.as_deref(), adjustment_op_id.as_deref(), &actor.as_str(), now_ms).await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    if !decided { return Err(CompanionLinkError::IntakeGone); }
+    companion_repo::decide_intake(&mut tx, intake_id, "accepted", &actor.as_str(), now_ms,
+        wallet_op_id.as_deref()).await.map_err(|_| DomainError::StorageUnavailable)?;
+    audit::append(&mut tx, actor.clone(), audit::event::WALLET_OP_RECORDED,
+        Timestamp::from_millis(now_ms),
+        Some(serde_json::json!({"wallet_sms": sms.message_identity, "classification": decision.classification,
+            "wallet_id": wallet.id.as_str(), "amount_minor": sms.amount_minor, "fee_minor": fee,
+            "discrepancy_minor": settlement_minor.or(event.discrepancy_minor)}).to_string())).await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    tx.commit().await.map_err(|_| DomainError::StorageUnavailable)?;
+
+    let mut applied = draft.clone();
+    applied.receipt_id = wallet_op_id;
+    applied.note = Some(if decision.classification == "already_recorded" {
+        "اتعلّمت مسجلة قبل كده — ما نزلش ترحيل جديد".to_string()
+    } else { "اتسجلت في المحافظ بعد موافقتك".to_string() });
+    applied.pushed_at = Some(now_ms);
+    let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
+    let status = build_status(&mut conn, &actor.as_str(), true, now_ms).await
+        .map_err(CompanionLinkError::from)?;
+    Ok((status, applied))
+}
+
 /// Refuse one inbox draft without applying it. The decided row stays, so a
 /// resent copy of the same draft does not come back (`0067`).
 pub async fn reject_intake(
@@ -3767,6 +4067,18 @@ pub async fn reject_intake(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    if let Ok(row) = companion_repo::get_intake(&mut conn, intake_id).await {
+        if let Some(row) = row {
+            if row.kind == "wallet_sms" {
+                if let Ok(draft) = serde_json::from_str::<CompanionIntakeDraft>(&row.intake_json) {
+                    if let Ok(sms) = parse_wallet_sms(&draft) {
+                        let _ = companion_repo::decide_wallet_sms_event(&mut conn, &sms.message_identity,
+                            "rejected", None, None, None, &actor, now_ms).await;
+                    }
+                }
+            }
+        }
+    }
     companion_repo::decide_intake(&mut conn, intake_id, "rejected", &actor, now_ms, None)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;

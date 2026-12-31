@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-drain-wallet-sms"
+description = "Enables the drain_wallet_sms command without any pre-configured scope."
+commands.allow = ["drain_wallet_sms"]
+
+[[permission]]
+identifier = "deny-drain-wallet-sms"
+description = "Denies the drain_wallet_sms command without any pre-configured scope."
+commands.deny = ["drain_wallet_sms"]

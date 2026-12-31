@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-sms-status"
+description = "Enables the sms_status command without any pre-configured scope."
+commands.allow = ["sms_status"]
+
+[[permission]]
+identifier = "deny-sms-status"
+description = "Denies the sms_status command without any pre-configured scope."
+commands.deny = ["sms_status"]

@@ -712,3 +712,91 @@ pub async fn intake_decision_stamp(
     .fetch_optional(&mut *conn)
     .await
 }
+
+// --- Wallet SMS link (`0073`) ---
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WalletSmsEventRow {
+    pub message_identity: String,
+    pub intake_id: String,
+    pub device_id: String,
+    pub account_key: String,
+    pub status: String,
+    pub discrepancy_minor: Option<i64>,
+    pub wallet_op_id: Option<String>,
+}
+
+pub async fn get_wallet_sms_event(conn: &mut SqliteConnection, identity: &str) -> Result<Option<WalletSmsEventRow>, sqlx::Error> {
+    let row = sqlx::query("SELECT message_identity,intake_id,device_id,account_key,status,discrepancy_minor,wallet_op_id FROM wallet_sms_events WHERE message_identity=?1")
+        .bind(identity).fetch_optional(&mut *conn).await?;
+    Ok(row.map(|r| WalletSmsEventRow {
+        message_identity: r.get("message_identity"), intake_id: r.get("intake_id"),
+        device_id: r.get("device_id"), account_key: r.get("account_key"),
+        status: r.get("status"), discrepancy_minor: r.get("discrepancy_minor"),
+        wallet_op_id: r.get("wallet_op_id"),
+    }))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn insert_wallet_sms_event(
+    conn: &mut SqliteConnection, identity: &str, intake_id: &str, device_id: &str,
+    account_key: &str, sender: &str, label: &str, direction: &str,
+    amount_minor: i64, fee_minor: i64, balance_after: Option<i64>,
+    occurred_at: i64, now_ms: i64,
+) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query("INSERT INTO wallet_sms_accounts(device_id,account_key,sender,label,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?5) ON CONFLICT(device_id,account_key) DO UPDATE SET sender=excluded.sender,label=CASE WHEN length(trim(excluded.label))>0 THEN excluded.label ELSE label END,updated_at=excluded.updated_at")
+        .bind(device_id).bind(account_key).bind(sender).bind(label).bind(now_ms).execute(&mut *conn).await?;
+    // Discrepancy vs previous balance-bearing event for this exact
+    // device+account (never sender alone), by occurred time.
+    let prev: Option<(i64,i64,String,i64)> = sqlx::query_as(
+        "SELECT balance_after_minor,amount_minor,direction,fee_minor FROM wallet_sms_events WHERE device_id=?1 AND account_key=?2 AND balance_after_minor IS NOT NULL AND occurred_at<?3 AND status<>'rejected' ORDER BY occurred_at DESC,message_identity DESC LIMIT 1")
+        .bind(device_id).bind(account_key).bind(occurred_at).fetch_optional(&mut *conn).await?;
+    let discrepancy = match (prev, balance_after) {
+        (Some((prev_balance,_,_,_)), Some(balance)) => {
+            let signed = if direction=="in" { amount_minor } else { -amount_minor - fee_minor };
+            Some(balance - (prev_balance + signed))
+        }
+        _ => None,
+    };
+    sqlx::query("INSERT INTO wallet_sms_events(message_identity,intake_id,device_id,account_key,sender,direction,amount_minor,fee_minor,balance_after_minor,occurred_at,discrepancy_minor) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11)")
+        .bind(identity).bind(intake_id).bind(device_id).bind(account_key).bind(sender)
+        .bind(direction).bind(amount_minor).bind(fee_minor).bind(balance_after)
+        .bind(occurred_at).bind(discrepancy).execute(&mut *conn).await?;
+    Ok(discrepancy)
+}
+
+pub async fn wallet_sms_account_wallet(conn: &mut SqliteConnection, device_id: &str, account_key: &str) -> Result<Option<Option<String>>, sqlx::Error> {
+    sqlx::query_scalar("SELECT wallet_id FROM wallet_sms_accounts WHERE device_id=?1 AND account_key=?2")
+        .bind(device_id).bind(account_key).fetch_optional(&mut *conn).await
+}
+
+pub async fn map_wallet_sms_account(conn: &mut SqliteConnection, device_id: &str, account_key: &str, wallet_id: &str, now_ms: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE wallet_sms_accounts SET wallet_id=?3,updated_at=?4 WHERE device_id=?1 AND account_key=?2")
+        .bind(device_id).bind(account_key).bind(wallet_id).bind(now_ms).execute(&mut *conn).await?;
+    Ok(())
+}
+
+pub async fn decide_wallet_sms_event(conn: &mut SqliteConnection, identity: &str, status: &str, classification: Option<&str>, wallet_op_id: Option<&str>, adjustment_op_id: Option<&str>, decided_by: &str, decided_at: i64) -> Result<bool, sqlx::Error> {
+    let done = sqlx::query("UPDATE wallet_sms_events SET status=?2,classification=?3,wallet_op_id=?4,adjustment_op_id=?5,decided_by=?6,decided_at=?7 WHERE message_identity=?1 AND status='pending'")
+        .bind(identity).bind(status).bind(classification).bind(wallet_op_id).bind(adjustment_op_id).bind(decided_by).bind(decided_at).execute(&mut *conn).await?;
+    Ok(done.rows_affected()>0)
+}
+
+pub async fn wallet_sms_previous_balance(conn: &mut SqliteConnection, device_id: &str, account_key: &str, occurred_at: i64) -> Result<Option<i64>, sqlx::Error> {
+    sqlx::query_scalar("SELECT balance_after_minor FROM wallet_sms_events WHERE device_id=?1 AND account_key=?2 AND balance_after_minor IS NOT NULL AND occurred_at<?3 AND status<>'rejected' ORDER BY occurred_at DESC,message_identity DESC LIMIT 1")
+        .bind(device_id).bind(account_key).bind(occurred_at).fetch_optional(&mut *conn).await.map(|v| v.flatten())
+}
+
+/// Earlier still-pending balance events for the same account: settling a
+/// later message against the system balance before these are decided
+/// would absorb them, then approving them would double-count.
+pub async fn wallet_sms_earlier_pending_count(
+    conn: &mut SqliteConnection, device_id: &str, account_key: &str,
+    occurred_at: i64, identity: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wallet_sms_events WHERE device_id=?1 AND account_key=?2 \
+         AND status='pending' AND message_identity<>?4 AND occurred_at<?3",
+    )
+    .bind(device_id).bind(account_key).bind(occurred_at).bind(identity)
+    .fetch_one(&mut *conn).await
+}

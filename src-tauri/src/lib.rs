@@ -38,6 +38,7 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_biometric_approval::init())
+        .plugin(tauri_plugin_wallet_sms::init())
         // The camera is how a barcode and an IMEI are read (`ADR-043`). A WebView
         // refuses `getUserMedia` unless the host answers its permission request:
         // on Android the answer is JNI to `WebChromeClient.onPermissionRequest`,
