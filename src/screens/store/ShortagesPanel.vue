@@ -20,6 +20,7 @@ import {
 } from '../../api/shortages';
 import { dg, num, parseCount, pcsWord } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
+import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 import { toast } from '../../ui/toast';
 import {
   defaultMinQty,
@@ -347,16 +348,17 @@ async function onDelete(item: ShortageEntry): Promise<void> {
           />
         </div>
 
-        <div class="field" style="flex: 1.3; min-width: 170px">
-          <label for="sh-cust">عميل مستني <small class="muted">(اختياري)</small></label>
-          <input
-            id="sh-cust"
-            v-model="draftCust"
-            data-sh-cust-input
-            placeholder="اسم أو رقم، لو حد سأل عليه"
-            @keydown.enter.prevent="submitManualAdd"
-          />
-        </div>
+        <CustomerPhoneField
+          v-model:phone="draftCust"
+          label="عميل مستني (اختياري)"
+          placeholder="اسم أو رقم، لو حد سأل عليه"
+          dir="auto"
+          phone-attr="data-sh-cust-input"
+          picker-attr="data-sh-cust-picker"
+          style="flex: 1.3; min-width: 170px"
+          @picked="(c) => { draftCust = c.contact ? `${c.name} ${c.contact}` : c.name; }"
+          @enter="submitManualAdd"
+        />
 
         <div class="field" style="flex: 1.3; min-width: 170px">
           <label for="sh-note">ملاحظة <small class="muted">(اختياري)</small></label>

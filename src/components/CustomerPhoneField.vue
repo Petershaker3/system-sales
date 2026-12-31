@@ -1,9 +1,10 @@
 <script setup lang="ts">
 // «رقم العميل» with an icon inside the field that opens the existing
-// customers (owner request, software add + repairs intake): pick one and
-// the number and the name fill themselves. A dropdown under the field,
-// not a modal — the software form is already a modal, and a window over
-// a window for one tap is how the operator loses the ticket behind it.
+// customers (owner request, everywhere a customer number is typed): pick
+// one and the number — and the name, where the screen has one — fill
+// themselves. A dropdown under the field, not a modal — most of these
+// forms are already modals, and a window over a window for one tap is how
+// the operator loses the form behind it.
 import { computed, onBeforeUnmount, ref } from 'vue';
 
 import { listCustomers, type Customer } from '../api/customer';
@@ -14,15 +15,28 @@ import { customerPickFill, filterExistingCustomers } from './customer-phone-fiel
 const props = withDefaults(
   defineProps<{
     phone: string;
-    name: string;
+    /** Screens with no name field (WhatsApp number only) leave this out. */
+    name?: string;
     label?: string;
+    placeholder?: string;
+    inputClass?: string;
+    dir?: 'ltr' | 'auto';
     /** Customers the screen already loaded; fetched on open when absent. */
     customers?: readonly Customer[] | undefined;
     /** data-* attribute name kept on the input for the screen's own checks. */
     phoneAttr?: string;
     pickerAttr?: string;
   }>(),
-  { label: 'رقم العميل', customers: undefined, phoneAttr: '', pickerAttr: '' },
+  {
+    name: '',
+    label: 'رقم العميل',
+    placeholder: '010xxxxxxxx',
+    inputClass: '',
+    dir: 'ltr',
+    customers: undefined,
+    phoneAttr: '',
+    pickerAttr: '',
+  },
 );
 
 const emit = defineEmits<{
@@ -31,6 +45,7 @@ const emit = defineEmits<{
   /** The operator typed in the number field (autofill-by-number hooks). */
   typed: [];
   picked: [customer: Customer];
+  enter: [];
 }>();
 
 const open = ref(false);
@@ -84,17 +99,19 @@ onBeforeUnmount(() => document.removeEventListener('mousedown', onDocClick));
 
 <template>
   <div ref="root" class="field cpf">
-    <span class="lbl">{{ label }}</span>
+    <span v-if="label" class="lbl">{{ label }}</span>
     <span class="cpf-wrap">
       <input
         :value="phone"
         type="tel"
-        dir="ltr"
+        :dir="dir"
         class="input cpf-input"
-        placeholder="010xxxxxxxx"
+        :class="inputClass"
+        :placeholder="placeholder"
         autocomplete="off"
         v-bind="phoneAttr ? { [phoneAttr]: '' } : {}"
         @input="emit('update:phone', ($event.target as HTMLInputElement).value); emit('typed')"
+        @keydown.enter="emit('enter')"
       />
       <button
         type="button"

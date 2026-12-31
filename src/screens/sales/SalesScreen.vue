@@ -34,6 +34,7 @@ import { openWhatsAppChat } from '../../ui/whatsapp';
 import { updateCustomerContact } from '../../api/customer';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
+import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 import ReturnModal from '../pos/ReturnModal.vue';
 import EditSaleModal from './EditSaleModal.vue';
 import WalletReview from './WalletReview.vue';
@@ -1371,15 +1372,12 @@ onBeforeUnmount(() => {
           class="row"
           style="gap: 8px; flex-wrap: wrap"
         >
-          <input
-            v-model="resendPhoneDraft"
-            class="in"
-            :class="{ mono: resendPhoneDraft !== '' }"
-            :dir="resendPhoneDraft ? 'ltr' : 'rtl'"
-            inputmode="tel"
+          <CustomerPhoneField
+            v-model:phone="resendPhoneDraft"
+            label=""
             placeholder="رقم واتساب لإرسال الإيصال (01xxxxxxxxx)"
-            aria-label="رقم واتساب لإرسال الإيصال"
-            data-sales-detail-wa-phone
+            phone-attr="data-sales-detail-wa-phone"
+            picker-attr="data-sales-detail-wa-picker"
             style="flex: 1; min-width: 210px"
           />
         </div>

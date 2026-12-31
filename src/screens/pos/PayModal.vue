@@ -24,6 +24,7 @@ import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import { dg, money, moneyInputValue, num, parseMoney, pcsWord } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
+import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 import { toast } from '../../ui/toast';
 import {
   changeDue,
@@ -132,7 +133,6 @@ const done = ref<{
 const askWaAfterDone = ref(false);
 const doneWaDraft = ref('');
 const doneWaError = ref('');
-const doneWaInput = ref<HTMLInputElement | null>(null);
 const finishButton = ref<HTMLButtonElement | null>(null);
 
 const visibleMethods = computed(() =>
@@ -454,7 +454,7 @@ async function onClickDoneWhatsApp(): Promise<void> {
   doneWaDraft.value = '';
   doneWaError.value = '';
   await nextTick();
-  doneWaInput.value?.focus({ preventScroll: true });
+  document.querySelector<HTMLInputElement>('[data-done-wa-phone]')?.focus({ preventScroll: true });
 }
 
 async function submitDoneWhatsApp(): Promise<void> {
@@ -1052,22 +1052,15 @@ function onEnter(): void {
         </div>
       </div>
 
-      <div
+      <CustomerPhoneField
         v-if="receiptMode === 'wa' || receiptMode === 'both'"
-        class="field"
-      >
-        <label for="pay-wa">رقم واتساب العميل</label>
-        <input
-          id="pay-wa"
-          v-model="waPhone"
-          dir="ltr"
-          inputmode="tel"
-          autocomplete="off"
-          maxlength="20"
-          placeholder="01xxxxxxxxx"
-          @input="error = ''"
-        />
-      </div>
+        v-model:phone="waPhone"
+        label="رقم واتساب العميل"
+        placeholder="01xxxxxxxxx"
+        phone-attr="data-pay-wa-phone"
+        picker-attr="data-pay-wa-picker"
+        @typed="error = ''"
+      />
 
       <div class="err-msg" role="alert">{{ error }}</div>
     </form>
@@ -1188,21 +1181,15 @@ function onEnter(): void {
 
         <template v-if="askWaAfterDone">
           <div class="row wa-ask" data-done-wa-ask>
-            <div class="field">
-              <label for="done-wa">رقم واتساب العميل</label>
-              <input
-                id="done-wa"
-                ref="doneWaInput"
-                v-model="doneWaDraft"
-                dir="ltr"
-                inputmode="tel"
-                autocomplete="off"
-                maxlength="20"
-                placeholder="01xxxxxxxxx"
-                @input="doneWaError = ''"
-                @keydown.enter.prevent.stop="submitDoneWhatsApp"
-              />
-            </div>
+            <CustomerPhoneField
+              v-model:phone="doneWaDraft"
+              label="رقم واتساب العميل"
+              placeholder="01xxxxxxxxx"
+              phone-attr="data-done-wa-phone"
+              picker-attr="data-done-wa-picker"
+              @typed="doneWaError = ''"
+              @enter="submitDoneWhatsApp"
+            />
             <button
               id="done-wa-send-btn"
               type="button"
