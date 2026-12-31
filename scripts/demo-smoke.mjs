@@ -3060,7 +3060,8 @@ check(
   );
   await shot('61-smart-alerts-whatsapp');
 
-  await page.$eval('[data-reports-open-month]', (el) => { el.closest('details')?.setAttribute('open', ''); });
+  await page.click('[data-reports-category="details"]');
+  await page.click('[data-reports-menu="recent"]');
   await page.click('[data-reports-open-month]');
   await page.waitForSelector('[data-reports-evaluation]', { timeout: 3000 });
   await sleep(250);

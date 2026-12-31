@@ -100,6 +100,8 @@ const emit = defineEmits<{
   switched: [session: Session];
   setPin: [];
   openLockFor: [userId: string];
+  /** Re-read the people list: a seller added in الإعدادات this session must appear. */
+  refreshUsers: [];
 }>();
 
 const demo = import.meta.env.VITE_DEMO === '1';
@@ -222,6 +224,17 @@ const swUser = ref<UserSummary | null>(null);
 const swError = ref('');
 const swBusy = ref(false);
 const swPad = ref<InstanceType<typeof PinPad> | null>(null);
+
+function toggleMenu(): void {
+  if (menuOpen.value) {
+    closeMenu();
+    return;
+  }
+  menuOpen.value = true;
+  // The list was read at sign-in; a seller created since then (الإعدادات ←
+  // المستخدمين) would otherwise be missing from «بدّل لـ» until a restart.
+  emit('refreshUsers');
+}
 
 function closeMenu(): void {
   menuOpen.value = false;
@@ -505,13 +518,13 @@ async function restartNow(): Promise<void> {
           <Icon name="wallet" />
           <span>{{ shiftState.openShift ? 'تقفيل الوردية' : 'فتح وردية' }}</span>
         </button>
-        <div class="user-switch" :class="{ open: menuOpen }">
+        <div class="user-switch" :class="{ open: menuOpen }" data-user-switch>
           <button
             type="button"
             class="user-chip"
             aria-haspopup="true"
             :aria-expanded="menuOpen ? 'true' : 'false'"
-            @click="menuOpen ? closeMenu() : (menuOpen = true)"
+            @click="toggleMenu"
           >
             <span class="avatar" :style="{ background: avatarColour(session.userId) }">{{
               session.displayName.charAt(0)
@@ -521,7 +534,7 @@ async function restartNow(): Promise<void> {
             <Icon name="chevron-down" class="chev" />
           </button>
 
-          <div v-if="menuOpen && swUser === null" class="sw-menu" role="menu" aria-label="تبديل البيّاع">
+          <div v-if="menuOpen && swUser === null" class="sw-menu" role="menu" aria-label="تبديل البيّاع" data-user-switch-menu>
             <div class="sw-cur">
               <span class="avatar" :style="{ background: avatarColour(session.userId) }">{{
                 session.displayName.charAt(0)
@@ -536,6 +549,7 @@ async function restartNow(): Promise<void> {
                 type="button"
                 class="sw-item"
                 role="menuitem"
+                :data-user-switch-item="user.id"
                 @click="swPick(user)"
               >
                 <span class="avatar" :style="{ background: avatarColour(user.id) }">{{ user.displayName.charAt(0) }}</span>
@@ -543,6 +557,9 @@ async function restartNow(): Promise<void> {
                 <Icon name="chevron-left" />
               </button>
             </template>
+            <div v-else-if="!open" class="sw-h" data-user-switch-empty>
+              مفيش بيّاعين تانيين لسه — ضيفهم من الإعدادات ← المستخدمين والصلاحيات.
+            </div>
             <!-- While the shop is open the daily secret has nothing to protect
                  (`ADR-039`): no lock, no sign-out, no PIN — and no second account to
                  switch to either. The chip stays, because it is who the audit names. -->

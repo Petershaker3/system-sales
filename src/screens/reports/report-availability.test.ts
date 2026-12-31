@@ -182,3 +182,59 @@ test('sales event profit handles damaged returns, negative day net, and invalid 
     cancelledCostMinor: 0,
   }), null);
 });
+
+test('sales costs are judged inside the reported period, not all history', async () => {
+  const { missingSalesCostsInWindow, salesCostsCompleteInWindow } = await import('./report-availability.ts');
+  const month = { from: 1_000, to: 2_000 };
+  const history = [
+    // Earlier month, cost never recorded: not part of this month's profit.
+    { occurredAt: 500, costTotalMinor: null, profitMinor: null },
+    { occurredAt: 1_000, costTotalMinor: 4_000, profitMinor: 6_000 },
+    { occurredAt: 1_999, costTotalMinor: 0, profitMinor: 0 },
+    // Cancelled inside the period: excluded from the profit sum itself.
+    { occurredAt: 1_500, isCancelled: true, costTotalMinor: null, profitMinor: null },
+    // Next month has not happened for this report.
+    { occurredAt: 2_000, costTotalMinor: null, profitMinor: null },
+  ];
+  assert.equal(missingSalesCostsInWindow(history, month), 0);
+  assert.equal(salesCostsCompleteInWindow(history, month), true);
+  // A missing cost inside the period still blocks, and only that sale counts.
+  const withGap = [...history, { occurredAt: 1_200, costTotalMinor: null, profitMinor: 100 }];
+  assert.equal(missingSalesCostsInWindow(withGap, month), 1);
+  assert.equal(salesCostsCompleteInWindow(withGap, month), false);
+  assert.equal(salesCostsCompleteInWindow(history, { from: 2_000, to: 2_000 }), false);
+});
+
+test('month net falls back to recorded repair profit and says so', async () => {
+  const { periodNetProfit } = await import('./report-availability.ts');
+  const base = { goodsProfitMinor: 100_000, walletFeesMinor: 2_000, expensesMinor: 30_000 };
+  // Final nets present: no recorded label.
+  assert.deepEqual(periodNetProfit({
+    ...base,
+    hardware: { netProfitMinor: 20_000, recordedProfitMinor: 19_000 },
+    software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
+  }), { netMinor: 97_000, recorded: false });
+  // Pending parts keep the hardware net open: recorded profit stands in,
+  // labelled, instead of the whole month net disappearing.
+  assert.deepEqual(periodNetProfit({
+    ...base,
+    hardware: { netProfitMinor: null, recordedProfitMinor: 18_000 },
+    software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
+  }), { netMinor: 95_000, recorded: true });
+  // A real recorded zero is a value, not a gap.
+  assert.deepEqual(periodNetProfit({
+    ...base,
+    hardware: { netProfitMinor: null, recordedProfitMinor: 0 },
+    software: { netProfitMinor: null, recordedProfitMinor: 0 },
+  }), { netMinor: 72_000, recorded: true });
+  // Neither final nor recorded: unavailable, never zero-filled.
+  assert.equal(periodNetProfit({
+    ...base,
+    hardware: { netProfitMinor: null, recordedProfitMinor: null },
+    software: { netProfitMinor: 5_000 },
+  }), null);
+  assert.equal(periodNetProfit({
+    ...base, expensesMinor: null,
+    hardware: { netProfitMinor: 1 }, software: { netProfitMinor: 1 },
+  }), null);
+});

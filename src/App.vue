@@ -301,6 +301,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey, true));
     @switched="onSwitched"
     @set-pin="openPinSetup"
     @open-lock-for="lockFor"
+    @refresh-users="loadUsers"
   />
 
   <!-- The lock: over the running screens, so open invoices survive it. -->

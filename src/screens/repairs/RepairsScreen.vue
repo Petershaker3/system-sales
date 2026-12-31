@@ -37,6 +37,7 @@ import { withOwnerApproval } from '../../shell/approval';
 import { describeError } from '../../api/errors';
 import { fmtDate, fmtLong, money, moneyInputValue, moneyUnitWord, parseMoney } from '../../ui/format';
 import WalletNumberChips from '../pos/WalletNumberChips.vue';
+import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
@@ -1989,6 +1990,7 @@ onMounted(async () => {
       size="wide"
       @close="showIntake = false"
     >
+     <div class="repair-form">
       <div v-if="intakeError" class="banner err" role="alert" style="margin-bottom: 12px">{{ intakeError }}</div>
       <div class="row" style="justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-bottom: 12px">
         <div class="seg" role="tablist" aria-label="مسار التذكرة">
@@ -2002,7 +2004,7 @@ onMounted(async () => {
       </div>
 
       <!-- الأساسيات: السعر والعربون فوق خالص -->
-      <div class="form-grid" :class="{ 'cols-3': !intakeDeliverNow }" data-intake-basics>
+      <div class="form-grid" :class="{ 'cols-3': !intakeDeliverNow, 'basics-single': intakeDeliverNow }" data-intake-basics>
         <label class="field">
           <span class="lbl">{{ intakeDeliverNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span>
           <input v-model="intakePriceEgp" type="number" min="0" class="input" placeholder="0" data-intake-price data-autofocus />
@@ -2035,10 +2037,15 @@ onMounted(async () => {
       </div>
 
       <div class="form-grid" style="margin-top: 12px">
-        <label class="field">
-          <span class="lbl">رقم العميل</span>
-          <input v-model="intakePhone" type="tel" dir="ltr" class="input" placeholder="010xxxxxxxx" data-intake-phone @input="onIntakePhoneInput" />
-        </label>
+        <CustomerPhoneField
+          v-model:phone="intakePhone"
+          v-model:name="intakeCustomerName"
+          :customers="customers"
+          phone-attr="data-intake-phone"
+          picker-attr="data-intake-customer-picker"
+          @typed="onIntakePhoneInput"
+          @picked="intakeOtherOpen = true"
+        />
         <label class="field">
           <span class="lbl">الشركة</span>
           <span class="row" style="gap: 6px">
@@ -2063,14 +2070,14 @@ onMounted(async () => {
 
       <div class="field" style="margin-top: 12px">
         <span class="lbl">{{ intakeKind === 'software' ? 'عملية السوفت وير (اختار بلمسة)' : 'العيب (اختار بلمسة)' }}</span>
-        <div class="chips">
+        <div class="chips issue-choices">
           <button v-for="iss in quickIssueChipsForIntake" :key="iss" type="button" class="chip" :class="{ active: intakeIssueChips.includes(iss) }" :data-intake-issue-chip="iss" @click="toggleIssueChip(iss)">{{ iss }}</button>
         </div>
-        <div class="row" style="gap: 8px; margin-top: 8px; flex-wrap: wrap">
+        <div class="row preset-row" style="gap: 8px; margin-top: 8px; flex-wrap: wrap">
           <input v-model="savedIssueDraft" type="text" class="input" maxlength="80" placeholder="+ عيب جديد يتحفظ" data-saved-issue-draft @keydown.enter.prevent="saveIssuePreset" />
           <button type="button" class="btn sm" data-save-issue-preset @click="saveIssuePreset">حفظ العيب</button>
           <button v-for="iss in quickIssueChipsForIntake.filter((x) => !(intakeKind === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES).includes(x))" :key="'del-'+iss" type="button" class="btn sm ghost" :data-remove-issue-preset="iss" @click="removeIssuePreset(iss)">حذف «{{ iss }}»</button>
-          <input v-model="intakeIssueNote" type="text" class="input" placeholder="وصف إضافي للعيب..." data-intake-issue />
+          <input v-model="intakeIssueNote" type="text" class="input issue-note" placeholder="وصف إضافي للعيب..." data-intake-issue />
         </div>
       </div>
 
@@ -2098,7 +2105,7 @@ onMounted(async () => {
         </label>
       </div>
 
-      <div class="form-grid cols-3" style="margin-top: 12px">
+      <div class="form-grid" :class="{ 'cols-3': intakeKind === 'hardware', 'basics-single': intakeKind === 'software' && !canSeeCost }" style="margin-top: 12px">
         <label class="field">
           <span class="lbl">{{ intakeKind === 'software' ? 'المصدر/السيرفر (اختياري)' : 'القطعة المتوقعة (اختياري)' }}</span>
           <input v-model="intakePartName" type="text" class="input" :placeholder="intakeKind === 'software' ? 'مثال: اسم السيرفر أو مصدر الكريدت' : 'مثال: شاشة أصلية'" data-intake-part-name />
@@ -2153,6 +2160,7 @@ onMounted(async () => {
           </div>
         </div>
       </div>
+     </div>
 
       <template #foot>
         <button type="button" class="btn" @click="showIntake = false">إلغاء</button>
@@ -2539,7 +2547,7 @@ onMounted(async () => {
         </div>
 
         <div v-if="detailTarget.status !== 'cancelled'" class="form-grid" data-detail-full-edit>
-          <label class="field"><span class="lbl">رقم العميل</span><input v-model="detailCustomerPhone" type="tel" dir="ltr" class="input" data-detail-phone /></label>
+          <CustomerPhoneField v-model:phone="detailCustomerPhone" v-model:name="detailCustomerName" :customers="customers" phone-attr="data-detail-phone" picker-attr="data-detail-customer-picker" />
           <label class="field"><span class="lbl">اسم العميل (اختياري)</span><input v-model="detailCustomerName" class="input" data-detail-customer /></label>
           <label class="field"><span class="lbl">الشركة</span><select v-model="detailBrandId" class="input" data-detail-brand><option value="">من غير شركة</option><option v-for="b in brands.filter(x=>!x.hidden)" :key="b.id" :value="b.id">{{ b.name }}</option></select></label>
           <label class="field"><span class="lbl">الموديل</span><input v-model="detailModel" class="input" list="repair-model-history" data-detail-model /></label>
