@@ -148,7 +148,7 @@ export function parseInvoiceOcrText(text: string): OcrLine[] {
       quantity,
       unitCostMinor,
       confidence,
-      reviewed: confidence >= LOW_CONFIDENCE,
+      reviewed: false,
       matchedProductId: null,
     });
   }
@@ -194,7 +194,15 @@ export function matchOcrLines(
 export function applyEngineConfidence(
   lines: readonly OcrLine[],
   engineLines: readonly { text: string; confidence: number }[],
+  sourceText?: string | null,
+  currentText?: string,
 ): OcrLine[] {
+  // Engine confidence is bound to the exact text the engine produced.
+  // Any edit (or manual/PDF text) is a different source and must never
+  // inherit it; the parser's own heuristic is all that remains.
+  if (sourceText !== undefined && sourceText !== currentText) {
+    return lines.map((line) => ({ ...line, reviewed: false }));
+  }
   if (engineLines.length === 0) {
     return lines.map((line) => ({ ...line, confidence: Math.min(line.confidence, 0.5), reviewed: false }));
   }
@@ -211,7 +219,7 @@ export function applyEngineConfidence(
       ? Math.min(...hits.map((h) => h.confidence))
       : weakest;
     const confidence = Math.min(line.confidence, engineConfidence);
-    return { ...line, confidence, reviewed: confidence >= LOW_CONFIDENCE && line.reviewed };
+    return { ...line, confidence, reviewed: false };
   });
 }
 
@@ -222,7 +230,7 @@ export function ocrReviewProblem(lines: readonly OcrLine[]): string {
   // must be re-approved before it can reach stock.
   const low = lines.filter((l) => !l.reviewed);
   if (low.length > 0) {
-    return `راجع السطور المميزة الأول (${low.length}) — القراءة مش متأكدة منها.`;
+    return `راجع كل سطر وعلّم عليه بنفسك الأول (${low.length} لسه) — مفيش سطر بيعدي لوحده.`;
   }
   for (const line of lines) {
     if (line.name.trim() === '' || line.quantity < 1 || line.unitCostMinor < 0) {
@@ -532,7 +540,7 @@ function genericRowLine(
     quantity: qty,
     unitCostMinor: priceMinor,
     confidence,
-    reviewed: confidence >= LOW_CONFIDENCE,
+    reviewed: false,
     matchedProductId: null,
     rowIndex: cellInt(get('index')),
     unit: get('unit') === '' ? null : get('unit'),
@@ -728,7 +736,7 @@ function partsToLine(parts: TableRowParts, raw: string, seq: number): OcrLine | 
     quantity: totalQty,
     unitCostMinor,
     confidence,
-    reviewed: confidence >= LOW_CONFIDENCE,
+    reviewed: false,
     matchedProductId: null,
     rowIndex: parts.rowIndex,
     unit: parts.unit,

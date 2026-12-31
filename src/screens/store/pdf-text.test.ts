@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
 import { extractPdfText, pdfContentText } from './pdf-text.ts';
+import { MAX_OCR_FILE_BYTES } from './ocr-engine.ts';
 import { parseInvoiceOcrText } from './invoice-ocr.ts';
 
 test('extracts Tj/TJ text lines from a content stream', () => {
@@ -23,4 +24,9 @@ test('multi-page PDF text layer feeds the same invoice parser', async () => {
 test('scanned PDF with no text layer extracts nothing (OCR fallback)', async () => {
   const pdf = '%PDF-1.4\n<< /Subtype /Image >>\nstream\n\x00\x01\x02binary\nendstream\n%%EOF';
   assert.equal(await extractPdfText(new Blob([pdf])), '');
+});
+
+test('oversize PDF is rejected before reading it', async () => {
+  const big = new Blob([new Uint8Array(MAX_OCR_FILE_BYTES + 1)], { type: 'application/pdf' });
+  await assert.rejects(extractPdfText(big), /pdf-too-large/);
 });

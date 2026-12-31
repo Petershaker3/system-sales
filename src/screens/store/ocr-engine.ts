@@ -24,6 +24,81 @@ export interface OcrProgress {
   readonly pages: number;
 }
 
+
+/** Hard intake limits (review P1): a huge photo/PDF must never hang or
+ * OOM the shop computer. Enforced before reading/decoding where possible
+ * and again inside the engine, so no caller can bypass them. */
+export const MAX_OCR_PAGES = 10;
+export const MAX_OCR_FILE_BYTES = 20 * 1024 * 1024;
+export const MAX_OCR_TOTAL_BYTES = 40 * 1024 * 1024;
+export const MAX_OCR_IMAGE_PIXELS = 50_000_000;
+export const MAX_OCR_IMAGE_DIMENSION = 12_000;
+export const MAX_OCR_CANVAS_PIXELS = 12_000_000;
+export const MAX_OCR_CANVAS_DIMENSION = 4_000;
+/** Data-URL length cap per page (~20 MiB binary, base64-inflated). */
+export const MAX_OCR_IMAGE_DATA_CHARS = 28_000_000;
+
+export interface OcrFileMeta { readonly size: number; readonly type: string; readonly name: string }
+
+/** Arabic problem for a file selection, or '' when it may proceed. */
+export function ocrFileSelectionProblem(
+  files: readonly OcrFileMeta[], existingPages: number,
+): string {
+  if (files.length === 0) return '';
+  if (existingPages + files.length > MAX_OCR_PAGES) {
+    return `أقصى عدد صفحات للفاتورة ${MAX_OCR_PAGES} — شيل الزيادة وجرّب تاني.`;
+  }
+  let total = 0;
+  for (const file of files) {
+    const isPdf = file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf');
+    if (!isPdf && !file.type.startsWith('image/')) {
+      return `«${file.name}» مش صورة ولا PDF — اختار صورة فاتورة أو ملف PDF.`;
+    }
+    if (file.size <= 0) return `«${file.name}» فاضي — اختار ملف تاني.`;
+    if (file.size > MAX_OCR_FILE_BYTES) {
+      return `«${file.name}» أكبر من ${Math.round(MAX_OCR_FILE_BYTES / 1024 / 1024)} ميجا — صغّر الصورة أو قسّم الـPDF.`;
+    }
+    total += file.size;
+  }
+  if (total > MAX_OCR_TOTAL_BYTES) {
+    return `مجموع الملفات أكبر من ${Math.round(MAX_OCR_TOTAL_BYTES / 1024 / 1024)} ميجا — اختار صفحات أقل.`;
+  }
+  return '';
+}
+
+/** Arabic problem for decoded image dimensions, or ''. */
+export function ocrImageDimensionProblem(width: number, height: number): string {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width < 1 || height < 1) {
+    return 'الصورة ما اتقرتش — جرّب صورة تانية.';
+  }
+  if (width > MAX_OCR_IMAGE_DIMENSION || height > MAX_OCR_IMAGE_DIMENSION
+    || width * height > MAX_OCR_IMAGE_PIXELS) {
+    return 'الصورة ضخمة زيادة — صوّرها بدقة أقل أو صغّرها وجرّب تاني.';
+  }
+  return '';
+}
+
+/**
+ * Canvas size for OCR: small photos upscale toward ~1800px wide for
+ * Tesseract, large ones downscale; either way the canvas is capped by
+ * dimension and total pixels so memory stays bounded.
+ */
+export function ocrCanvasSize(width: number, height: number): { width: number; height: number } {
+  const safeW = Math.max(1, Math.round(width));
+  const safeH = Math.max(1, Math.round(height));
+  let scale = safeW < 1800 ? Math.min(2.5, 1800 / safeW) : 1;
+  scale = Math.min(
+    scale,
+    MAX_OCR_CANVAS_DIMENSION / safeW,
+    MAX_OCR_CANVAS_DIMENSION / safeH,
+    Math.sqrt(MAX_OCR_CANVAS_PIXELS / (safeW * safeH)),
+  );
+  return {
+    width: Math.max(1, Math.round(safeW * scale)),
+    height: Math.max(1, Math.round(safeH * scale)),
+  };
+}
+
 export class OcrCancelled extends Error {
   constructor() { super('ocr-cancelled'); }
 }
@@ -81,46 +156,62 @@ export function estimateSkewDegrees(
 }
 
 async function preprocess(image: string): Promise<string> {
+  if (image.length > MAX_OCR_IMAGE_DATA_CHARS) throw new Error('ocr-image-too-large');
   const img = new Image();
-  await new Promise<void>((resolve, reject) => {
-    img.onload = () => resolve();
-    img.onerror = () => reject(new Error('image-load-failed'));
-    img.src = image;
-  });
-  // Upscale small photos: Tesseract wants ~300dpi text.
-  const scale = img.naturalWidth < 1800 ? Math.min(2.5, 1800 / Math.max(1, img.naturalWidth)) : 1;
-  const width = Math.round(img.naturalWidth * scale);
-  const height = Math.round(img.naturalHeight * scale);
-  const canvas = document.createElement('canvas');
-  canvas.width = width;
-  canvas.height = height;
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return image;
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(0, 0, width, height);
-  ctx.drawImage(img, 0, 0, width, height);
-  const frame = ctx.getImageData(0, 0, width, height);
-  contrastStretch(frame.data);
-  ctx.putImageData(frame, 0, 0);
-  const gray = new Uint8Array(width * height);
-  for (let i = 0, p = 0; i < frame.data.length; i += 4, p += 1) gray[p] = frame.data[i]!;
-  const skew = estimateSkewDegrees(gray, width, height);
-  if (skew !== 0) {
-    const rotated = document.createElement('canvas');
-    rotated.width = width;
-    rotated.height = height;
-    const rctx = rotated.getContext('2d');
-    if (rctx) {
-      rctx.fillStyle = '#fff';
-      rctx.fillRect(0, 0, width, height);
-      rctx.translate(width / 2, height / 2);
-      // estimateSkewDegrees reports the text tilt; correction is inverse.
-      rctx.rotate((-skew * Math.PI) / 180);
-      rctx.drawImage(canvas, -width / 2, -height / 2);
-      return rotated.toDataURL('image/png');
+  try {
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('image-load-failed'));
+      img.src = image;
+    });
+    if (ocrImageDimensionProblem(img.naturalWidth, img.naturalHeight) !== '') {
+      throw new Error('ocr-image-too-large');
     }
+    const { width, height } = ocrCanvasSize(img.naturalWidth, img.naturalHeight);
+    const canvas = document.createElement('canvas');
+    try {
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return image;
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+      const frame = ctx.getImageData(0, 0, width, height);
+      contrastStretch(frame.data);
+      ctx.putImageData(frame, 0, 0);
+      const gray = new Uint8Array(width * height);
+      for (let i = 0, p = 0; i < frame.data.length; i += 4, p += 1) gray[p] = frame.data[i]!;
+      const skew = estimateSkewDegrees(gray, width, height);
+      if (skew !== 0) {
+        const rotated = document.createElement('canvas');
+        try {
+          rotated.width = width;
+          rotated.height = height;
+          const rctx = rotated.getContext('2d');
+          if (rctx) {
+            rctx.fillStyle = '#fff';
+            rctx.fillRect(0, 0, width, height);
+            rctx.translate(width / 2, height / 2);
+            rctx.rotate((-skew * Math.PI) / 180);
+            rctx.drawImage(canvas, -width / 2, -height / 2);
+            return rotated.toDataURL('image/png');
+          }
+        } finally {
+          rotated.width = 0;
+          rotated.height = 0;
+        }
+      }
+      return canvas.toDataURL('image/png');
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    img.onload = null;
+    img.onerror = null;
+    img.src = '';
   }
-  return canvas.toDataURL('image/png');
 }
 
 const asset = (path: string): string =>
@@ -167,6 +258,13 @@ export function recognizeInvoiceImages(
   let worker: TesseractWorker | null = null;
   let cancelled = false;
   const promise = (async (): Promise<EnginePage[]> => {
+    if (images.length > MAX_OCR_PAGES) throw new Error('ocr-too-many-pages');
+    let totalChars = 0;
+    for (const image of images) {
+      if (image.length > MAX_OCR_IMAGE_DATA_CHARS) throw new Error('ocr-image-too-large');
+      totalChars += image.length;
+    }
+    if (totalChars > MAX_OCR_IMAGE_DATA_CHARS * 2) throw new Error('ocr-images-too-large');
     const tesseract = await import('tesseract.js');
     const createWorker = (tesseract as { createWorker: unknown }).createWorker as (
       langs: string[], oem: number, options: object,
@@ -183,6 +281,7 @@ export function recognizeInvoiceImages(
       gzip: true,
       workerBlobURL: false,
       logger: (m: { status: string; progress: number }) => {
+        if (cancelled) return;
         onProgress({
           status: m.status,
           progress: images.length === 0 ? 1
@@ -203,13 +302,25 @@ export function recognizeInvoiceImages(
     const pages: EnginePage[] = [];
     for (page = 0; page < images.length; page += 1) {
       if (cancelled) throw new OcrCancelled();
-      const prepared = await preprocess(images[page]!).catch(() => images[page]!);
+      const prepared = await preprocess(images[page]!).catch((err: unknown) => {
+        if (cancelled) throw new OcrCancelled();
+        if (err instanceof Error && err.message.startsWith('ocr-image')) throw err;
+        return images[page]!;
+      });
       if (cancelled) throw new OcrCancelled();
-      const { data } = await worker.recognize(
-        prepared,
-        {},
-        { text: true, blocks: true },
-      );
+      let data: Awaited<ReturnType<TesseractWorker['recognize']>>['data'];
+      try {
+        ({ data } = await worker.recognize(
+          prepared,
+          {},
+          { text: true, blocks: true },
+        ));
+      } catch (err) {
+        // Terminate-on-cancel rejects recognize; that is a cancel, not a failure.
+        if (cancelled) throw new OcrCancelled();
+        throw err;
+      }
+      if (cancelled) throw new OcrCancelled();
       const lines: EngineLine[] = [];
       for (const block of data.blocks ?? []) {
         for (const paragraph of block.paragraphs) {

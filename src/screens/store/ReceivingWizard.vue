@@ -12,7 +12,7 @@
 // The half-typed invoice is kept as a local draft: closing the wizard to serve
 // a customer must not lose twenty typed lines. It is cleared on save, and only
 // on save.
-import { computed, nextTick, onMounted, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 
 import { listBrands, type BrandEntry } from '../../api/brands';
 import { listCategories, type CategoryEntry } from '../../api/categories';
@@ -59,7 +59,11 @@ import {
 import { extractPdfText } from './pdf-text';
 import { pdfNeedsRendering, renderPdfPages } from './pdf-pages';
 import {
+  MAX_OCR_PAGES,
   OcrCancelled,
+  ocrCanvasSize,
+  ocrFileSelectionProblem,
+  ocrImageDimensionProblem,
   recognizeInvoiceImages,
   type EngineLine,
   type OcrProgress,
@@ -332,7 +336,14 @@ const ocrNoNumber = ref(false);
 const ocrSupplierName = ref('');
 const ocrProgress = ref<OcrProgress | null>(null);
 const ocrEngineLines = ref<EngineLine[]>([]);
+/** Exact text the engine produced; confidence is bound to it (P1). */
+const ocrEngineSourceText = ref<string | null>(null);
 let ocrRun: { cancel: () => void } | null = null;
+
+function invalidateEngineConfidence(): void {
+  ocrEngineLines.value = [];
+  ocrEngineSourceText.value = null;
+}
 
 const OCR_STATUS_AR: Record<string, string> = {
   'loading tesseract core': 'بيجهز محرك القراية',
@@ -345,15 +356,18 @@ const OCR_STATUS_AR: Record<string, string> = {
 async function runOcrEngine(images: string[]): Promise<void> {
   if (images.length === 0) return;
   ocrRun?.cancel();
+  invalidateEngineConfidence();
   const run = recognizeInvoiceImages(images, (progress) => {
-    ocrProgress.value = progress;
+    if (ocrRun === run) ocrProgress.value = progress;
   });
   ocrRun = run;
   ocrProgress.value = { status: 'loading tesseract core', progress: 0, page: 1, pages: images.length };
   try {
     const pages = await run.promise;
+    if (ocrRun !== run) return; // cancelled/superseded: apply nothing
     ocrEngineLines.value = pages.flatMap((page) => page.lines);
     ocrText.value = pages.map((page) => page.text.trim()).filter(Boolean).join('\n\f\n');
+    ocrEngineSourceText.value = ocrText.value;
     readOcrText();
     if (ocrLines.value.length === 0) {
       error.value = 'المحرك ما لقاش سطور واضحة — راجع الصورة أو اكتب السطور يدويًا جنبها.';
@@ -374,39 +388,108 @@ function cancelOcrEngine(): void {
   ocrProgress.value = null;
 }
 
+/** Closing the screen cancels OCR and frees its images/text (P1). */
+function closeWizard(): void {
+  cancelOcrEngine();
+  ocrImages.value = [];
+  ocrEngineLines.value = [];
+  ocrEngineSourceText.value = null;
+  emit('close');
+}
+onBeforeUnmount(() => {
+  cancelOcrEngine();
+  ocrImages.value = [];
+  ocrEngineLines.value = [];
+  ocrEngineSourceText.value = null;
+});
+
+/** Decode one picked image, enforce pixel limits, store a capped copy. */
+async function prepareOcrImage(file: File): Promise<string> {
+  const url = URL.createObjectURL(file);
+  const img = new Image();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      img.onload = () => resolve();
+      img.onerror = () => reject(new Error('image-load-failed'));
+      img.src = url;
+    });
+    const problem = ocrImageDimensionProblem(img.naturalWidth, img.naturalHeight);
+    if (problem !== '') throw new Error(problem);
+    const { width, height } = ocrCanvasSize(img.naturalWidth, img.naturalHeight);
+    const canvas = document.createElement('canvas');
+    try {
+      canvas.width = width;
+      canvas.height = height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) throw new Error('الصورة ما اتجهزتش — جرّب صورة تانية.');
+      ctx.fillStyle = '#fff';
+      ctx.fillRect(0, 0, width, height);
+      ctx.drawImage(img, 0, 0, width, height);
+      return canvas.toDataURL('image/jpeg', 0.92);
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  } finally {
+    img.onload = null;
+    img.onerror = null;
+    img.src = '';
+    URL.revokeObjectURL(url);
+  }
+}
+
 async function onOcrImage(event: Event): Promise<void> {
-  const files = [...((event.target as HTMLInputElement).files ?? [])];
+  const input = event.target as HTMLInputElement;
+  const files = [...(input.files ?? [])];
+  input.value = ''; // same file can be re-picked; FileList freed
+  if (files.length === 0) return;
+  const problem = ocrFileSelectionProblem(files, ocrImages.value.length);
+  if (problem !== '') { error.value = problem; return; }
   const newImages: string[] = [];
   for (const file of files) {
     if (file.type === 'application/pdf' || file.name.toLowerCase().endsWith('.pdf')) {
-      const text = await extractPdfText(file);
+      let text = '';
+      try {
+        text = await extractPdfText(file);
+      } catch {
+        error.value = 'الـPDF كبير أو نصه ضخم — قسّمه أو صوّر صفحاته.';
+        continue;
+      }
       if (text) {
+        // PDF/manual text is a different source: no engine confidence.
+        invalidateEngineConfidence();
         ocrText.value = [ocrText.value, text].filter(Boolean).join('\n\f\n');
         readOcrText();
       }
       if (pdfNeedsRendering(text, ocrLines.value.length)) {
-        // Scanned PDF: render pages and read them with the bundled
-        // engine, same draft and review gates as a photo.
+        const room = MAX_OCR_PAGES - ocrImages.value.length - newImages.length;
+        if (room <= 0) {
+          error.value = `وصلت لأقصى عدد صفحات (${MAX_OCR_PAGES}) — كمّل بالصفحات دي الأول.`;
+          continue;
+        }
         try {
-          const pages = await renderPdfPages(file);
-          newImages.push(...pages);
-          if (pages.length === 0) error.value = 'الـPDF ما اتقراش — جرّب تصوير صفحاته.';
+          const rendered = await renderPdfPages(file, room);
+          newImages.push(...rendered.pages);
+          if (rendered.pages.length === 0) error.value = 'الـPDF ما اتقراش — جرّب تصوير صفحاته.';
+          else if (rendered.truncated) {
+            error.value = `الـPDF فيه ${rendered.totalPages} صفحة — اتقرأ أول ${rendered.pages.length} بس.`;
+          }
         } catch {
-          error.value = 'الـPDF ما اتعرضش — جرّب تصوير صفحاته أو الصق نص القراءة.';
+          error.value = 'الـPDF ما اتعرضش أو كبير زيادة — جرّب تصوير صفحاته أو الصق نص القراءة.';
         }
       }
     } else {
-      const dataUrl = await new Promise<string>((resolve) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result ?? ''));
-        reader.onerror = () => resolve('');
-        reader.readAsDataURL(file);
-      });
-      if (dataUrl) newImages.push(dataUrl);
+      try {
+        newImages.push(await prepareOcrImage(file));
+      } catch (err) {
+        error.value = err instanceof Error && /[\u0600-\u06FF]/.test(err.message)
+          ? err.message
+          : 'الصورة ما اتقرتش — جرّب صورة تانية.';
+      }
     }
   }
   if (newImages.length > 0) {
-    ocrImages.value = [...ocrImages.value, ...newImages];
+    ocrImages.value = [...ocrImages.value, ...newImages].slice(0, MAX_OCR_PAGES);
     void runOcrEngine(ocrImages.value);
   }
 }
@@ -414,7 +497,9 @@ async function onOcrImage(event: Event): Promise<void> {
 function readOcrText(): void {
   const doc = parseInvoiceOcrDocument(ocrText.value);
   const parsed = ocrEngineLines.value.length > 0
-    ? applyEngineConfidence(doc.lines, ocrEngineLines.value)
+    ? applyEngineConfidence(
+      doc.lines, ocrEngineLines.value, ocrEngineSourceText.value, ocrText.value,
+    )
     : doc.lines;
   ocrLines.value = matchOcrLines(
     parsed,
@@ -482,6 +567,7 @@ function acceptOcrLines(): void {
   ocrText.value = '';
   ocrImages.value = [];
   ocrEngineLines.value = [];
+  ocrEngineSourceText.value = null;
   ocrNoNumber.value = false;
   error.value = '';
   toast('سطور الفاتورة الورقية دخلت الفاتورة — راجع الإجمالي قبل الحفظ', 'info');
@@ -733,7 +819,7 @@ onMounted(async () => {
             ? 'بضاعة موجودة أصلًا على الرف، من غير تاجر ولا دفع'
             : 'التاجر، سطور الفاتورة، الإجمالي، والمدفوع والباقي — حفظ واحد'
     "
-    @close="emit('close')"
+    @close="closeWizard"
   >
     <div data-receiving-wizard>
       <!-- الخطوة ١: نوع الاستلام -->
@@ -978,13 +1064,13 @@ onMounted(async () => {
 
         <!-- فاتورة ورقية مصورة: مسودة OCR تتراجع، ما بتتسجلش لوحدها -->
         <div class="wiz-ocr">
-          <button type="button" class="btn soft" data-wiz-ocr-toggle @click="ocrOpen = !ocrOpen">
+          <button type="button" class="btn soft" data-wiz-ocr-toggle @click="ocrOpen = !ocrOpen; if (!ocrOpen) cancelOcrEngine()">
             <Icon name="camera" /> فاتورة ورقية مصورة
           </button>
           <template v-if="ocrOpen">
             <p class="muted">
               صوّر الفاتورة أو اختارها من الصور أو ملف PDF، والبرنامج هيقراها عربي وإنجليزي وأرقام عربي ولاتيني على الجهاز نفسه من غير نت.
-              السطور المميزة القراءة مش متأكدة منها ولازم تراجعها قبل ما تدخل الفاتورة. خط اليد قراءته محاولة بس ودقتها أقل بكتير من المطبوع، فراجع كل سطر خط يد بنفسك.
+              كل سطر لازم تراجعه وتعلّم عليه بنفسك قبل ما يدخل الفاتورة، حتى لو القراءة واثقة. خط اليد قراءته محاولة بس ودقتها أقل بكتير من المطبوع.
             </p>
             <div v-if="ocrProgress" class="wiz-ocr-progress" data-wiz-ocr-progress>
               <span>{{ OCR_STATUS_AR[ocrProgress.status] ?? 'بيقرأ الفاتورة' }}
@@ -1003,7 +1089,7 @@ onMounted(async () => {
               </label>
               <label class="field">
                 <span class="label">نص القراءة</span>
-                <textarea v-model="ocrText" rows="6" data-wiz-ocr-text
+                <textarea v-model="ocrText" rows="6" data-wiz-ocr-text @input="invalidateEngineConfidence"
                   placeholder="جراب Samsung A55 شفاف ١٢ 60&#10;شاحن Anker 25W سريع 8 ٢٤٠٫٥٠"></textarea>
               </label>
             </div>
@@ -1028,7 +1114,7 @@ onMounted(async () => {
                       @input="patchOcrLine(line.key, { quantity: Number(($event.target as HTMLInputElement).value) })" /></td>
                     <td class="ta-n"><input :value="moneyInputValue(line.unitCostMinor)"
                       @input="patchOcrLine(line.key, { unitCostMinor: parseMoney(($event.target as HTMLInputElement).value) ?? line.unitCostMinor })" /></td>
-                    <td>{{ line.confidence < LOW_CONFIDENCE ? 'مش متأكد — راجعها' : 'مقروءة' }}</td>
+                    <td>{{ line.reviewed ? 'اتراجعت' : line.confidence < LOW_CONFIDENCE ? 'مش متأكد — راجعها' : 'مقروءة — علّم بعد المراجعة' }}</td>
                     <td><input type="checkbox" :checked="line.reviewed"
                       @change="patchOcrLine(line.key, { reviewed: ($event.target as HTMLInputElement).checked })" /></td>
                   </tr>
@@ -1235,7 +1321,7 @@ onMounted(async () => {
         امسح المسودة
       </button>
       <span class="sp"></span>
-      <button type="button" class="btn ghost" @click="emit('close')">اقفل</button>
+      <button type="button" class="btn ghost" @click="closeWizard">اقفل</button>
       <button
         v-if="step === 'invoice'"
         type="button"
