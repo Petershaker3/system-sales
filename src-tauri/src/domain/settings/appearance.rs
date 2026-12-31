@@ -72,13 +72,15 @@ pub enum AppearanceKey {
     /// Empty means «show them all»: a button added by a later build appears on
     /// its own, and a shop that never touched the row is not frozen against it.
     PosHiddenButtons,
+    /// How many quick buttons sit beside search (`ui.pos_visible_count`), 0..=7, default 3.
+    PosVisibleCount,
     /// The expense reasons the shop keeps at hand (`ui.expense_reasons`), so a
     /// repeated payment is one tap instead of typing «إيجار المحل» again.
     ExpenseReasons,
 }
 
 impl AppearanceKey {
-    pub const ALL: [AppearanceKey; 39] = [
+    pub const ALL: [AppearanceKey; 40] = [
         AppearanceKey::Look,
         AppearanceKey::Theme,
         AppearanceKey::Accent,
@@ -117,6 +119,7 @@ impl AppearanceKey {
         AppearanceKey::BackupVerify,
         AppearanceKey::NavOrder,
         AppearanceKey::PosHiddenButtons,
+        AppearanceKey::PosVisibleCount,
         AppearanceKey::ExpenseReasons,
     ];
 
@@ -162,6 +165,7 @@ impl AppearanceKey {
             AppearanceKey::BackupVerify => "ui.backup_verify",
             AppearanceKey::NavOrder => "ui.nav_order",
             AppearanceKey::PosHiddenButtons => "ui.pos_hidden_buttons",
+            AppearanceKey::PosVisibleCount => "ui.pos_visible_count",
             AppearanceKey::ExpenseReasons => "ui.expense_reasons",
         }
     }
@@ -216,6 +220,7 @@ impl AppearanceKey {
                 | AppearanceKey::BackupVerify
                 | AppearanceKey::NavOrder
                 | AppearanceKey::PosHiddenButtons
+                | AppearanceKey::PosVisibleCount
                 | AppearanceKey::ExpenseReasons
         )
     }
@@ -703,6 +708,8 @@ pub struct Appearance {
     pub nav_order: String,
     /// `ui.pos_hidden_buttons`: the quick actions the till hides, comma separated.
     pub pos_hidden_buttons: String,
+    /// `ui.pos_visible_count`: buttons beside search, "0"..="7", default "3".
+    pub pos_visible_count: String,
     /// `ui.expense_reasons`: the reasons the shop keeps for one-tap expenses.
     pub expense_reasons: String,
 }
@@ -761,6 +768,7 @@ impl Default for Appearance {
             nav_order: String::new(),
             // Empty: the till shows every quick action this build ships.
             pos_hidden_buttons: DEFAULT_POS_HIDDEN_BUTTONS.to_owned(),
+            pos_visible_count: "3".to_owned(),
             // Empty: the chips come from the shop's own past expenses until the
             // owner keeps a reason on purpose.
             expense_reasons: DEFAULT_EXPENSE_REASONS.to_owned(),
@@ -810,6 +818,16 @@ impl Appearance {
                     }
                 })?;
                 self.pos_hidden_buttons = canonical;
+                return Ok(());
+            }
+            AppearanceKey::PosVisibleCount => {
+                if !matches!(value, "0" | "1" | "2" | "3" | "4" | "5" | "6" | "7") {
+                    return Err(SettingsError::MalformedValue {
+                        key: parsed.as_str().to_owned(),
+                        reason: "visible quick buttons must be between 0 and 7",
+                    });
+                }
+                self.pos_visible_count = value.to_owned();
                 return Ok(());
             }
             AppearanceKey::ExpenseReasons => {
@@ -991,6 +1009,7 @@ impl Appearance {
             | AppearanceKey::BillFee
             | AppearanceKey::NavOrder
             | AppearanceKey::PosHiddenButtons
+            | AppearanceKey::PosVisibleCount
             | AppearanceKey::ExpenseReasons => unreachable!(),
         };
         if !allowed {
@@ -1039,6 +1058,7 @@ impl Appearance {
             | AppearanceKey::BillFee
             | AppearanceKey::NavOrder
             | AppearanceKey::PosHiddenButtons
+            | AppearanceKey::PosVisibleCount
             | AppearanceKey::ExpenseReasons => unreachable!(),
         }
         Ok(())

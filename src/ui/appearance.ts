@@ -266,6 +266,8 @@ export interface Appearance {
    * Empty means «show them all»: a button a later build adds appears on its own.
    */
   posHiddenButtons: string;
+  /** Buttons beside search (`ui.pos_visible_count`), "0".."7", default "3". */
+  posVisibleCount: string;
   /** Expense reasons the shop keeps for one tap (`ui.expense_reasons`). */
   expenseReasons: string;
 }
@@ -309,6 +311,7 @@ export const DEFAULT_APPEARANCE: Readonly<Appearance> = {
   backupVerify: DEFAULT_BACKUP_VERIFY,
   navOrder: '',
   posHiddenButtons: '',
+  posVisibleCount: '3',
   expenseReasons: '',
 };
 
@@ -461,6 +464,7 @@ export function normalizeAppearance(raw: unknown): Appearance {
     ),
     navOrder: normalizeNavOrder(r['navOrder']),
     posHiddenButtons: normalizePosHiddenButtons(r['posHiddenButtons']),
+    posVisibleCount: oneOf(r['posVisibleCount'], ['0','1','2','3','4','5','6','7'] as const, '3'),
     expenseReasons: normalizeExpenseReasons(r['expenseReasons']),
   };
 }
@@ -596,6 +600,7 @@ const KEYS: Record<keyof Appearance, AppearanceKey> = {
   backupVerify: 'ui.backup_verify',
   navOrder: 'ui.nav_order',
   posHiddenButtons: 'ui.pos_hidden_buttons',
+  posVisibleCount: 'ui.pos_visible_count',
   expenseReasons: 'ui.expense_reasons',
 };
 

@@ -52,6 +52,8 @@ export interface AppearanceDto {
   readonly navOrder?: string;
   /** Quick actions the till hides (`ui.pos_hidden_buttons`); empty means none. */
   readonly posHiddenButtons?: string;
+  /** Buttons beside search (`ui.pos_visible_count`), "0".."7", default "3". */
+  readonly posVisibleCount?: string;
   /** Expense reasons kept for one tap (`ui.expense_reasons`). */
   readonly expenseReasons?: string;
 }
@@ -95,6 +97,7 @@ export type AppearanceKey =
   | 'ui.backup_verify'
   | 'ui.nav_order'
   | 'ui.pos_hidden_buttons'
+  | 'ui.pos_visible_count'
   | 'ui.expense_reasons';
 
 export function readAppearance(): Promise<AppearanceDto> {

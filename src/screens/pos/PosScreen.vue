@@ -52,7 +52,7 @@ import PriceModal from './PriceModal.vue';
 import QuickRepairModal from './QuickRepairModal.vue';
 import QtyModal from './QtyModal.vue';
 import ReturnModal from './ReturnModal.vue';
-import { shownPosButtons, type PosQuickAction } from './quick-actions';
+import { parsePosVisibleCount, shownPosButtons, type PosQuickAction } from './quick-actions';
 import { buildIndex, looksLikeCode, search } from './search';
 import { posSnapshot, rememberPosSnapshot } from './pos-cache';
 import { isSellableInPos, posOnHand } from './sellable';
@@ -120,16 +120,11 @@ const searchInput = ref<HTMLInputElement | null>(null);
  * control in Settings (`ui.pos_hidden_buttons` v2 format).
  */
 const shownButtons = computed(() => shownPosButtons(appearance.posHiddenButtons));
-const quickRow = ref<HTMLElement | null>(null);
-const quickRowWidth = ref(0);
-let quickRowObserver: ResizeObserver | null = null;
 const overflowOpen = ref(false);
-/** One inline button needs ~172px with its gap to stay readable (icon-only on phones). */
-const inlineButtonCount = computed(() => {
-  const perButton = typeof window !== 'undefined' && window.innerWidth < 760 ? 92 : 172;
-  const fits = Math.floor((quickRowWidth.value + 8) / perButton);
-  return Math.max(0, Math.min(shownButtons.value.length, fits));
-});
+/** Owner-set count beside search (Settings, default 3); the rest go to ⋮. */
+const inlineButtonCount = computed(() =>
+  Math.min(shownButtons.value.length, parsePosVisibleCount(appearance.posVisibleCount))
+);
 const inlineButtons = computed(() => shownButtons.value.slice(0, inlineButtonCount.value));
 const overflowButtons = computed(() => shownButtons.value.slice(inlineButtonCount.value));
 
@@ -1196,12 +1191,6 @@ async function addProductToShortages(p: PosProduct): Promise<void> {
 
 onMounted(async () => {
   window.addEventListener('keydown', onKey);
-  if (quickRow.value && typeof ResizeObserver !== 'undefined') {
-    quickRowObserver = new ResizeObserver((entries) => {
-      quickRowWidth.value = entries[0]?.contentRect.width ?? 0;
-    });
-    quickRowObserver.observe(quickRow.value);
-  }
   adoptPendingTradeIn();
   await load();
   try {
@@ -1234,8 +1223,6 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey);
-  quickRowObserver?.disconnect();
-  quickRowObserver = null;
   // رصيد الاستبدال بيتولد في «الهواتف» قبل الفاتورة. لو الكاشير ساب البيع قبل ما
   // يخلّص، السلة بتتمسح — والرصيد ما ينفعش يروح معاها، لأن الجهاز بقى في المخزن
   // والفلوس خرجت من الدرج. فبيرجع يستنى على أول فاتورة جاية.
@@ -1362,7 +1349,7 @@ const KEYS: readonly [string, string][] = [
         inside a label changes the caret geometry of an RTL input, and a barcode
         box that reverses what is typed is worse than no camera at all.
       -->
-      <div ref="quickRow" class="quick-row" data-pos-quick-row>
+      <div class="quick-row" data-pos-quick-row>
         <template v-for="action in inlineButtons" :key="action.id">
           <CameraScanButton
             v-if="action.id === 'camera'"
