@@ -1573,6 +1573,9 @@ onBeforeUnmount(() => {
           {{ money(monthRep.T.profitMinor) }} ·
           {{ num(monthRep.T.invoices) }} فاتورة<template v-if="monthNetRecorded"> · حسب المسجل</template><template v-if="baseState === 'ready' && !monthSalesCostsComplete"> — تكلفة ناقصة</template>
         </div>
+        <div v-if="monthNet" class="rts-sub" data-reports-month-net-equation>
+          بضاعة {{ money(monthNet.goodsProfitMinor) }} + صيانة {{ money(monthNet.hardwareProfitMinor) }} + سوفت وير {{ money(monthNet.softwareProfitMinor) }} + محافظ {{ money(monthNet.walletFeesMinor) }} − مصاريف {{ money(monthNet.expensesMinor) }} = {{ money(monthNet.netMinor) }}
+        </div>
       </div>
       <div class="rts-items">
         <div

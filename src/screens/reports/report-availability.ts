@@ -54,6 +54,11 @@ export interface RepairProfitBucket {
 
 export interface PeriodNetProfit {
   readonly netMinor: number;
+  readonly goodsProfitMinor: number;
+  readonly hardwareProfitMinor: number;
+  readonly softwareProfitMinor: number;
+  readonly walletFeesMinor: number;
+  readonly expensesMinor: number;
   /** True when a repair bucket fell back to its recorded profit. */
   readonly recorded: boolean;
 }
@@ -91,6 +96,11 @@ export function periodNetProfit(input: {
   if (netMinor === null) return null;
   return {
     netMinor,
+    goodsProfitMinor: input.goodsProfitMinor as number,
+    hardwareProfitMinor: hardware as number,
+    softwareProfitMinor: software as number,
+    walletFeesMinor: input.walletFeesMinor as number,
+    expensesMinor: input.expensesMinor,
     recorded:
       input.goodsCostsComplete === false ||
       (input.hardware?.netProfitMinor == null && input.hardware?.recordedProfitMinor != null) ||

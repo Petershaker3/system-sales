@@ -213,20 +213,20 @@ test('month net falls back to recorded repair profit and says so', async () => {
     ...base,
     hardware: { netProfitMinor: 20_000, recordedProfitMinor: 19_000 },
     software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
-  }), { netMinor: 97_000, recorded: false });
+  }), { netMinor: 97_000, goodsProfitMinor: 100_000, hardwareProfitMinor: 20_000, softwareProfitMinor: 5_000, walletFeesMinor: 2_000, expensesMinor: 30_000, recorded: false });
   // Pending parts keep the hardware net open: recorded profit stands in,
   // labelled, instead of the whole month net disappearing.
   assert.deepEqual(periodNetProfit({
     ...base,
     hardware: { netProfitMinor: null, recordedProfitMinor: 18_000 },
     software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
-  }), { netMinor: 95_000, recorded: true });
+  }), { netMinor: 95_000, goodsProfitMinor: 100_000, hardwareProfitMinor: 18_000, softwareProfitMinor: 5_000, walletFeesMinor: 2_000, expensesMinor: 30_000, recorded: true });
   // A real recorded zero is a value, not a gap.
   assert.deepEqual(periodNetProfit({
     ...base,
     hardware: { netProfitMinor: null, recordedProfitMinor: 0 },
     software: { netProfitMinor: null, recordedProfitMinor: 0 },
-  }), { netMinor: 72_000, recorded: true });
+  }), { netMinor: 72_000, goodsProfitMinor: 100_000, hardwareProfitMinor: 0, softwareProfitMinor: 0, walletFeesMinor: 2_000, expensesMinor: 30_000, recorded: true });
   // Neither final nor recorded: unavailable, never zero-filled.
   assert.equal(periodNetProfit({
     ...base,
@@ -239,7 +239,7 @@ test('month net falls back to recorded repair profit and says so', async () => {
     goodsProfitMinor: 3_852_100, walletFeesMinor: 45_000, expensesMinor: 620_000,
     hardware: { netProfitMinor: null, recordedProfitMinor: 210_000 },
     software: { netProfitMinor: null, recordedProfitMinor: 95_000 },
-  }), { netMinor: 3_582_100, recorded: true });
+  }), { netMinor: 3_582_100, goodsProfitMinor: 3_852_100, hardwareProfitMinor: 210_000, softwareProfitMinor: 95_000, walletFeesMinor: 45_000, expensesMinor: 620_000, recorded: true });
   assert.equal(periodNetProfit({
     ...base, expensesMinor: null,
     hardware: { netProfitMinor: 1 }, software: { netProfitMinor: 1 },
@@ -251,11 +251,25 @@ test('month net falls back to recorded repair profit and says so', async () => {
     ...base, goodsCostsComplete: false,
     hardware: { netProfitMinor: 20_000, recordedProfitMinor: 20_000 },
     software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
-  }), { netMinor: 97_000, recorded: true });
+  }), { netMinor: 97_000, goodsProfitMinor: 100_000, hardwareProfitMinor: 20_000, softwareProfitMinor: 5_000, walletFeesMinor: 2_000, expensesMinor: 30_000, recorded: true });
   // Incomplete costs plus an open repair bucket: one recorded net.
   assert.deepEqual(periodNetProfit({
     ...base, goodsCostsComplete: false,
     hardware: { netProfitMinor: null, recordedProfitMinor: 18_000 },
     software: { netProfitMinor: 5_000, recordedProfitMinor: 5_000 },
-  }), { netMinor: 95_000, recorded: true });
+  }), { netMinor: 95_000, goodsProfitMinor: 100_000, hardwareProfitMinor: 18_000, softwareProfitMinor: 5_000, walletFeesMinor: 2_000, expensesMinor: 30_000, recorded: true });
+});
+
+
+test('masked month aggregates reconcile only with other profit sections', async () => {
+  const { periodNetProfit } = await import('./report-availability.ts');
+  const result = periodNetProfit({
+    goodsProfitMinor: 3_902_507,
+    hardware: { netProfitMinor: 1_000_000 },
+    software: { netProfitMinor: 500_000 },
+    walletFeesMinor: 304_100,
+    expensesMinor: 3_060_300,
+  });
+  assert.equal(result?.netMinor, 2_646_307);
+  assert.equal((result?.hardwareProfitMinor ?? 0) + (result?.softwareProfitMinor ?? 0) + (result?.walletFeesMinor ?? 0), 1_804_100);
 });
