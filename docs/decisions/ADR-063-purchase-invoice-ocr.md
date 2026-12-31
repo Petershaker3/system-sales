@@ -88,3 +88,32 @@ only on this path, ~330KB + worker chunk) renders up to 10 pages to
 images beside the draft for owner review and the OCR engine phase.
 Text-layer PDFs still parse directly; a garbled text layer that parses
 to zero lines also falls through to rendering.
+
+## No fixed merchant format (owner, 2026-12-31)
+Different merchants use different layouts, so the parser is generic:
+a header row is detected by Arabic/English column synonyms
+(صنف/بيان/item/description, كمية/عدد/qty/units, سعر/ثمن/price/rate,
+قيمة/مبلغ/إجمالي/amount/total, خصم/discount, ضريبة/vat) in any column
+order, RTL or LTR — the header order is the map. Separators may be
+pipes, tabs, semicolons or wide spaces; decimals comma or dot, US or
+European thousands, currency words/symbols stripped. Per-line
+discount/tax (amount or %) enter the qty×price=value check; footer
+subtotal/discount/tax/grand-total lines are captured in the header,
+never as stock lines. Without a header, line heuristics apply and
+messy/handwritten-style lines stay low-confidence gated. All safety
+gates are layout-independent: owner review, duplicate supplier
+invoice, DB confirmation before «اتسجل في المخزن». Six synthetic
+merchant layouts are fixtures; the one trained supplier table remains
+supported as a special case.
+
+Review hardening (ChatGPT, 2026-12-31): no line is auto-reviewed
+without a verifying qty×price=total equation — a missing total column
+or value blocks for owner review in every layout, plain lines included.
+A repeated page is detected by its whole row sequence and dropped even
+without serial numbers, while legitimate repeated lines inside one
+page are kept. Unknown extra header columns map by the known columns'
+positions but gate every row; structural doubt (unknown/duplicate
+columns, merged/missing cells, الكمية×عبوة≠إجمالي) caps confidence
+after the value check so an agreeing total cannot wash it away. The
+generic path verifies الكمية×عبوة=إجمالي and derives per-piece cost
+when the price is per pack.
