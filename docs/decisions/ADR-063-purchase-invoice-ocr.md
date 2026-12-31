@@ -117,3 +117,32 @@ columns, merged/missing cells, الكمية×عبوة≠إجمالي) caps confi
 after the value check so an agreeing total cannot wash it away. The
 generic path verifies الكمية×عبوة=إجمالي and derives per-piece cost
 when the price is per pack.
+
+## Bundled Tesseract engine (2026-12-31)
+`tesseract.js` 6.0.1 (Apache-2.0) with LSTM-only WASM core (SIMD +
+fallback) and `ara`/`eng` best_int traineddata are emitted into
+`dist/ocr/` by a Vite plugin with fixed names; worker/core/lang paths
+point there, `cacheMethod: 'none'`, so recognition is fully offline
+after install and no CDN is contacted (verified in headless Chromium:
+zero external requests). Lazy: the engine chunk and assets load only
+when the owner picks a photo/gallery/PDF page. Bundle impact:
+~12.2MB added to dist (core 3.8+3.8, ara 1.6, eng 2.9, worker 0.1);
+startup/POS chunks unchanged. Native Tesseract was rejected: separate
+Android/Windows builds and signing for no accuracy gain over the same
+engine in WASM. CSP gains `worker-src 'self' blob:` and
+`'wasm-unsafe-eval'` for the local worker/WASM only.
+Preprocessing: grayscale contrast stretch, upscale to ~1800px,
+projection-profile deskew (-6..6°). PSM 6 + preserved interword
+spaces + 300dpi. Progress with cancel (worker terminate); failure
+falls back to manual paste beside the photo. Engine per-line
+confidence folds into parser confidence (`applyEngineConfidence`):
+the weaker of equation check and engine reading wins, reviewed is
+recomputed, so weak readings block for owner review unchanged.
+Measured on a synthetic Arabic+English invoice image (headless
+Chromium, local assets): overall confidence 92, Arabic item words and
+quantities read, but English model codes inside Arabic lines read as
+zeros and adjacent price/value columns merged — the parser produced
+no auto-accepted lines and the owner edits beside the photo. Real
+supplier-photo and handwriting accuracy remain unproven on Peter's
+device; every safety gate (owner review, duplicate supplier invoice,
+DB confirmation) is unchanged.

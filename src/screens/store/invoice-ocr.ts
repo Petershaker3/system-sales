@@ -148,7 +148,7 @@ export function parseInvoiceOcrText(text: string): OcrLine[] {
       quantity,
       unitCostMinor,
       confidence,
-      reviewed: confidence >= LOW_CONFIDENCE,
+      reviewed: false,
       matchedProductId: null,
     });
   }
@@ -183,6 +183,46 @@ export function matchOcrLines(
 }
 
 /** Why these OCR lines may not join the invoice yet, or ''. */
+/**
+ * Fold the OCR engine's per-line confidence into parsed lines: a line is
+ * only as trustworthy as the weaker of (parser equation check, engine
+ * reading). Engine lines match parsed raws by normalized containment;
+ * unmatched parsed lines take the page's weakest engine line, never a
+ * free pass. Reviewed is recomputed, so a weak engine reading blocks
+ * for owner review exactly like a disagreeing total.
+ */
+export function applyEngineConfidence(
+  lines: readonly OcrLine[],
+  engineLines: readonly { text: string; confidence: number }[],
+  sourceText?: string | null,
+  currentText?: string,
+): OcrLine[] {
+  // Engine confidence is bound to the exact text the engine produced.
+  // Any edit (or manual/PDF text) is a different source and must never
+  // inherit it; the parser's own heuristic is all that remains.
+  if (sourceText !== undefined && sourceText !== currentText) {
+    return lines.map((line) => ({ ...line, reviewed: false }));
+  }
+  if (engineLines.length === 0) {
+    return lines.map((line) => ({ ...line, confidence: Math.min(line.confidence, 0.5), reviewed: false }));
+  }
+  const norm = (s: string): string =>
+    normalizeOcrDigits(s).replace(/\s+/g, ' ').trim().toLocaleLowerCase('ar');
+  const weakest = Math.min(...engineLines.map((l) => l.confidence));
+  return lines.map((line) => {
+    const raw = norm(line.raw);
+    const hits = engineLines.filter((engine) => {
+      const text = norm(engine.text);
+      return text !== '' && (raw.includes(text) || text.includes(raw));
+    });
+    const engineConfidence = hits.length > 0
+      ? Math.min(...hits.map((h) => h.confidence))
+      : weakest;
+    const confidence = Math.min(line.confidence, engineConfidence);
+    return { ...line, confidence, reviewed: false };
+  });
+}
+
 export function ocrReviewProblem(lines: readonly OcrLine[]): string {
   if (lines.length === 0) return 'مفيش سطور مقروءة من الفاتورة.';
   // Any unreviewed line blocks, not only low-confidence ones: an owner
@@ -190,7 +230,7 @@ export function ocrReviewProblem(lines: readonly OcrLine[]): string {
   // must be re-approved before it can reach stock.
   const low = lines.filter((l) => !l.reviewed);
   if (low.length > 0) {
-    return `راجع السطور المميزة الأول (${low.length}) — القراءة مش متأكدة منها.`;
+    return `راجع كل سطر وعلّم عليه بنفسك الأول (${low.length} لسه) — مفيش سطر بيعدي لوحده.`;
   }
   for (const line of lines) {
     if (line.name.trim() === '' || line.quantity < 1 || line.unitCostMinor < 0) {
@@ -500,7 +540,7 @@ function genericRowLine(
     quantity: qty,
     unitCostMinor: priceMinor,
     confidence,
-    reviewed: confidence >= LOW_CONFIDENCE,
+    reviewed: false,
     matchedProductId: null,
     rowIndex: cellInt(get('index')),
     unit: get('unit') === '' ? null : get('unit'),
@@ -696,7 +736,7 @@ function partsToLine(parts: TableRowParts, raw: string, seq: number): OcrLine | 
     quantity: totalQty,
     unitCostMinor,
     confidence,
-    reviewed: confidence >= LOW_CONFIDENCE,
+    reviewed: false,
     matchedProductId: null,
     rowIndex: parts.rowIndex,
     unit: parts.unit,

@@ -28,7 +28,7 @@ test('parses Arabic and English lines, Arabic-Indic digits normalized', () => {
 test('a disagreeing line total is low confidence and blocks until reviewed', () => {
   const lines = parseInvoiceOcrText('جراب 10 45 999');
   assert.equal(lines[0]!.confidence < 0.75, true);
-  assert.match(ocrReviewProblem(lines), /راجع السطور/);
+  assert.match(ocrReviewProblem(lines), /راجع كل سطر/);
   assert.equal(ocrReviewProblem([{ ...lines[0]!, reviewed: true }]), '');
 });
 
@@ -58,11 +58,11 @@ test('mixed invoice: Arabic names, English models, both digit sets together', ()
       ['كابل iPhone USB-C مضفر', 15, 9500],
     ],
   );
-  // Lines with a verifying total pass; the last has no total, so
-  // qty×price is unverified and it stays gated for owner review (P0).
-  assert.equal(lines.slice(0, 3).every((l) => l.confidence >= 0.75 && l.reviewed), true);
+  // High confidence is not approval: every OCR line starts unreviewed
+  // and only the owner's explicit tick lets it through (Peter safety).
+  assert.equal(lines.slice(0, 3).every((l) => l.confidence >= 0.75 && !l.reviewed), true);
   assert.equal(lines[3]!.reviewed, false);
-  assert.match(ocrReviewProblem(lines), /راجع السطور/);
+  assert.match(ocrReviewProblem(lines), /راجع كل سطر/);
 });
 
 test('garbage and totals produce no lines', () => {
@@ -78,7 +78,7 @@ test('catalog match never raises confidence or reviews a low-confidence line', (
   assert.equal(matched[0]!.matchedProductId, 'p2');
   assert.equal(matched[0]!.confidence, parsed[0]!.confidence);
   assert.equal(matched[0]!.reviewed, false);
-  assert.match(ocrReviewProblem(matched), /راجع السطور/);
+  assert.match(ocrReviewProblem(matched), /راجع كل سطر/);
 });
 
 test('editing a reviewed OCR line resets reviewed until owner reviews again', () => {
@@ -87,7 +87,7 @@ test('editing a reviewed OCR line resets reviewed until owner reviews again', ()
   assert.equal(ocrReviewProblem(reviewed), '');
   const edited = patchOcrLine(reviewed, lines[0]!.key, { quantity: 11 });
   assert.equal(edited[0]!.reviewed, false);
-  assert.match(ocrReviewProblem(edited), /راجع السطور/);
+  assert.match(ocrReviewProblem(edited), /راجع كل سطر/);
   const editedWithReviewed = patchOcrLine(reviewed, lines[0]!.key, { unitCostMinor: 4600, reviewed: true });
   assert.equal(editedWithReviewed[0]!.reviewed, false);
 });
@@ -133,7 +133,7 @@ test('supplier RTL table: header, Arabic-Indic decimals, model codes, wrapped na
   // qty×price=value validates; wrapped name stays unreviewed for the owner.
   assert.equal(doc.lines[0]!.confidence >= 0.75, true);
   assert.equal(doc.lines[2]!.reviewed, false);
-  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+  assert.match(ocrReviewProblem(doc.lines), /راجع كل سطر/);
   // parseInvoiceOcrText dispatches to the table parser too.
   assert.equal(parseInvoiceOcrText(TABLE_PAGE_1).length, 3);
 });
@@ -234,7 +234,7 @@ test('layout 4 no header, handwritten-style messy lines stay gated, footer captu
   assert.equal(doc.lines[0]!.reviewed, false);
   assert.equal(doc.lines[1]!.reviewed, false);
   assert.equal(doc.lines[2]!.reviewed, false);
-  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+  assert.match(ocrReviewProblem(doc.lines), /راجع كل سطر/);
   assert.equal(doc.header.discountMinor, 5000);
   assert.equal(doc.header.taxMinor, 1400);
   assert.equal(doc.header.grandTotalMinor, 190000);
@@ -274,7 +274,7 @@ test('generic layout without a total column: never auto-reviewed', () => {
   ].join('\n'));
   assert.equal(doc.lines.length, 2);
   assert.equal(doc.lines.every((l) => !l.reviewed && l.confidence < 0.75), true);
-  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+  assert.match(ocrReviewProblem(doc.lines), /راجع كل سطر/);
   const reviewed = doc.lines.map((l) => ({ ...l, reviewed: true }));
   assert.equal(ocrReviewProblem(reviewed), '');
 });
@@ -314,7 +314,7 @@ test('unknown extra columns: known columns map, but every row is gated', () => {
   );
   // Total agrees, yet the unknown columns keep it unreviewed (P1).
   assert.equal(doc.lines[0]!.reviewed, false);
-  assert.match(ocrReviewProblem(doc.lines), /راجع السطور/);
+  assert.match(ocrReviewProblem(doc.lines), /راجع كل سطر/);
 });
 
 test('generic pack equation: qty×pack must equal total qty', () => {
@@ -323,25 +323,26 @@ test('generic pack equation: qty×pack must equal total qty', () => {
     header, 'شاحن حائط | 4 | 5 | 20 | 90 | 1800',
   ].join('\n'));
   assert.equal(good.lines[0]!.quantity, 20);
-  assert.equal(good.lines[0]!.reviewed, true);
+  assert.equal(good.lines[0]!.reviewed, false); // owner tick still required
   const bad = parseInvoiceOcrDocument([
     header, 'شاحن حائط | 4 | 5 | 18 | 90 | 1620', // 4×5≠18 though 18×90=1620
   ].join('\n'));
   assert.equal(bad.lines[0]!.reviewed, false);
-  assert.match(ocrReviewProblem(bad.lines), /راجع السطور/);
+  assert.match(ocrReviewProblem(bad.lines), /راجع كل سطر/);
   // Price per pack: 4 packs × 450 = 1800, per-piece cost derived.
   const perPack = parseInvoiceOcrDocument([
     header, 'شاحن حائط | 4 | 5 | 20 | 450 | 1800',
   ].join('\n'));
   assert.equal(perPack.lines[0]!.quantity, 20);
   assert.equal(perPack.lines[0]!.unitCostMinor, 9000);
-  assert.equal(perPack.lines[0]!.reviewed, true);
+  assert.equal(perPack.lines[0]!.reviewed, false);
 });
 
 test('editing a high-confidence line blocks until owner reviews again', () => {
-  const lines = parseInvoiceOcrText('جراب 10 45 450');
-  assert.equal(lines[0]!.reviewed, true);
+  const parsed = parseInvoiceOcrText('جراب 10 45 450');
+  assert.equal(parsed[0]!.reviewed, false); // never auto-reviewed
+  const lines = patchOcrLine(parsed, parsed[0]!.key, { reviewed: true });
   const edited = patchOcrLine(lines, lines[0]!.key, { quantity: 11 });
   assert.equal(edited[0]!.reviewed, false);
-  assert.match(ocrReviewProblem(edited), /راجع السطور/);
+  assert.match(ocrReviewProblem(edited), /راجع كل سطر/);
 });

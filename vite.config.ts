@@ -1,6 +1,51 @@
 /// <reference types="vite/client" />
-import { defineConfig } from 'vite';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { defineConfig, type Plugin } from 'vite';
 import vue from '@vitejs/plugin-vue';
+
+// Bundled Tesseract OCR assets (ADR-063): worker, LSTM WASM core (SIMD +
+// fallback) and ara/eng traineddata ship inside dist/ocr/ with fixed names
+// so the engine runs fully offline in the Tauri WebView — no CDN, ever.
+// Lazy: nothing here loads until the owner opens paper-invoice OCR.
+const OCR_ASSETS: Record<string, string> = {
+  'ocr/worker.min.js': 'node_modules/tesseract.js/dist/worker.min.js',
+  'ocr/core/tesseract-core-lstm.wasm.js':
+    'node_modules/tesseract.js-core/tesseract-core-lstm.wasm.js',
+  'ocr/core/tesseract-core-simd-lstm.wasm.js':
+    'node_modules/tesseract.js-core/tesseract-core-simd-lstm.wasm.js',
+  'ocr/lang/ara.traineddata.gz':
+    'node_modules/@tesseract.js-data/ara/4.0.0_best_int/ara.traineddata.gz',
+  'ocr/lang/eng.traineddata.gz':
+    'node_modules/@tesseract.js-data/eng/4.0.0_best_int/eng.traineddata.gz',
+};
+
+function ocrAssetsPlugin(): Plugin {
+  return {
+    name: 'bundled-ocr-assets',
+    generateBundle() {
+      for (const [fileName, source] of Object.entries(OCR_ASSETS)) {
+        this.emitFile({
+          type: 'asset',
+          fileName,
+          source: readFileSync(resolve(process.cwd(), source)),
+        });
+      }
+    },
+    configureServer(server) {
+      server.middlewares.use((req, res, next) => {
+        const path = (req.url ?? '').split('?')[0]!.replace(/^\//, '');
+        const source = OCR_ASSETS[path];
+        if (!source) return next();
+        res.setHeader(
+          'Content-Type',
+          path.endsWith('.js') ? 'text/javascript' : 'application/gzip',
+        );
+        res.end(readFileSync(resolve(process.cwd(), source)));
+      });
+    },
+  };
+}
 
 // Tauri drives the dev server and loads the built assets from disk.
 //
@@ -43,7 +88,7 @@ const isDebug = process.env['TAURI_ENV_DEBUG'] !== undefined;
 export default defineConfig(({ mode }) => {
   const demo = mode === 'demo';
   return {
-  plugins: [vue()],
+  plugins: [vue(), ocrAssetsPlugin()],
 
   ...(demo ? { define: { 'import.meta.env.VITE_DEMO': JSON.stringify('1') } } : {}),
 
