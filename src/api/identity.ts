@@ -26,6 +26,7 @@ export type Assurance = 'normal' | 'reauthenticated';
  */
 export type ApprovalOperationKind =
   | 'sale_discount'
+  | 'seller_zero_cost_service'
   | 'sale_cancel'
   | 'sale_return'
   | 'sale_exchange'

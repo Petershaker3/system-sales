@@ -697,3 +697,108 @@ export function reprice(state: CartState, catalogue: readonly SellableProduct[])
   state.selected = Math.min(state.selected, current(state).lines.length - 1);
   return dropped;
 }
+
+/**
+ * Net total of quick part/service lines sold at zero cost (absent cost is
+ * zero). A seller may sell these only with the owner's approval — phone
+ * biometric or PIN — bound to exactly this amount (Peter, 2026-12-31);
+ * Rust enforces it, this only names the amount the prompt binds to.
+ */
+export function zeroCostServiceTotalMinor(lines: readonly CartLine[]): number {
+  return lines
+    .filter((line) => line.oneOff === true && (line.unitCostMinor ?? 0) === 0)
+    .reduce(
+      (sum, line) => sum + line.unitPriceMinor * line.quantity - (line.discountMinor ?? 0),
+      0
+    );
+}
+
+export function hasZeroCostService(lines: readonly CartLine[]): boolean {
+  return lines.some((line) => line.oneOff === true && (line.unitCostMinor ?? 0) === 0);
+}
+
+/**
+ * The one approval descriptor a sale may need. Seller + zero-cost service
+ * binds to the service total; an over-limit discount riding the same
+ * invoice is bound in the target (`sale_discount:<minor>`) so the single
+ * owner approval covers both amounts exactly, mirroring Rust. A manager
+ * keeps the plain discount descriptor, unchanged.
+ */
+export function saleApproval(
+  lines: readonly CartLine[],
+  totalDiscountMinor: number,
+  discountNeedsApproval: boolean,
+  isManager: boolean
+): {
+  label: string;
+  operation:
+    | { kind: 'seller_zero_cost_service'; amountMinor: number; target?: string }
+    | { kind: 'sale_discount'; amountMinor: number };
+} {
+  if (!isManager && hasZeroCostService(lines)) {
+    return {
+      label:
+        discountNeedsApproval
+          ? 'موافقة المالك على خدمة بتكلفة صفر وخصم الفاتورة'
+          : 'موافقة المالك على خدمة سريعة بتكلفة صفر',
+      operation: {
+        kind: 'seller_zero_cost_service',
+        amountMinor: zeroCostServiceTotalMinor(lines),
+        ...(discountNeedsApproval
+          ? { target: `sale_discount:${totalDiscountMinor}` }
+          : {}),
+      },
+    };
+  }
+  return {
+    label: 'موافقة المالك على خصم الفاتورة',
+    operation: { kind: 'sale_discount', amountMinor: totalDiscountMinor },
+  };
+}
+
+/**
+ * The exchange approval descriptor, mirroring Rust exactly. An ordinary
+ * exchange binds only the original invoice. When the replacement carries a
+ * zero-cost quick service (`zeroCostServiceTotalMinor` non-null, zero
+ * included) and/or an over-limit discount, both amounts bind into the one
+ * approval: amount = the zero-cost total when present, otherwise the
+ * discount; target = original id plus `|seller_zero_cost_service:<minor>`
+ * and/or `|sale_discount:<minor>`.
+ */
+export function exchangeApproval(
+  originalSaleId: string,
+  zeroCostServiceTotalMinor: number | null,
+  totalDiscountMinor: number,
+  discountNeedsApproval: boolean
+): {
+  label: string;
+  operation: { kind: 'sale_exchange'; target: string; amountMinor?: number };
+} {
+  if (zeroCostServiceTotalMinor === null && !discountNeedsApproval) {
+    return {
+      label: 'موافقة المالك على استبدال الفاتورة',
+      operation: { kind: 'sale_exchange', target: originalSaleId },
+    };
+  }
+  let target = originalSaleId;
+  if (zeroCostServiceTotalMinor !== null) {
+    target += `|seller_zero_cost_service:${zeroCostServiceTotalMinor}`;
+  }
+  if (discountNeedsApproval) {
+    target += `|sale_discount:${totalDiscountMinor}`;
+  }
+  const label =
+    zeroCostServiceTotalMinor !== null && discountNeedsApproval
+      ? 'موافقة المالك على الاستبدال وخدمة بتكلفة صفر وخصم الفاتورة'
+      : zeroCostServiceTotalMinor !== null
+        ? 'موافقة المالك على الاستبدال وخدمة سريعة بتكلفة صفر'
+        : 'موافقة المالك على الاستبدال وخصم الفاتورة';
+  return {
+    label,
+    operation: {
+      kind: 'sale_exchange',
+      target,
+      amountMinor: zeroCostServiceTotalMinor ?? totalDiscountMinor,
+    },
+  };
+}

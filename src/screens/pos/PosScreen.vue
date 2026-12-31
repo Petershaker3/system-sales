@@ -26,6 +26,7 @@ import type { SaleExchangeOutcome, SaleLine, SaleOutcome, SaleReturnOutcome } fr
 import { addShortage } from '../../api/shortages';
 import { consumeCompanionScans } from '../../api/companion';
 import { withOwnerApproval } from '../../shell/approval';
+import { openMode } from '../../shell/open-mode';
 import { appearance, discountLimitPctNum, enabledPayMethods } from '../../ui/appearance';
 import { hiddenCount, LIST_PAGE, windowOf } from '../../ui/list-window';
 import { countWord, kindsWord, money, monthsTxt, num, pcsWord } from '../../ui/format';
@@ -51,12 +52,13 @@ import PriceModal from './PriceModal.vue';
 import QuickRepairModal from './QuickRepairModal.vue';
 import QtyModal from './QtyModal.vue';
 import ReturnModal from './ReturnModal.vue';
-import { isQuickActionShown, type PosQuickAction } from './quick-actions';
+import { shownPosButtons, type PosQuickAction } from './quick-actions';
 import { buildIndex, looksLikeCode, search } from './search';
 import { posSnapshot, rememberPosSnapshot } from './pos-cache';
 import { isSellableInPos, posOnHand } from './sellable';
 import { holdPendingTradeIn, takePendingTradeIn, tradeInByInvoiceId as sharedTradeInByInvoiceId } from './pendingTradeIn';
 import ServicesModal from './ServicesModal.vue';
+import QuickExpenseModal from './QuickExpenseModal.vue';
 import { exactCashPayments } from './payments';
 import VariantPickerModal from './VariantPickerModal.vue';
 import { collapseFamilies, familyPriceSummary, type PosTileEntry } from './variants';
@@ -85,7 +87,7 @@ const query = ref('');
 const highlighted = ref(0);
 const chip = ref<string>('top');
 const modal = ref<
-  null | 'pay' | 'qty' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns' | 'part-service'
+  null | 'pay' | 'qty' | 'discount' | 'surcharge' | 'warranty' | 'services' | 'returns' | 'part-service' | 'quick-expense'
 >(null);
 /** «إضافة صيانة / سوفت وير» من غير ما يسيب الفاتورة (2026-11-02). */
 const quickRepair = ref(false);
@@ -111,17 +113,52 @@ const linePriceTarget = ref<{ product: PosProduct; lineIndex: number } | null>(n
 const searchInput = ref<HTMLInputElement | null>(null);
 
 /**
- * The till's quick actions beside the search box — camera, «إضافة صيانة / سوفت
- * وير», «فحص IMEI» — minus the ones the owner hid in Settings
- * (`ui.pos_hidden_buttons`, 2026-11-05). One list, one row: hiding one draws the
- * rest, and a value that names a button this build does not have hides nothing.
+ * The till's quick actions (Peter, 2026-12-31): the search box is large, the
+ * first buttons in the owner's Settings order sit beside it, and the
+ * remaining ones live in the vertical three-dots menu at the far left of
+ * the screen (the last grid column in RTL). Reorder/show/hide is full
+ * control in Settings (`ui.pos_hidden_buttons` v2 format).
  */
-const showQuickAction = (id: PosQuickAction): boolean =>
-  isQuickActionShown(appearance.posHiddenButtons, id);
+const shownButtons = computed(() => shownPosButtons(appearance.posHiddenButtons));
+const quickRow = ref<HTMLElement | null>(null);
+const quickRowWidth = ref(0);
+let quickRowObserver: ResizeObserver | null = null;
+const overflowOpen = ref(false);
+/** One inline button needs ~172px with its gap to stay readable (icon-only on phones). */
+const inlineButtonCount = computed(() => {
+  const perButton = typeof window !== 'undefined' && window.innerWidth < 760 ? 92 : 172;
+  const fits = Math.floor((quickRowWidth.value + 8) / perButton);
+  return Math.max(0, Math.min(shownButtons.value.length, fits));
+});
+const inlineButtons = computed(() => shownButtons.value.slice(0, inlineButtonCount.value));
+const overflowButtons = computed(() => shownButtons.value.slice(inlineButtonCount.value));
+
+function runQuickAction(id: PosQuickAction): void {
+  overflowOpen.value = false;
+  if (id === 'repair') quickRepair.value = true;
+  else if (id === 'part') modal.value = 'part-service';
+  else if (id === 'imei') showImeiCheck.value = true;
+  else if (id === 'services') modal.value = 'services';
+  else if (id === 'expense') modal.value = 'quick-expense';
+  else if (id === 'correction') modal.value = 'returns';
+}
+function quickButtonData(id: PosQuickAction): Record<string, string> {
+  return {
+    camera: { 'data-pos-scan': '' },
+    repair: { 'data-pos-quick-repair': '' },
+    part: { 'data-pos-part-service': '' },
+    imei: { 'data-pos-check-imei': '' },
+    services: { 'data-open-services': '' },
+    expense: { 'data-open-quick-expense': '' },
+    correction: { 'data-open-correction': '' },
+  }[id];
+}
 
 const linesBox = ref<HTMLElement | null>(null);
 
 const isOwner = computed(() => props.session.role === 'manager');
+/** Manager account, not the open-shop row: zero-cost service approval gate. */
+const isManagerAccount = computed(() => isOwner.value && !openMode.value.active);
 
 // --- the catalogue ---------------------------------------------------------
 
@@ -906,6 +943,12 @@ async function payExactCash(): Promise<void> {
   try {
     const netTotal = totals.value.totalMinor;
     const saleTimestamp = new Date();
+    const approval = cart.saleApproval(
+      invoice.value.lines,
+      discSummary.value.totalDiscountMinor,
+      discountNeedsOwnerBadge.value,
+      isManagerAccount.value
+    );
     const approvalOutcome = await withOwnerApproval(
       () =>
         salesApi.recordSale(
@@ -927,8 +970,8 @@ async function payExactCash(): Promise<void> {
           discSummary.value.invoiceDiscountMinor,
           discSummary.value.surchargeMinor
         ),
-      'موافقة المالك على خصم الفاتورة',
-      { kind: 'sale_discount', amountMinor: discSummary.value.totalDiscountMinor }
+      approval.label,
+      approval.operation
     );
     if (approvalOutcome.status === 'cancelled') return;
     await onPaid(approvalOutcome.value);
@@ -1033,7 +1076,7 @@ function onKey(event: KeyboardEvent): void {
   if (key === 'F2') return openQty();
   if (key === 'F3') return openDiscount();
   if (key === 'F4') return openCustomerPicker();
-  if (key === 'F6' && showQuickAction('repair')) { quickRepair.value = true; return; }
+  if (key === 'F6') { quickRepair.value = true; return; }
   if (key === 'F7') { modal.value = 'part-service'; return; }
   if (key === 'F8') return hold();
   if (key === 'F9') {
@@ -1153,6 +1196,12 @@ async function addProductToShortages(p: PosProduct): Promise<void> {
 
 onMounted(async () => {
   window.addEventListener('keydown', onKey);
+  if (quickRow.value && typeof ResizeObserver !== 'undefined') {
+    quickRowObserver = new ResizeObserver((entries) => {
+      quickRowWidth.value = entries[0]?.contentRect.width ?? 0;
+    });
+    quickRowObserver.observe(quickRow.value);
+  }
   adoptPendingTradeIn();
   await load();
   try {
@@ -1185,6 +1234,8 @@ onMounted(async () => {
 });
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey);
+  quickRowObserver?.disconnect();
+  quickRowObserver = null;
   // رصيد الاستبدال بيتولد في «الهواتف» قبل الفاتورة. لو الكاشير ساب البيع قبل ما
   // يخلّص، السلة بتتمسح — والرصيد ما ينفعش يروح معاها، لأن الجهاز بقى في المخزن
   // والفلوس خرجت من الدرج. فبيرجع يستنى على أول فاتورة جاية.
@@ -1302,78 +1353,82 @@ const KEYS: readonly [string, string][] = [
         </div>
       </div>
       <!--
-        One row of equal buttons beside the search box (owner, 2026-11-05): the
-        camera, «إضافة صيانة / سوفت وير», «فحص IMEI», «خدمات» and «تصحيح فاتورة». They answer the same kind of question — something to read, start
-        or undo while the invoice is open — so they share one height, one weight
-        and one icon language, and the camera and the IMEI check share one icon.
+        Large search box first (Peter, 2026-12-31): the first buttons in the
+        owner's Settings order sit beside it at one height/weight, and the
+        remaining ones live in the vertical three-dots menu at the far left.
+        Every button can be reordered and shown/hidden in Settings.
 
         The camera sits beside the box rather than inside its <label>: a control
         inside a label changes the caret geometry of an RTL input, and a barcode
         box that reverses what is typed is worse than no camera at all.
-
-        The first three can be hidden in Settings → الأصناف والبيع
-        (`ui.pos_hidden_buttons`); «خدمات» and «تصحيح فاتورة» are doors of the
-        invoice itself and stay.
       -->
-      <div class="quick-row" data-pos-quick-row>
-        <CameraScanButton
-          v-if="showQuickAction('camera')"
-          label="كاميرا"
-          icon="scan-barcode"
-          variant="soft"
-          class="quick-btn"
-          data-pos-scan
-          @scan="onScan"
+      <div ref="quickRow" class="quick-row" data-pos-quick-row>
+        <template v-for="action in inlineButtons" :key="action.id">
+          <CameraScanButton
+            v-if="action.id === 'camera'"
+            label="كاميرا"
+            icon="scan-barcode"
+            variant="soft"
+            class="quick-btn"
+            v-bind="quickButtonData(action.id)"
+            @scan="onScan"
+          />
+          <button
+            v-else
+            type="button"
+            class="btn sm soft quick-btn"
+            v-bind="quickButtonData(action.id)"
+            :title="action.hint"
+            @click="runQuickAction(action.id)"
+          >
+            <Icon :name="action.icon" /><span>{{ action.label }}</span>
+            <kbd v-if="action.shortcut">{{ action.shortcut }}</kbd>
+          </button>
+        </template>
+      </div>
+      <!-- Remaining buttons: vertical three dots at the far left (last RTL column). -->
+      <div v-if="overflowButtons.length > 0" class="quick-overflow">
+        <button
+          type="button"
+          class="btn sm soft quick-overflow-btn"
+          data-pos-overflow
+          title="باقي زراير شاشة البيع"
+          aria-label="باقي زراير شاشة البيع"
+          :aria-expanded="overflowOpen"
+          @click="overflowOpen = !overflowOpen"
+        >
+          <Icon name="ellipsis-vertical" />
+        </button>
+        <div v-if="overflowOpen" class="quick-overflow-menu" data-pos-overflow-menu>
+          <template v-for="action in overflowButtons" :key="action.id">
+            <CameraScanButton
+              v-if="action.id === 'camera'"
+              label="كاميرا"
+              icon="scan-barcode"
+              variant="plain"
+              class="quick-menu-item"
+              v-bind="quickButtonData(action.id)"
+              @scan="(reading) => { overflowOpen = false; onScan(reading); }"
+            />
+            <button
+              v-else
+              type="button"
+              class="quick-menu-item"
+              v-bind="quickButtonData(action.id)"
+              @click="runQuickAction(action.id)"
+            >
+              <Icon :name="action.icon" /><span>{{ action.label }}</span>
+              <kbd v-if="action.shortcut">{{ action.shortcut }}</kbd>
+            </button>
+          </template>
+        </div>
+        <button
+          v-if="overflowOpen"
+          type="button"
+          class="quick-overflow-backdrop"
+          aria-label="اقفل القائمة"
+          @click="overflowOpen = false"
         />
-        <button
-          v-if="showQuickAction('repair')"
-          type="button"
-          class="btn sm soft quick-btn"
-          data-pos-quick-repair
-          title="سجّل جهاز صيانة أو سوفت وير من غير ما تسيب الفاتورة"
-          @click="quickRepair = true"
-        >
-          <Icon name="wrench" /><span>إضافة صيانة / سوفت وير</span><kbd>F6</kbd>
-        </button>
-        <button
-          type="button"
-          class="btn sm soft quick-btn"
-          data-pos-part-service
-          title="ضيف قطعة من المخزون أو قطعة/خدمة سريعة للفاتورة"
-          @click="modal = 'part-service'"
-        >
-          <Icon name="package-plus" /><span>إضافة قطعة / خدمة</span><kbd>F7</kbd>
-        </button>
-        <button
-          v-if="showQuickAction('imei')"
-          type="button"
-          class="btn sm soft quick-btn"
-          data-pos-check-imei
-          title="افحص رقم جهاز قبل ما تشتريه أو تبيعه"
-          @click="showImeiCheck = true"
-        >
-          <Icon name="scan-barcode" /><span>فحص IMEI</span>
-        </button>
-        <!-- «خدمات» و«صيانة وسوفت وير» مكانهم هنا (طلب صاحب المحل، ٢٠٢٦-١١-٠٥):
-             الجهاز بيتصلح وهو واقف على الكاشير، فالتذكرة بتتكتب والفاتورة مفتوحة. -->
-        <button
-          type="button"
-          class="btn sm soft quick-btn"
-          data-open-services
-          @click="modal = 'services'"
-        >
-          <Icon name="smartphone" /><span>خدمات</span><kbd>F9</kbd>
-        </button>
-        <!-- «تصحيح فاتورة» بابه الأساسي «المبيعات» (على الفاتورة نفسها)، لكن
-             الاستبدال بيتم مع السلة اللي في إيد الكاشير، فالباب نفسه مفتوح هنا كمان. -->
-        <button
-          type="button"
-          class="btn sm soft quick-btn"
-          data-open-correction
-          @click="modal = 'returns'"
-        >
-          <Icon name="undo-2" /><span>تصحيح فاتورة</span><kbd>F10</kbd>
-        </button>
       </div>
     </div>
 
@@ -1792,6 +1847,7 @@ const KEYS: readonly [string, string][] = [
       :surcharge-minor="discSummary.surchargeMinor"
       :gross-subtotal-minor="discSummary.grossSubtotalMinor"
       :seller-name="props.session.displayName"
+      :is-manager="isManagerAccount"
       :trade-in-credit-minor="activeTradeIn?.creditMinor ?? 0"
       :trade-in-label="activeTradeIn?.productName ?? null"
       :stock-on-hand="stockOnHandMap"
@@ -1816,6 +1872,7 @@ const KEYS: readonly [string, string][] = [
       :invoice="invoice"
       :selected-line-index="state.selected"
       :initial-scope="discountInitialScope"
+      :defer-approval="!isManagerAccount && cart.hasZeroCostService(invoice.lines)"
       @close="closeModal"
       @apply-line="onApplyLineDiscount"
       @apply-invoice="onApplyInvoiceDiscount"
@@ -1853,11 +1910,20 @@ const KEYS: readonly [string, string][] = [
       @close="closeModal"
       @recorded="emit('shift-changed')"
     />
+    <QuickExpenseModal
+      v-if="modal === 'quick-expense'"
+      :is-manager="isManagerAccount"
+      @close="closeModal"
+      @recorded="emit('shift-changed')"
+    />
     <ReturnModal
       v-if="modal === 'returns'"
       :cart-lines="cartSaleLines"
       :cart-invoice-discount-minor="discSummary.invoiceDiscountMinor"
       :cart-total-minor="totals.totalMinor"
+      :cart-zero-cost-service-total-minor="cart.hasZeroCostService(invoice.lines) ? cart.zeroCostServiceTotalMinor(invoice.lines) : null"
+      :cart-total-discount-minor="discSummary.totalDiscountMinor"
+      :cart-discount-needs-approval="discountNeedsOwnerBadge"
       :cart-customer-id="selectedCustomer?.id ?? null"
       :is-owner="isOwner"
       @close="closeModal"

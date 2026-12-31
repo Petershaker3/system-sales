@@ -374,6 +374,7 @@ pub fn pairing_proof(code: &str, name: &str, model: &str, timestamp_ms: i64, non
 pub fn approval_description(kind: &str) -> Option<&'static str> {
     Some(match kind {
         approval_kind::SALE_DISCOUNT => "خصم على فاتورة بيع",
+        approval_kind::SELLER_ZERO_COST_SERVICE => "خدمة سريعة بتكلفة صفر من البائع",
         approval_kind::SALE_CANCEL => "إلغاء فاتورة بيع",
         approval_kind::SALE_RETURN => "مرتجع من فاتورة بيع",
         approval_kind::SALE_EXCHANGE => "استبدال في فاتورة بيع",

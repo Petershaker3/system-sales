@@ -115,9 +115,13 @@
 
 /* الشريط سطر واحد في كل عرض: اللي يضيق يختفي من الأقل أهمية الأول
    (وسم التجربة، الساعة، اسم المحل، دور الشخص) قبل ما أي عنصر يطلع برّه. */
-@media (max-width: 1400px) {
+@media (max-width: 1520px) {
   .topbar .fresh-tag { display: none; }
   .topbar .shop { max-width: 8rem; }
+}
+@media (max-width: 1400px) {
+  .topbar [data-topbar-receipt-status] { display: none; }
+  .topbar .status[title="الساعة"] { display: none; }
 }
 @media (max-width: 1240px) {
   .topbar .status[title="الساعة"] { display: none; }

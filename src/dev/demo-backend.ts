@@ -672,6 +672,7 @@ interface DemoBiometricRequest {
 let demoBiometricRequest: DemoBiometricRequest | null = null;
 const DEMO_APPROVAL_DESCRIPTIONS: Record<string, string> = {
   sale_discount: 'خصم على فاتورة بيع',
+  seller_zero_cost_service: 'خدمة سريعة بتكلفة صفر من البائع',
   sale_cancel: 'إلغاء فاتورة بيع',
   sale_return: 'مرتجع من فاتورة بيع',
   sale_exchange: 'استبدال في فاتورة بيع',
@@ -3181,6 +3182,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (lines.length === 0) fail('SALE_EMPTY');
     let grossSubtotal = 0;
     let linesNetSubtotal = 0;
+    let zeroCostServiceTotal = 0;
+    let hasZeroCostService = false;
     for (const line of lines) {
       const x = findProduct(line.productId);
       if (x.status !== 'active') fail('SALE_PRODUCT_ARCHIVED');
@@ -3223,6 +3226,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
       }
       grossSubtotal += lineGross;
       linesNetSubtotal += lineGross - lineDisc;
+      if (x.disposition === 'one_off' && (typeof typedCost === 'number' ? typedCost : 0) === 0) {
+        hasZeroCostService = true;
+        zeroCostServiceTotal += lineGross - lineDisc;
+      }
     }
     // A price typed for one sale is a price change in everything but name, so it takes
     // the same authority that may change a model's price (`ADR-013`) — and it writes
@@ -3249,7 +3256,21 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (typeof confirmed === 'number' && confirmed !== total) fail('SALE_PRICE_CHANGED');
 
     const limitPct = Number(appearance.discountLimitPct ?? '5');
-    if (totalDiscount > 0 && totalDiscount * 100 > grossSubtotal * limitPct) {
+    const discountNeedsApproval =
+      totalDiscount > 0 &&
+      (grossSubtotal <= 0 || totalDiscount * 100 > grossSubtotal * limitPct);
+    // Seller zero-cost quick service: owner approval only (Peter 2026-12-31),
+    // bound to the zero-cost total; an over-limit discount on the same
+    // invoice binds in the target. Manager unchanged.
+    if (hasZeroCostService && !(claimed && current?.role === 'manager')) {
+      spendOwnerApproval(
+        op(
+          'seller_zero_cost_service',
+          discountNeedsApproval ? `sale_discount:${totalDiscount}` : null,
+          zeroCostServiceTotal
+        )
+      );
+    } else if (discountNeedsApproval) {
       spendOwnerApproval(op('sale_discount', null, totalDiscount));
     }
 
@@ -3758,6 +3779,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
         lineNo: l.lineNo,
         productId: l.productId,
         productName: l.productName,
+        disposition: products.find((x) => x.id === l.productId)?.disposition ?? 'quantity',
         quantity: l.quantity,
         alreadyReturnedQty,
         remainingQty,
@@ -4205,7 +4227,53 @@ const handlers: Record<string, (args: Args) => unknown> = {
         (s) => s.id === str(args, 'originalSaleId').trim() && s.kind === 'sale'
       ) ?? fail('SALE_NOT_FOUND');
     requireInvoiceOwnership(user, orig);
-    spendOwnerApproval(op('sale_exchange', orig.id));
+    // Mirror Rust: the exchange approval binds a zero-cost quick service
+    // and/or an over-limit discount in the replacement, not just the
+    // original invoice.
+    const gateLines = (Array.isArray(args?.['newLines'])
+      ? (args['newLines'] as {
+          productId: string;
+          quantity: number;
+          discountMinor?: number | null;
+          unitPriceMinor?: number | null;
+          unitCostMinor?: number | null;
+        }[])
+      : []);
+    let gateGross = 0;
+    let gateNet = 0;
+    let zeroCostTotal = 0;
+    let hasZeroCost = false;
+    for (const line of gateLines) {
+      const x = findProduct(line.productId);
+      const price =
+        typeof line.unitPriceMinor === 'number' ? line.unitPriceMinor : (x.salePriceMinor ?? 0);
+      const grossLine = price * line.quantity;
+      const lineTotal = grossLine - (typeof line.discountMinor === 'number' ? line.discountMinor : 0);
+      gateGross += grossLine;
+      gateNet += lineTotal;
+      if (x.disposition === 'one_off' && (typeof line.unitCostMinor === 'number' ? line.unitCostMinor : 0) === 0) {
+        hasZeroCost = true;
+        zeroCostTotal += lineTotal;
+      }
+    }
+    const gateInvoiceDisc =
+      typeof args?.['newInvoiceDiscountMinor'] === 'number'
+        ? (args['newInvoiceDiscountMinor'] as number)
+        : 0;
+    const gateDiscount = gateGross - (gateNet - gateInvoiceDisc);
+    const gateLimitPct = Number(appearance.discountLimitPct ?? '5');
+    const gateDiscountNeeds =
+      gateDiscount > 0 && (gateGross <= 0 || gateDiscount * 100 > gateGross * gateLimitPct);
+    if (hasZeroCost || gateDiscountNeeds) {
+      let target = orig.id;
+      if (hasZeroCost) target += `|seller_zero_cost_service:${zeroCostTotal}`;
+      if (gateDiscountNeeds) target += `|sale_discount:${gateDiscount}`;
+      spendOwnerApproval(
+        op('sale_exchange', target, hasZeroCost ? zeroCostTotal : gateDiscount)
+      );
+    } else {
+      spendOwnerApproval(op('sale_exchange', orig.id));
+    }
     // The one approval covers the exchange whole: its inner return and any
     // discount on the new sale ride inside it, like Rust's single gate.
     approvalBypassDepth += 1;

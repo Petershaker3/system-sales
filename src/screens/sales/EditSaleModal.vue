@@ -25,7 +25,8 @@ import {
   type SaleHistoryEntry,
   type SaleLine,
 } from '../../api/sales';
-import { appearance, type PayMethodId } from '../../ui/appearance';
+import { appearance, discountLimitPctNum, type PayMethodId } from '../../ui/appearance';
+import { discountExceedsSellerLimit, exchangeApproval } from '../pos/cart';
 import { enabledPayMethods, PAY_METHODS } from '../pos/payments';
 import { money, moneyInputValue, moneyUnitWord, num, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
@@ -47,6 +48,7 @@ interface EditRow {
   key: number;
   productId: string;
   name: string;
+  disposition: string;
   quantity: number;
   unitPriceText: string;
   imei: string | null;
@@ -120,6 +122,7 @@ onMounted(async () => {
         key: keySeq++,
         productId: line.productId,
         name: line.productName,
+        disposition: line.disposition,
         quantity: line.remainingQty,
         unitPriceText: moneyInputValue(line.unitSellingPriceMinor),
         imei: line.imei,
@@ -213,6 +216,7 @@ function addProduct(product: PosProduct): void {
       key: keySeq++,
       productId: product.id,
       name: product.name,
+      disposition: product.disposition,
       quantity: 1,
       unitPriceText: moneyInputValue(product.salePriceMinor),
       imei: null,
@@ -318,6 +322,23 @@ async function save(): Promise<void> {
               reference: method.value === props.sale.payments[0]?.method ? originalReference : null,
             },
           ];
+    // The corrected invoice is an exchange replacement: a quick service on
+    // it goes out at zero cost (no cost is sent), and an over-limit discount
+    // rides the same invoice — both bind into the one approval, as Rust
+    // recomputes them.
+    const zeroRows = rows.value.filter((row) => row.disposition === 'one_off');
+    const exchangeGate = exchangeApproval(
+      props.sale.saleId,
+      zeroRows.length > 0
+        ? zeroRows.reduce((sum, row) => sum + rowGross(row), 0)
+        : null,
+      discountMinor.value,
+      discountExceedsSellerLimit(
+        grossMinor.value,
+        discountMinor.value,
+        discountLimitPctNum(appearance.discountLimitPct)
+      )
+    );
     const approval = await withOwnerApproval(
       () =>
         recordSaleExchange(
@@ -331,8 +352,8 @@ async function save(): Promise<void> {
           props.sale.customerId,
           surchargeMinor.value
         ),
-      `تعديل فاتورة ${props.sale.reference}`,
-      { kind: 'sale_exchange', target: props.sale.saleId }
+      `تعديل فاتورة ${props.sale.reference} — ${exchangeGate.label}`,
+      exchangeGate.operation
     );
     if (approval.status === 'cancelled') return;
     toast(

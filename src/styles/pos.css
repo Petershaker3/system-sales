@@ -5,13 +5,42 @@
 .pos-wrap { display: grid; grid-template-rows: auto minmax(0, 1fr) auto; height: 100%; }
 .pos { display: grid; grid-template-columns: minmax(0, 1fr) 440px; min-height: 0; }
 .catalog { display: flex; flex-direction: column; min-height: 0; min-width: 0; padding: 12px 16px 0; gap: 12px; }
-/* شريط البحث بعرض الشاشة كلها فوق العمودين: البحث أول حاجة العين بتقع عليها،
-   ومساحته بتفرق في القراءة أكتر من مساحة كروت الأصناف اللي تحته. */
+/* شريط البحث بعرض الشاشة كلها فوق العمودين، وخانة البحث كبيرة (طلب بيتر
+   2026-12-31): أول زراير في ترتيب الإعدادات جنبها، والباقي في قائمة الثلاث
+   نقط العمودية أقصى الشمال (آخر عمود في RTL). */
 .search-row {
-  display: grid; grid-template-columns: minmax(180px, 320px) minmax(0, 1fr);
+  display: grid; grid-template-columns: minmax(420px, 1.5fr) minmax(0, 1fr);
   gap: 10px; align-items: stretch; flex: none;
   padding: 12px 16px 11px; background: var(--surface); border-bottom: 1px solid var(--border);
 }
+.search-row:has(.quick-overflow) {
+  grid-template-columns: minmax(420px, 1.5fr) minmax(0, 1fr) auto;
+}
+.quick-overflow { position: relative; display: flex; }
+.search-row .quick-overflow-btn {
+  width: 52px; height: 60px; padding: 0; border-radius: var(--r-m);
+  display: grid; place-items: center;
+}
+.quick-overflow-btn svg.i { width: 24px; height: 24px; }
+.quick-overflow-backdrop {
+  position: fixed; inset: 0; z-index: 29; border: 0; background: transparent; cursor: default;
+}
+.quick-overflow-menu {
+  position: absolute; top: calc(100% + 6px); left: 0; z-index: 30;
+  min-width: 240px; padding: 6px; display: grid; gap: 2px;
+  background: var(--surface); border: 1px solid var(--border);
+  border-radius: var(--r-m); box-shadow: var(--shadow);
+}
+.quick-menu-item {
+  display: flex; align-items: center; gap: 10px; width: 100%; min-height: 46px;
+  padding: 0 12px; border: 0; border-radius: var(--r-s); background: transparent;
+  color: var(--text); font: inherit; font-weight: 600; text-align: start; cursor: pointer;
+}
+.quick-menu-item:hover { background: var(--accent-weak); }
+.quick-menu-item span { flex: 1; white-space: nowrap; }
+.quick-menu-item svg.i { width: 20px; height: 20px; flex: none; }
+.quick-overflow-menu .camera-scan { display: flex; }
+.quick-overflow-menu .camera-scan > .btn { flex: 1; justify-content: flex-start; }
 .search { position: relative; flex: 1; min-width: 0; }
 .search-box {
   display: flex; align-items: center; gap: 12px; height: 60px; padding: 0 16px; border: 1.5px solid var(--border-strong);

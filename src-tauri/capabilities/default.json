@@ -10,6 +10,11 @@
     "dialog:allow-open",
     "dialog:allow-save",
     "biometric-approval:default",
-    "wallet-sms:default"
+    "wallet-sms:default",
+    "core:window:allow-minimize",
+    "core:window:allow-toggle-maximize",
+    "core:window:allow-close",
+    "core:window:allow-is-maximized",
+    "core:window:allow-start-dragging"
   ]
 }

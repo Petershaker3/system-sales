@@ -234,6 +234,7 @@ export interface ReturnableSaleLine {
   readonly lineNo: number;
   readonly productId: string;
   readonly productName: string;
+  readonly disposition: string;
   readonly quantity: number;
   readonly alreadyReturnedQty: number;
   readonly remainingQty: number;

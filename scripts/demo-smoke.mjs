@@ -3689,6 +3689,7 @@ const drawerBefore = await text('[data-expenses-drawer]');
 const outsideBefore = await text('[data-expenses-outside]');
 await fill('[data-expenses-category]', 'إيجار');
 await fill('[data-expenses-amount]', '1500');
+await page.click('[data-expenses-note-toggle]');
 await fill('[data-expenses-note]', 'إيجار شهر أكتوبر');
 await page.click('[data-expenses-paid-from="outside"]');
 await sleep(150);

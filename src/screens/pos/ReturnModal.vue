@@ -27,6 +27,7 @@ import {
   type SaleReturnOutcome,
 } from '../../api/sales';
 import { withOwnerApproval } from '../../shell/approval';
+import { exchangeApproval } from './cart';
 import { fmtDate, fmtTime, money, num } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
@@ -53,6 +54,10 @@ const props = withDefaults(
     cartLines?: readonly SaleLine[];
     cartInvoiceDiscountMinor?: number;
     cartTotalMinor?: number;
+    /** Net total of zero-cost quick-service lines in the cart; null = none. */
+    cartZeroCostServiceTotalMinor?: number | null;
+    cartTotalDiscountMinor?: number;
+    cartDiscountNeedsApproval?: boolean;
     cartCustomerId?: string | null;
     isOwner?: boolean;
   }>(),
@@ -61,6 +66,9 @@ const props = withDefaults(
     cartLines: () => [],
     cartInvoiceDiscountMinor: 0,
     cartTotalMinor: 0,
+    cartZeroCostServiceTotalMinor: null,
+    cartTotalDiscountMinor: 0,
+    cartDiscountNeedsApproval: false,
     cartCustomerId: null,
     isOwner: false,
   }
@@ -478,6 +486,12 @@ async function submitExchange(): Promise<void> {
   // and the chosen wallet named on it too — not dropped.
   const newPayments: SalePaymentInput[] = [...exchangeMovements.value.newPayments];
 
+  const exchangeGate = exchangeApproval(
+    info.saleId,
+    props.cartZeroCostServiceTotalMinor,
+    props.cartTotalDiscountMinor,
+    props.cartDiscountNeedsApproval
+  );
   busy.value = true;
   try {
     const approval = await withOwnerApproval(
@@ -492,8 +506,8 @@ async function submitExchange(): Promise<void> {
           newPayments,
           props.cartCustomerId ?? info.customerId
         ),
-      `موافقة المالك على استبدال فاتورة ${info.reference}`,
-      { kind: 'sale_exchange', target: info.saleId }
+      `${exchangeGate.label} — فاتورة ${info.reference}`,
+      exchangeGate.operation
     );
     if (approval.status === 'cancelled') return;
     const outcome = approval.value;

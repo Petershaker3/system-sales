@@ -11,6 +11,7 @@ import type { SaleOutcome } from '../../api/sales';
 import { withOwnerApproval } from '../../shell/approval';
 import {
   appearance,
+  discountLimitPctNum,
   enabledPayMethods,
   INSTALLMENT_PROVIDERS,
   isPayMethodEnabled,
@@ -26,6 +27,8 @@ import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
 import {
   changeDue,
+  discountExceedsSellerLimit,
+  saleApproval,
   linesWithInvalidProductId,
   stockShortfallText,
   stockShortfalls,
@@ -66,6 +69,8 @@ const props = defineProps<{
   surchargeMinor?: number;
   grossSubtotalMinor?: number;
   sellerName?: string;
+  /** Manager account: zero-cost service needs no owner approval. */
+  isManager?: boolean;
   tradeInCreditMinor?: number;
   tradeInLabel?: string | null;
   /**
@@ -557,6 +562,22 @@ async function pay(): Promise<void> {
     }
 
     const saleTimestamp = new Date();
+    const totalDiscountMinor =
+      props.lines.reduce((sum, line) => sum + (line.discountMinor ?? 0), 0) +
+      (props.invoiceDiscountMinor ?? 0);
+    const grossSubtotalMinor =
+      props.grossSubtotalMinor ??
+      props.lines.reduce((sum, line) => sum + line.unitPriceMinor * line.quantity, 0);
+    const approval = saleApproval(
+      props.lines,
+      totalDiscountMinor,
+      discountExceedsSellerLimit(
+        grossSubtotalMinor,
+        totalDiscountMinor,
+        discountLimitPctNum(appearance.discountLimitPct)
+      ),
+      props.isManager === true
+    );
     const approvalOutcome = await withOwnerApproval(
       () =>
         salesApi.recordSale(
@@ -581,13 +602,8 @@ async function pay(): Promise<void> {
           props.invoiceDiscountMinor ?? 0,
           props.surchargeMinor ?? 0
         ),
-      'موافقة المالك على خصم الفاتورة',
-      {
-        kind: 'sale_discount',
-        amountMinor:
-          props.lines.reduce((sum, line) => sum + (line.discountMinor ?? 0), 0) +
-          (props.invoiceDiscountMinor ?? 0),
-      }
+      approval.label,
+      approval.operation
     );
     if (approvalOutcome.status === 'cancelled') {
       return;

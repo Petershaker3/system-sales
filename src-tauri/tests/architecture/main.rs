@@ -4292,14 +4292,15 @@ fn the_till_buttons_and_the_expense_reasons_are_one_setting_on_both_halves() {
                 .contains(r#"AppearanceKey::ExpenseReasons => "ui.expense_reasons""#),
         "both keys keep their own name in the enum"
     );
-    // Hiding is what is stored, so a button a later build adds is shown by default.
+    // Order + visibility is what is stored (`v2:`), so a button a later
+    // build adds is appended shown by default, never silently missing.
     assert!(
-        QUICK_ACTIONS_TS.contains("export function isQuickActionShown")
-            && QUICK_ACTIONS_TS.contains("cannot be hidden on it"),
-        "the till reads the hidden list and states what an unknown id means"
+        QUICK_ACTIONS_TS.contains("export function shownPosButtons")
+            && QUICK_ACTIONS_TS.contains("appended shown, never silently"),
+        "the till reads the stored order and states what a new button means"
     );
     assert!(
-        POS_SCREEN_VUE.contains("isQuickActionShown(appearance.posHiddenButtons"),
+        POS_SCREEN_VUE.contains("shownPosButtons(appearance.posHiddenButtons)"),
         "the till's row must be drawn from the stored list, not from a local flag"
     );
     assert!(

@@ -1,8 +1,9 @@
 //! «إضافة قطعة / خدمة» (F7): a quick part/service (`one_off`) sells from the
 //! till with no stock balance, an optional manager-typed cost snapshot on the
 //! line, and returns/cancels that reverse money and cost without ever
-//! restocking. A seller may create and sell one at zero cost; naming a cost
-//! is the manager's authority, because cost is profit's other half.
+//! restocking. A seller may create one, and sell it at zero cost only with
+//! the owner's approval (phone biometric or PIN, bound to the amount);
+//! naming a cost is the manager's authority, because cost is profit's other half.
 
 use std::sync::Arc;
 
@@ -215,17 +216,50 @@ async fn quick_service_sells_with_typed_cost_and_returns_without_restocking() {
 }
 
 #[tokio::test]
-async fn seller_sells_a_service_at_zero_cost_but_cannot_name_a_cost() {
+async fn seller_zero_cost_service_needs_owner_approval_and_cannot_name_a_cost() {
     let shop = shop().await;
     login(&shop, shop.seller).await;
 
     // Creating the quick service itself is till work (Sell), not cataloguing.
     let service = quick(&shop, "نقل بيانات", 10_000).await;
+    // Zero cost without the owner's approval: refused, nothing recorded.
+    // Absent cost is zero cost too — no bypass by omitting it.
+    for costs in [&[Some(0)][..], &[None][..]] {
+        let refused = sell(&shop, &[line(&service, 1)], costs)
+            .await
+            .expect_err("seller zero-cost service without owner approval");
+        assert!(matches!(
+            refused,
+            SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+        ));
+    }
+    // Approval bound to a different amount does not spend.
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SELLER_ZERO_COST_SERVICE).with_amount(9_999))
+        .await
+        .expect("owner approves a different amount");
+    let refused = sell(&shop, &[line(&service, 1)], &[Some(0)])
+        .await
+        .expect_err("approval for another amount must not spend");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+    ));
+    // The exact amount: sells, cost zero, approval spent once.
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SELLER_ZERO_COST_SERVICE).with_amount(10_000))
+        .await
+        .expect("owner approves zero-cost service");
     let outcome = sell(&shop, &[line(&service, 1)], &[Some(0)])
         .await
-        .expect("seller sells at zero cost");
+        .expect("seller sells at zero cost with owner approval");
     assert_eq!(outcome.total_minor, 10_000);
     assert_eq!(outcome.cost_total_minor, 0);
+    let refused = sell(&shop, &[line(&service, 1)], &[Some(0)])
+        .await
+        .expect_err("the spent approval does not sell a second service");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+    ));
 
     let refused = sell(&shop, &[line(&service, 1)], &[Some(4_000)])
         .await
@@ -238,6 +272,11 @@ async fn seller_sells_a_service_at_zero_cost_but_cannot_name_a_cost() {
     // A typed cost on a stocked line is refused whoever types it: that cost
     // is what the shelf held, not a number from the counter.
     login(&shop, shop.manager).await;
+    // Manager at zero cost: unchanged, no approval needed.
+    let manager_outcome = sell(&shop, &[line(&service, 1)], &[Some(0)])
+        .await
+        .expect("manager sells at zero cost without approval");
+    assert_eq!(manager_outcome.cost_total_minor, 0);
     let ctx = CatalogContext::new(shop.pool.clone(), shop.tokens.clone());
     let manager_session = session::resolve(&shop.pool, shop.tokens.as_ref())
         .await
@@ -353,6 +392,187 @@ async fn cancelling_and_exchanging_a_service_never_touch_stock() {
         .await,
         0
     );
+}
+
+/// Exchange replacement carrying a zero-cost quick service and an
+/// over-limit discount: the one exchange approval binds the original
+/// invoice, the zero-cost total and the discount exactly (ChatGPT review,
+/// 2026-12-31). A plain exchange approval — or one naming another
+/// discount — must not spend, and a refused attempt records nothing.
+#[tokio::test]
+async fn exchange_zero_cost_service_and_discount_bind_the_approval() {
+    let shop = shop().await;
+    login(&shop, shop.manager).await;
+    let ctx = CatalogContext::new(shop.pool.clone(), shop.tokens.clone());
+    let manager_session = session::resolve(&shop.pool, shop.tokens.as_ref())
+        .await
+        .expect("manager session");
+    let cable = catalog::create(
+        &ctx,
+        &manager_session,
+        NewProduct {
+            name: "وصلة استبدال".to_string(),
+            disposition: Disposition::Quantity,
+            barcode: None,
+            sale_price_minor: Some(20_000),
+            category: None,
+        },
+    )
+    .await
+    .expect("create cable");
+    let cable_id = cable.id.as_str().to_string();
+    inventory::receive(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &cable_id,
+        2,
+        12_000,
+        Sensitivity::Routine,
+        None,
+    )
+    .await
+    .expect("receive cables");
+    let service = quick(&shop, "نقل بيانات استبدال", 10_000).await;
+
+    login(&shop, shop.seller).await;
+    let original = sell(&shop, &[line(&cable_id, 1)], &[None])
+        .await
+        .expect("seller sells the cable");
+    let info = sales::inspect_sale_for_return(&shop.pool, shop.tokens.as_ref(), &original.sale_id)
+        .await
+        .expect("inspect original");
+    let return_line = SaleReturnLineInput {
+        sale_line_id: info.lines[0].line_id.clone(),
+        quantity: 1,
+        condition: "intact".to_string(),
+    };
+
+    // Replacement: zero-cost service 100.00 with a 20.00 invoice discount
+    // (20%, over the default 5% limit). Zero-cost total binds as the amount;
+    // the discount binds in the target beside the original invoice.
+    let exchange = |discount_minor: i64| {
+        let return_line = return_line.clone();
+        let service = service.clone();
+        let original_id = original.sale_id.clone();
+        let pool = shop.pool.clone();
+        let tokens = shop.tokens.clone();
+        async move {
+            sales::record_sale_exchange_with_extras(
+                &pool,
+                tokens.as_ref(),
+                &original_id,
+                &[return_line],
+                "استبدال بخدمة",
+                None,
+                &[line(&service, 1)],
+                &[],
+                &[],
+                &[Some(0)],
+                discount_minor,
+                0,
+                None,
+                None,
+            )
+            .await
+        }
+    };
+
+    // Plain exchange approval (original invoice only): refused.
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(&original.sale_id))
+        .await
+        .expect("owner approves a plain exchange");
+    let refused = exchange(2_000).await.expect_err("plain approval must not spend");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+    ));
+    // Approval naming a different discount: refused, nothing recorded.
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(format!("{}|seller_zero_cost_service:10000|sale_discount:1000", original.sale_id)).with_amount(10_000))
+        .await
+        .expect("owner approves another discount");
+    let refused = exchange(2_000).await.expect_err("another discount must not spend");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+    ));
+    let still = sales::inspect_sale_for_return(&shop.pool, shop.tokens.as_ref(), &original.sale_id)
+        .await
+        .expect("inspect after refusals");
+    assert_eq!(still.lines[0].remaining_qty, 1, "refused exchanges return nothing");
+    assert!(still.returns.is_empty(), "refused exchanges record no return");
+
+    // The exact bound approval: exchange records, cost zero, discount kept.
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(format!("{}|seller_zero_cost_service:10000|sale_discount:2000", original.sale_id)).with_amount(10_000))
+        .await
+        .expect("owner approves the bound exchange");
+    let exchanged = exchange(2_000).await.expect("bound exchange records");
+    assert_eq!(exchanged.sale_outcome.total_minor, 8_000);
+    assert_eq!(exchanged.sale_outcome.cost_total_minor, 0);
+    assert_eq!(exchanged.return_outcome.refund_minor, 20_000);
+
+    // Zero-cost service without a discount binds its amount alone.
+    let second = sell(&shop, &[line(&cable_id, 1)], &[None])
+        .await
+        .expect("seller sells the second cable");
+    let info = sales::inspect_sale_for_return(&shop.pool, shop.tokens.as_ref(), &second.sale_id)
+        .await
+        .expect("inspect second");
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(&second.sale_id))
+        .await
+        .expect("owner approves a plain exchange again");
+    let refused = sales::record_sale_exchange_with_extras(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &second.sale_id,
+        &[SaleReturnLineInput {
+            sale_line_id: info.lines[0].line_id.clone(),
+            quantity: 1,
+            condition: "intact".to_string(),
+        }],
+        "استبدال بخدمة",
+        None,
+        &[line(&service, 1)],
+        &[],
+        &[],
+        &[None],
+        0,
+        0,
+        None,
+        None,
+    )
+    .await
+    .expect_err("absent cost is zero cost in an exchange too");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+    ));
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SALE_EXCHANGE).with_target(format!("{}|seller_zero_cost_service:10000", second.sale_id)).with_amount(10_000))
+        .await
+        .expect("owner approves the zero-cost exchange");
+    let exchanged = sales::record_sale_exchange_with_extras(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        &second.sale_id,
+        &[SaleReturnLineInput {
+            sale_line_id: info.lines[0].line_id.clone(),
+            quantity: 1,
+            condition: "intact".to_string(),
+        }],
+        "استبدال بخدمة",
+        None,
+        &[line(&service, 1)],
+        &[],
+        &[],
+        &[None],
+        0,
+        0,
+        None,
+        None,
+    )
+    .await
+    .expect("zero-cost exchange records with bound approval");
+    assert_eq!(exchanged.sale_outcome.total_minor, 10_000);
+    assert_eq!(exchanged.sale_outcome.cost_total_minor, 0);
 }
 
 /// The same quick service created concurrently — separate tasks, separate
