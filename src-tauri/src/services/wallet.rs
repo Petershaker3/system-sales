@@ -94,11 +94,13 @@ pub struct UpdateWalletInput {
     /// approval) only when `opening_balance_minor` differs from the wallet's
     /// effective opening; ignored otherwise.
     pub opening_reason: Option<String>,
-    pub fee_mode: String,
-    pub fee_fixed_minor: i64,
-    pub fee_percent_bp: i64,
-    pub fee_min_minor: i64,
-    pub fee_tiers: String,
+    /// Fee rule fields: `None` preserves the stored rule (a reorder or any
+    /// other partial update must never zero it — Arena P1).
+    pub fee_mode: Option<String>,
+    pub fee_fixed_minor: Option<i64>,
+    pub fee_percent_bp: Option<i64>,
+    pub fee_min_minor: Option<i64>,
+    pub fee_tiers: Option<String>,
 }
 
 /// Service error combining identity/session errors and wallet domain errors.
@@ -1029,11 +1031,13 @@ pub async fn update_wallet(
     let monthly_limit_minor = validate_non_negative_minor(input.monthly_limit_minor)?;
     let pay_method = WalletPayMethod::parse_optional(input.pay_method.as_deref())?;
     let company = validate_wallet_company(input.company.as_deref())?;
-    if !matches!(input.fee_mode.as_str(), ""|"global"|"fixed"|"percent"|"tiers")
-        || input.fee_fixed_minor < 0 || !(0..=10_000).contains(&input.fee_percent_bp)
-        || input.fee_min_minor < 0
-        || crate::domain::settings::appearance::parse_service_fee_tiers(&input.fee_tiers).is_none()
-        || (input.fee_mode == "tiers" && input.fee_tiers.trim().is_empty()) {
+    if input.fee_mode.as_deref().is_some_and(|m| !matches!(m, ""|"global"|"fixed"|"percent"|"tiers"))
+        || input.fee_fixed_minor.is_some_and(|v| v < 0)
+        || input.fee_percent_bp.is_some_and(|v| !(0..=10_000).contains(&v))
+        || input.fee_min_minor.is_some_and(|v| v < 0)
+        || input.fee_tiers.as_deref().is_some_and(|t| crate::domain::settings::appearance::parse_service_fee_tiers(t).is_none())
+        || (input.fee_mode.as_deref() == Some("tiers")
+            && input.fee_tiers.as_deref().is_some_and(|t| t.trim().is_empty())) {
         return Err(WalletError::WalletOpFeeInvalid.into());
     }
     let actor = session.user_id();
@@ -1056,6 +1060,16 @@ pub async fn update_wallet(
         if clash.id != existing.id {
             return Err(WalletError::WalletNameDuplicate.into());
         }
+    }
+
+    // Effective fee rule after preserving absent fields must still be whole,
+    // checked before any owner approval is spent below.
+    let effective_fee_mode = input.fee_mode.as_deref()
+        .map(|m| if m.is_empty() { "global" } else { m })
+        .unwrap_or(existing.fee_mode.as_str());
+    let effective_fee_tiers = input.fee_tiers.as_deref().unwrap_or(existing.fee_tiers.as_str());
+    if effective_fee_mode == "tiers" && effective_fee_tiers.trim().is_empty() {
+        return Err(WalletError::WalletOpFeeInvalid.into());
     }
 
     let effective_opening_minor = existing.opening_balance_minor
@@ -1123,11 +1137,18 @@ pub async fn update_wallet(
     existing.company = company;
     existing.sort = input.sort;
     existing.hidden = input.hidden;
-    existing.fee_mode = if input.fee_mode.is_empty() { "global".to_string() } else { input.fee_mode.clone() };
-    existing.fee_fixed_minor = input.fee_fixed_minor;
-    existing.fee_percent_bp = input.fee_percent_bp;
-    existing.fee_min_minor = input.fee_min_minor;
-    existing.fee_tiers = crate::domain::settings::appearance::parse_service_fee_tiers(&input.fee_tiers).unwrap_or_default();
+    if let Some(mode) = &input.fee_mode {
+        existing.fee_mode = if mode.is_empty() { "global".to_string() } else { mode.clone() };
+    }
+    if let Some(v) = input.fee_fixed_minor { existing.fee_fixed_minor = v; }
+    if let Some(v) = input.fee_percent_bp { existing.fee_percent_bp = v; }
+    if let Some(v) = input.fee_min_minor { existing.fee_min_minor = v; }
+    if let Some(tiers) = &input.fee_tiers {
+        existing.fee_tiers = crate::domain::settings::appearance::parse_service_fee_tiers(tiers).unwrap_or_default();
+    }
+    if existing.fee_mode == "tiers" && existing.fee_tiers.trim().is_empty() {
+        return Err(WalletError::WalletOpFeeInvalid.into());
+    }
 
     repo::update_wallet(&mut tx, &existing)
         .await

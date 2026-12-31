@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-ack-wallet-sms"
+description = "Enables the ack_wallet_sms command without any pre-configured scope."
+commands.allow = ["ack_wallet_sms"]
+
+[[permission]]
+identifier = "deny-ack-wallet-sms"
+description = "Denies the ack_wallet_sms command without any pre-configured scope."
+commands.deny = ["ack_wallet_sms"]

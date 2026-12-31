@@ -32,6 +32,9 @@ class SetOptInArgs { var enabled: Boolean? = null }
 @InvokeArg
 class DrainArgs { var sinceMs: Long? = null }
 
+@InvokeArg
+class AckArgs { var identity: String? = null }
+
 /**
  * Opt-in wallet/bank SMS reader (`0073`).
  *
@@ -109,11 +112,14 @@ class WalletSmsPlugin(private val activity: Activity) : Plugin(activity) {
       // Local dedupe by message identity: the same SMS arriving via the
       // background receiver AND the inbox (or drained twice) is handed
       // to the frontend once.
-      if (identity in delivered) return
+      if (identity in delivered || identity in seen) return
       delivered.add(identity)
-      seen.add(identity)
+      // Not marked seen here: the frontend acks each identity only after
+      // the draft is durably saved in the outbox, so a crash or a failed
+      // save redelivers instead of losing the message (Arena P2).
       out.put(
         JSObject()
+          .put("identity", identity)
           .put("sender", sender)
           .put("body", body)
           .put("dateMs", dateMs)
@@ -132,6 +138,20 @@ class WalletSmsPlugin(private val activity: Activity) : Plugin(activity) {
       val sub = m.optLong("subscriptionId", -1L)
       queuedIdentities.add(messageIdentity(sender, body, dateMs, sub))
       offer(sender, body, dateMs, sub)
+    }
+    // Clean queue copies already acked (crash between seen-save and
+    // queue removal in ack): they must not linger or be redelivered.
+    if (queuedIdentities.any { it in seen }) {
+      val kept = JSONArray()
+      for (i in 0 until queued.length()) {
+        val m = queued.getJSONObject(i)
+        val queuedIdentity = messageIdentity(
+          m.optString("sender"), m.optString("body"),
+          m.optLong("dateMs"), m.optLong("subscriptionId", -1L),
+        )
+        if (queuedIdentity !in seen) kept.put(m)
+      }
+      if (kept.length() == 0) clearQueue(activity) else saveQueue(activity, kept)
     }
     // Inbox since the watermark, allowlisted senders only.
     val uri = Uri.parse("content://sms/inbox")
@@ -152,14 +172,38 @@ class WalletSmsPlugin(private val activity: Activity) : Plugin(activity) {
         val sub = if (it.isNull(3)) -1L else it.getLong(3)
         val identity = messageIdentity(sender, body, dateMs, sub)
         if (identity in queuedIdentities) continue
-        if (identity in seen && identity !in delivered) continue
+        if (identity in seen) continue
         offer(sender, body, dateMs, sub)
         count++
       }
     }
-    saveSeen(prefs(), seen)
-    clearQueue(activity)
     invoke.resolve(JSObject().put("messages", out))
+  }
+
+  /** Frontend saved (or deliberately discarded) this message: now it may
+   * be marked seen and dropped from the encrypted queue. */
+  @Command
+  fun ackWalletSms(invoke: Invoke) {
+    val identity = invoke.parseArgs(AckArgs::class.java).identity?.trim().orEmpty()
+    if (!identity.matches(Regex("[0-9a-f]{64}"))) {
+      invoke.reject("SMS_IDENTITY_INVALID")
+      return
+    }
+    val seen = loadSeen(prefs())
+    seen.add(identity)
+    saveSeen(prefs(), seen)
+    val queue = loadQueue(activity)
+    val kept = JSONArray()
+    for (i in 0 until queue.length()) {
+      val m = queue.getJSONObject(i)
+      val queuedIdentity = messageIdentity(
+        m.optString("sender"), m.optString("body"),
+        m.optLong("dateMs"), m.optLong("subscriptionId", -1L),
+      )
+      if (queuedIdentity != identity) kept.put(m)
+    }
+    if (kept.length() == 0) clearQueue(activity) else saveQueue(activity, kept)
+    invoke.resolve(status())
   }
 
   companion object {
@@ -306,8 +350,7 @@ class WalletSmsPlugin(private val activity: Activity) : Plugin(activity) {
           .put("subscriptionId", subscriptionId),
       )
       while (queue.length() > 200) queue.remove(0)
-      seen.add(identity)
-      saveSeen(prefs, seen)
+      // Seen is ack-only; queueing alone must not suppress redelivery.
       saveQueue(context, queue)
     }
   }

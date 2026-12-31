@@ -1114,7 +1114,7 @@ interface DemoIntakeDraft {
   /** `'product'` or `'expense'`; one queue, two destinations (`ADR-043`). */
   kind: 'product' | 'expense' | 'wallet_sms' | 'invoice_ocr';
   walletSmsJson?: string;
-  walletSmsDiscrepancyMinor?: number | null;
+  walletSmsDiscrepancyMinor?: number | null; walletSmsLinkedWalletId?: string | null;
   expenseCategory: string | null;
   expenseAmountMinor: number;
   expensePaidFrom: 'drawer' | 'outside' | null;
@@ -1180,7 +1180,7 @@ function demoIntakeDto(d: DemoIntakeDraft) {
     invoiceNoNumber: false,
     invoiceReviewedBy: null,
     invoiceReviewedAt: null,
-    walletSmsJson: d.walletSmsJson ?? '', walletSmsDiscrepancyMinor: d.walletSmsDiscrepancyMinor ?? null,
+    walletSmsJson: d.walletSmsJson ?? '', walletSmsDiscrepancyMinor: d.walletSmsDiscrepancyMinor ?? null, walletSmsLinkedWalletId: d.walletSmsLinkedWalletId ?? null,
   };
 }
 
@@ -6291,11 +6291,12 @@ const handlers: Record<string, (args: Args) => unknown> = {
     w.company = company || null;
     w.sort = numArg(args, 'sort');
     w.hidden = Boolean(args?.['hidden']);
-    w.feeMode = str(args, 'feeMode') || 'global';
-    w.feeFixedMinor = Math.max(0, numArg(args, 'feeFixedMinor'));
-    w.feePercentBp = Math.max(0, numArg(args, 'feePercentBp'));
-    w.feeMinMinor = Math.max(0, numArg(args, 'feeMinMinor'));
-    w.feeTiers = str(args, 'feeTiers');
+    // Absent fee fields preserve the stored rule (reorder must not zero it).
+    if (args?.['feeMode'] !== undefined) w.feeMode = str(args, 'feeMode') || 'global';
+    if (args?.['feeFixedMinor'] !== undefined) w.feeFixedMinor = Math.max(0, numArg(args, 'feeFixedMinor'));
+    if (args?.['feePercentBp'] !== undefined) w.feePercentBp = Math.max(0, numArg(args, 'feePercentBp'));
+    if (args?.['feeMinMinor'] !== undefined) w.feeMinMinor = Math.max(0, numArg(args, 'feeMinMinor'));
+    if (args?.['feeTiers'] !== undefined) w.feeTiers = str(args, 'feeTiers');
     return { ...w };
   },
   delete_wallet: (args) => {

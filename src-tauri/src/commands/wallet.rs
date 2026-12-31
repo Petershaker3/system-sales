@@ -548,11 +548,11 @@ pub async fn update_wallet(
             sort,
             hidden,
             opening_reason,
-            fee_mode: fee_mode.unwrap_or_else(|| "global".to_string()),
-            fee_fixed_minor: fee_fixed_minor.unwrap_or(0),
-            fee_percent_bp: fee_percent_bp.unwrap_or(0),
-            fee_min_minor: fee_min_minor.unwrap_or(0),
-            fee_tiers: fee_tiers.unwrap_or_default(),
+            fee_mode,
+            fee_fixed_minor,
+            fee_percent_bp,
+            fee_min_minor,
+            fee_tiers,
         },
     )
     .await?;

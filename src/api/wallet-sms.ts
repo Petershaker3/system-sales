@@ -25,3 +25,8 @@ export async function drainWalletSms(sinceMs: number): Promise<RawWalletSms[]> {
   );
   return result.messages;
 }
+
+/** Ack one drained message after its draft is durably saved (or discarded). */
+export async function ackWalletSms(identity: string): Promise<void> {
+  await invoke('plugin:wallet-sms|ack_wallet_sms', { identity });
+}

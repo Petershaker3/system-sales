@@ -1127,14 +1127,19 @@ async fn a_reviewed_paper_invoice_lands_in_stock_once_with_confirmation() {
 }
 
 fn wallet_sms_body(device_id: &str, secret: &str, id: &str, identity: &str, account: &str, amount: i64, balance: i64, occurred: i64) -> String {
+    wallet_sms_body_dir(device_id, secret, id, identity, account, "in", amount, 0, balance, occurred)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wallet_sms_body_dir(device_id: &str, secret: &str, id: &str, identity: &str, account: &str, direction: &str, amount: i64, fee: i64, balance: i64, occurred: i64) -> String {
     let sms = serde_json::json!({
         "messageIdentity": identity,
         "accountKey": account,
         "accountLabel": "المحل",
         "sender": "VF-Cash",
-        "direction": "in",
+        "direction": direction,
         "amountMinor": amount,
-        "feeMinor": 0,
+        "feeMinor": fee,
         "balanceAfterMinor": balance,
         "occurredAt": occurred,
         "counterpartyName": "",
@@ -1256,35 +1261,72 @@ async fn wallet_sms_discrepancy_posts_append_only_adjustment() {
     let ip = "192.168.1.62";
     let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
     let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", ip).await;
-    let t0 = now_ms() - 120_000;
+    // System wallet opens aligned with the provider: 4,000 EGP.
+    sqlx::query("UPDATE wallets SET opening_balance_minor = 400000 WHERE id = 'vf'")
+        .execute(&pool).await.expect("opening");
+    let t0 = now_ms() - 300_000;
+    let catalog = CatalogContext::new(pool.clone(), tokens.clone());
+    let data_dir = std::env::temp_dir();
+    let decide = |classification: &str, adjust: bool| companion::WalletSmsDecision {
+        wallet_id: "vf".to_string(),
+        classification: classification.to_string(),
+        fee_override_minor: Some(0),
+        fee_reason: String::new(),
+        apply_discrepancy_adjustment: adjust,
+    };
+
     let first = wallet_sms_body(&device_id, &secret, "sms-a", &"b".repeat(64), "VF-Cash:sim1", 100_000, 500_000, t0);
     assert_eq!(signed_intake(&pool, &device_id, &secret, first, ip, "sms-nonce-a-padpad").await.status, 202);
-    // Balance should be 600_000 after +100_000; SMS says 590_000: gap -10_000.
+    // Balance should be 600_000 after another +100_000; SMS says 590_000.
     let second = wallet_sms_body(&device_id, &secret, "sms-b", &"c".repeat(64), "VF-Cash:sim1", 100_000, 590_000, t0 + 60_000);
     assert_eq!(signed_intake(&pool, &device_id, &secret, second, ip, "sms-nonce-b-padpad").await.status, 202);
 
     let inbox = companion::overview(&pool, tokens.as_ref()).await.expect("inbox");
     let gap_draft = inbox.pending_intakes.iter().find(|d| d.id == "sms-b").expect("sms-b pending");
     assert_eq!(gap_draft.wallet_sms_discrepancy_minor, Some(-10_000));
+    assert_eq!(gap_draft.wallet_sms_linked_wallet_id, None, "no link before first approval");
 
-    let decision = companion::WalletSmsDecision {
-        wallet_id: "vf".to_string(),
-        classification: "already_recorded".to_string(),
-        fee_override_minor: None,
-        fee_reason: String::new(),
-        apply_discrepancy_adjustment: true,
-    };
-    let data_dir = std::env::temp_dir();
-    let catalog = CatalogContext::new(pool.clone(), tokens.clone());
-    companion::accept_intake_decision(&pool, tokens.as_ref(), &catalog, &data_dir, "sms-b", Some(decision))
-        .await
-        .expect("accept with adjustment");
-    let (kind, amount): (String, i64) = sqlx::query_as(
-        "SELECT kind, amount_minor FROM wallet_ops WHERE kind = 'adjust'",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("adjustment op");
-    assert_eq!(kind, "adjust");
-    assert_eq!(amount, -10_000);
+    // Settling the later message while an earlier one is pending is refused
+    // whole: it would absorb the earlier op, then double-count on approval.
+    let refused = companion::accept_intake_decision(
+        &pool, tokens.as_ref(), &catalog, &data_dir, "sms-b", Some(decide("service", true)),
+    ).await.expect_err("earlier pending blocks settlement");
+    assert_eq!(refused.code(), "COMPANION_INTAKE_NOT_RECEIVABLE");
+
+    // Approve in order. First: expected system 400k+100k=500k = SMS balance,
+    // settlement zero, no adjust op. This also links the account to vf.
+    companion::accept_intake_decision(
+        &pool, tokens.as_ref(), &catalog, &data_dir, "sms-a", Some(decide("service", true)),
+    ).await.expect("approve first");
+    let inbox = companion::overview(&pool, tokens.as_ref()).await.expect("inbox after link");
+    let linked = inbox.pending_intakes.iter().find(|d| d.id == "sms-b").expect("sms-b still pending");
+    assert_eq!(linked.wallet_sms_linked_wallet_id.as_deref(), Some("vf"),
+        "linked wallet is the review default");
+
+    // Second: settlement recomputed at approval vs system expected
+    // (500k + 100k = 600k) against SMS 590k -> -10k adjust.
+    companion::accept_intake_decision(
+        &pool, tokens.as_ref(), &catalog, &data_dir, "sms-b", Some(decide("service", true)),
+    ).await.expect("approve second with settlement");
+
+    // Provider-fee drift: out 50_000 with provider fee 500, SMS balance
+    // 590_000-50_000-500. System op is -50_000 only, so settlement is -500.
+    let third = wallet_sms_body_dir(
+        &device_id, &secret, "sms-c", &"d".repeat(64), "VF-Cash:sim1",
+        "out", 50_000, 500, 539_500, t0 + 120_000,
+    );
+    assert_eq!(signed_intake(&pool, &device_id, &secret, third, ip, "sms-nonce-c-padpad").await.status, 202);
+    companion::accept_intake_decision(
+        &pool, tokens.as_ref(), &catalog, &data_dir, "sms-c", Some(decide("service", true)),
+    ).await.expect("approve third with provider fee drift");
+
+    let adjusts: Vec<i64> = sqlx::query_scalar(
+        "SELECT amount_minor FROM wallet_ops WHERE kind = 'adjust' ORDER BY created_at, rowid",
+    ).fetch_all(&pool).await.expect("adjustments");
+    assert_eq!(adjusts, vec![-10_000, -500]);
+    // System wallet now equals the provider balance exactly.
+    let system_balance: i64 = sqlx::query_scalar(
+        "SELECT 400000 + COALESCE(SUM(CASE WHEN kind IN ('deposit','unload') THEN -amount_minor          WHEN kind IN ('withdraw','topup','adjust') THEN amount_minor ELSE 0 END),0)          FROM wallet_ops WHERE wallet_id = 'vf' AND voided_at IS NULL",
+    ).fetch_one(&pool).await.expect("system balance");
+    assert_eq!(system_balance, 539_500);
 }

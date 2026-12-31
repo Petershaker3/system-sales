@@ -44,6 +44,12 @@ impl<R: Runtime> WalletSms<R> {
             .await
             .map_err(|e| e.to_string())
     }
+    pub async fn ack_wallet_sms(&self, identity: String) -> Result<SmsStatusResponse, String> {
+        self.0
+            .run_mobile_plugin_async("ackWalletSms", serde_json::json!({ "identity": identity }))
+            .await
+            .map_err(|e| e.to_string())
+    }
     pub async fn drain_wallet_sms(&self, since_ms: i64) -> Result<DrainResponse, String> {
         self.0
             .run_mobile_plugin_async("drainWalletSms", serde_json::json!({ "sinceMs": since_ms }))

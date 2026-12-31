@@ -120,6 +120,7 @@ export interface CompanionIntakeDraft {
   readonly invoiceReviewedAt: number | null;
   readonly walletSmsJson: string;
   readonly walletSmsDiscrepancyMinor: number | null;
+  readonly walletSmsLinkedWalletId: string | null;
 }
 export interface WalletSmsDraft {
   messageIdentity: string; accountKey: string; accountLabel: string;

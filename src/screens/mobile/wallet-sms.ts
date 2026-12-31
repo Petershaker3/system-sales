@@ -10,6 +10,8 @@
 import type { WalletSmsDraft } from '../../api/companion.ts';
 
 export interface RawWalletSms {
+  /** Plugin-computed dedupe identity; ack it only after saving. */
+  identity?: string;
   sender: string;
   body: string;
   dateMs: number;
@@ -184,10 +186,13 @@ export async function buildWalletSmsDraft(
   if (parsed === null) return null;
   // Account identity is device+SIM, never the sender name alone: two
   // phones (or two SIMs) with the same sender are different accounts.
+  // Without a SIM id the key is always `:main` (same formula the Android
+  // plugin uses for dedupe/ack); the owner's label is display-only and
+  // renaming it must never split one account into two.
   const accountKey =
     raw.subscriptionId >= 0
       ? `${parsed.sender}:sim${raw.subscriptionId}`
-      : `${parsed.sender}:${accountLabel.trim() || 'main'}`;
+      : `${parsed.sender}:main`;
   return {
     messageIdentity: await walletSmsIdentity(raw, accountKey),
     accountKey,
@@ -202,4 +207,16 @@ export async function buildWalletSmsDraft(
     counterpartyNumber: parsed.counterpartyNumber,
     reference: parsed.reference,
   };
+}
+
+/** Display name for an account: the owner's label, else sender (+SIM). */
+export function walletSmsAccountDisplay(sms: {
+  accountLabel: string;
+  accountKey: string;
+  sender: string;
+}): string {
+  const label = sms.accountLabel.trim();
+  if (label) return label;
+  const sim = sms.accountKey.match(/:sim(\d+)$/);
+  return sim ? `${sms.sender} · شريحة ${Number(sim[1]) + 1}` : sms.sender;
 }

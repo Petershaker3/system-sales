@@ -503,6 +503,10 @@ pub struct CompanionIntakeDraft {
     /// Wallet-SMS drafts only (`0073`): JSON parsed SMS, no raw body/OTP.
     pub wallet_sms_json: String,
     pub wallet_sms_discrepancy_minor: Option<i64>,
+    /// PC-stamped linked wallet for this SMS account (`0073` mapping),
+    /// filled only when the owner reads the inbox; cleared on LAN intake
+    /// so a phone can never claim its own default wallet.
+    pub wallet_sms_linked_wallet_id: Option<String>,
 }
 
 /// Why the responder refuses a draft before it queues anything.

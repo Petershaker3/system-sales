@@ -785,3 +785,18 @@ pub async fn wallet_sms_previous_balance(conn: &mut SqliteConnection, device_id:
     sqlx::query_scalar("SELECT balance_after_minor FROM wallet_sms_events WHERE device_id=?1 AND account_key=?2 AND balance_after_minor IS NOT NULL AND occurred_at<?3 AND status<>'rejected' ORDER BY occurred_at DESC,message_identity DESC LIMIT 1")
         .bind(device_id).bind(account_key).bind(occurred_at).fetch_optional(&mut *conn).await.map(|v| v.flatten())
 }
+
+/// Earlier still-pending balance events for the same account: settling a
+/// later message against the system balance before these are decided
+/// would absorb them, then approving them would double-count.
+pub async fn wallet_sms_earlier_pending_count(
+    conn: &mut SqliteConnection, device_id: &str, account_key: &str,
+    occurred_at: i64, identity: &str,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT COUNT(*) FROM wallet_sms_events WHERE device_id=?1 AND account_key=?2 \
+         AND status='pending' AND message_identity<>?4 AND occurred_at<?3",
+    )
+    .bind(device_id).bind(account_key).bind(occurred_at).bind(identity)
+    .fetch_one(&mut *conn).await
+}

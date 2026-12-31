@@ -1405,3 +1405,47 @@ async fn fee_must_be_between_zero_and_amount_for_every_kind() {
         &pool, tokens.as_ref(), "vf", "withdraw", 10_000, 10_000, None, None, None,
     ).await.expect("fee == amount ok");
 }
+
+#[tokio::test]
+async fn reorder_update_without_fee_fields_preserves_fee_rule() {
+    let (pool, tokens, _manager, _seller, _product) = setup_shop().await;
+    let base = UpdateWalletInput {
+        wallet_id: "vf".to_owned(),
+        name: "فودافون كاش".to_owned(),
+        number: String::new(),
+        color: "#e60000".to_owned(),
+        opening_balance_minor: 0,
+        min_alert_minor: 300_000,
+        max_limit_minor: 9_000_000,
+        daily_limit_minor: 6_000_000,
+        monthly_limit_minor: 0,
+        pay_method: Some("vf".to_owned()),
+        company: None,
+        sort: 1,
+        hidden: false,
+        opening_reason: None,
+        fee_mode: Some("fixed".to_owned()),
+        fee_fixed_minor: Some(750),
+        fee_percent_bp: Some(150),
+        fee_min_minor: Some(500),
+        fee_tiers: Some("500:1:5,*:2:10".to_owned()),
+    };
+    wallet_service::update_wallet(&pool, tokens.as_ref(), base.clone())
+        .await.expect("set fee rule");
+    // Reorder: same update shape the settings arrows send, fee fields absent.
+    let mut reorder = base;
+    reorder.sort = 9;
+    reorder.fee_mode = None;
+    reorder.fee_fixed_minor = None;
+    reorder.fee_percent_bp = None;
+    reorder.fee_min_minor = None;
+    reorder.fee_tiers = None;
+    let after = wallet_service::update_wallet(&pool, tokens.as_ref(), reorder)
+        .await.expect("reorder update");
+    assert_eq!(after.sort, 9);
+    assert_eq!(after.fee_mode, "fixed", "reorder must not zero the fee rule");
+    assert_eq!(after.fee_fixed_minor, 750);
+    assert_eq!(after.fee_percent_bp, 150);
+    assert_eq!(after.fee_min_minor, 500);
+    assert_eq!(after.fee_tiers, "500:1:5,*:2:10");
+}

@@ -9,6 +9,7 @@ import {
 import { describeError } from '../../api/errors';
 import type { WalletSummary } from '../../api/wallet';
 import { money, parseMoney } from '../../ui/format';
+import { walletSmsAccountDisplay } from '../mobile/wallet-sms.ts';
 import { toast } from '../../ui/toast';
 
 const props = defineProps<{
@@ -19,7 +20,8 @@ const emit = defineEmits<{ changed: [] }>();
 
 interface Choice {
   walletId: string;
-  classification: 'service' | 'owner_in' | 'owner_out' | 'already_recorded';
+  /** Empty until the owner explicitly classifies — never preselected. */
+  classification: '' | 'service' | 'owner_in' | 'owner_out' | 'already_recorded';
   feeEgp: string;
   noFee: boolean;
   feeReason: string;
@@ -33,14 +35,16 @@ function sms(draft: CompanionIntakeDraft): WalletSmsDraft | null {
 function choice(draft: CompanionIntakeDraft): Choice {
   let c = choices[draft.id];
   if (!c) {
-    const s = sms(draft);
     c = {
-      walletId: props.wallets.find((w) => !w.wallet.hidden)?.wallet.id ?? '',
-      classification: 'service',
+      // Default is this account's linked wallet only; no link = the owner
+      // chooses explicitly instead of silently landing on the first wallet.
+      walletId: props.wallets.some((w) => !w.wallet.hidden && w.wallet.id === draft.walletSmsLinkedWalletId)
+        ? (draft.walletSmsLinkedWalletId ?? '')
+        : '',
+      classification: '',
       feeEgp: '', noFee: false, feeReason: '',
-      adjust: draft.walletSmsDiscrepancyMinor !== null && draft.walletSmsDiscrepancyMinor !== 0,
+      adjust: false,
     };
-    if (s?.direction === 'out') c.classification = 'service';
     choices[draft.id] = c;
   }
   return c;
@@ -48,6 +52,7 @@ function choice(draft: CompanionIntakeDraft): Choice {
 async function approve(draft: CompanionIntakeDraft): Promise<void> {
   const c = choice(draft);
   if (!c.walletId) { toast('اختار المحفظة الأول', 'err'); return; }
+  if (!c.classification) { toast('اختار تصنيف العملية الأول', 'err'); return; }
   const feeOverrideMinor = c.noFee ? 0 : c.feeEgp.trim() === '' ? null : parseMoney(c.feeEgp);
   if (feeOverrideMinor !== null && (feeOverrideMinor === undefined || feeOverrideMinor < 0)) {
     toast('العمولة مش مظبوطة', 'err'); return;
@@ -82,22 +87,24 @@ async function reject(draft: CompanionIntakeDraft): Promise<void> {
           {{ money(sms(draft)!.amountMinor) }}
         </b>
         <small>
-          {{ sms(draft)!.accountLabel || sms(draft)!.accountKey }} · من {{ draft.deviceName }}
+          {{ walletSmsAccountDisplay(sms(draft)!) }} · من {{ draft.deviceName }}
           <template v-if="sms(draft)!.balanceAfterMinor !== null">
             · الرصيد بعدها {{ money(sms(draft)!.balanceAfterMinor!) }}
           </template>
           <template v-if="sms(draft)!.counterpartyName"> · {{ sms(draft)!.counterpartyName }}</template>
         </small>
         <small v-if="draft.walletSmsDiscrepancyMinor" class="muted" data-wallet-sms-discrepancy>
-          فرق رصيد مكتشف: {{ money(draft.walletSmsDiscrepancyMinor) }} — التسوية عملية لوحدها، التاريخ ما بيتكتبش من جديد
+          فرق رصيد مكتشف: {{ money(draft.walletSmsDiscrepancyMinor) }} — التسوية بتتحسب وقت الموافقة قصاد رصيد السيستم المتوقع، عملية لوحدها والتاريخ ما بيتكتبش من جديد
         </small>
         <div class="row" style="gap: 8px; flex-wrap: wrap; margin-top: 8px">
           <select v-model="choice(draft).walletId" class="in" aria-label="المحفظة" data-wallet-sms-wallet>
+            <option value="">اختار المحفظة</option>
             <option v-for="w in wallets.filter((x) => !x.wallet.hidden)" :key="w.wallet.id" :value="w.wallet.id">
               {{ w.wallet.name }}
             </option>
           </select>
           <select v-model="choice(draft).classification" class="in" aria-label="تصنيف العملية" data-wallet-sms-class>
+            <option value="">اختار التصنيف</option>
             <option value="service">خدمة عميل (عمولة)</option>
             <option :value="sms(draft)!.direction === 'in' ? 'owner_in' : 'owner_out'">فلوسي أنا</option>
             <option value="already_recorded">مسجلة قبل كده</option>
@@ -118,7 +125,7 @@ async function reject(draft: CompanionIntakeDraft): Promise<void> {
             class="in" placeholder="سبب العمولة (اختياري)"
             aria-label="سبب العمولة"
           />
-          <label v-if="draft.walletSmsDiscrepancyMinor" class="switch" title="سجّل تسوية الفرق">
+          <label v-if="sms(draft)!.balanceAfterMinor !== null" class="switch" title="سجّل تسوية الفرق">
             <input v-model="choice(draft).adjust" type="checkbox" data-wallet-sms-adjust />
             <span /> تسوية الفرق
           </label>

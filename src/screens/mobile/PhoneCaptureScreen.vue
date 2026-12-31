@@ -51,7 +51,7 @@ import {
   validateExpenseDraft,
 } from './companion.ts';
 import { buildWalletSmsDraft } from './wallet-sms.ts';
-import { drainWalletSms, requestSmsPermission, setSmsOptIn, smsStatus } from '../../api/wallet-sms.ts';
+import { ackWalletSms, drainWalletSms, requestSmsPermission, setSmsOptIn, smsStatus } from '../../api/wallet-sms.ts';
 
 const props = defineProps<{
   session: Session;
@@ -536,7 +536,7 @@ async function saveCapture(): Promise<void> {
     invoiceNoNumber: false,
     invoiceReviewedBy: null,
     invoiceReviewedAt: null,
-    walletSmsJson: '', walletSmsDiscrepancyMinor: null,
+    walletSmsJson: '', walletSmsDiscrepancyMinor: null, walletSmsLinkedWalletId: null,
   };
   saving.value = true;
   try {
@@ -602,7 +602,7 @@ async function saveExpense(): Promise<void> {
     invoiceNoNumber: false,
     invoiceReviewedBy: null,
     invoiceReviewedAt: null,
-    walletSmsJson: '', walletSmsDiscrepancyMinor: null,
+    walletSmsJson: '', walletSmsDiscrepancyMinor: null, walletSmsLinkedWalletId: null,
   };
   expenseSaving.value = true;
   try {
@@ -671,9 +671,16 @@ async function syncWalletSms(): Promise<void> {
     for (const raw of messages) {
       newest = Math.max(newest, raw.dateMs);
       const sms = await buildWalletSmsDraft(raw, smsLabel.value);
-      if (sms === null) continue;
+      if (sms === null) {
+        // Deliberately discarded (promo/code/limits): ack so it is not
+        // redelivered forever.
+        if (raw.identity) await ackWalletSms(raw.identity);
+        continue;
+      }
       const draft: CompanionIntakeDraft = {
-        id: '', kind: 'wallet_sms', pairCode: hostCode.value.trim(),
+        // Deterministic id from the message identity: a redelivery after
+        // a failed ack replaces the same outbox draft, never a copy.
+        id: `wallet-sms-${sms.messageIdentity}`, kind: 'wallet_sms', pairCode: hostCode.value.trim(),
         deviceName: deviceName.value, createdAt: 0, disposition: 'quantity',
         productName: '', barcode: '', quantity: 1, unitCostMinor: 0,
         imeis: [], photos: [], productId: null, receiptId: null,
@@ -681,9 +688,11 @@ async function syncWalletSms(): Promise<void> {
         expenseCategory: '', expenseAmountMinor: 0, expensePaidFrom: '', expenseNote: '',
         invoiceLinesJson: '', invoicePaidMinor: 0, invoiceDocumentRef: '',
         invoiceNoNumber: false, invoiceReviewedBy: null, invoiceReviewedAt: null,
-        walletSmsJson: JSON.stringify(sms), walletSmsDiscrepancyMinor: null,
+        walletSmsJson: JSON.stringify(sms), walletSmsDiscrepancyMinor: null, walletSmsLinkedWalletId: null,
       };
       companion.value = await companionSaveCapture(draft);
+      // Ack per identity only after the durable outbox save above.
+      await ackWalletSms(raw.identity ?? sms.messageIdentity);
       saved++;
     }
     localStorage.setItem('walletSmsSince', String(newest));

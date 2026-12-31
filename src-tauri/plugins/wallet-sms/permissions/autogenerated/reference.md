@@ -9,6 +9,7 @@ VF-Cash, et money and QNB EGYPT only and queue them for the shop PC.
 - `allow-request-sms-permission`
 - `allow-set-sms-opt-in`
 - `allow-drain-wallet-sms`
+- `allow-ack-wallet-sms`
 
 ## Permission Table
 
@@ -18,6 +19,32 @@ VF-Cash, et money and QNB EGYPT only and queue them for the shop PC.
 <th>Description</th>
 </tr>
 
+
+<tr>
+<td>
+
+`wallet-sms:allow-ack-wallet-sms`
+
+</td>
+<td>
+
+Enables the ack_wallet_sms command without any pre-configured scope.
+
+</td>
+</tr>
+
+<tr>
+<td>
+
+`wallet-sms:deny-ack-wallet-sms`
+
+</td>
+<td>
+
+Denies the ack_wallet_sms command without any pre-configured scope.
+
+</td>
+</tr>
 
 <tr>
 <td>

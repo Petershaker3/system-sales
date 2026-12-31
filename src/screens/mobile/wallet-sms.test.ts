@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 
-import { buildWalletSmsDraft, parseWalletSms } from './wallet-sms.ts';
+import { buildWalletSmsDraft, parseWalletSms, walletSmsAccountDisplay } from './wallet-sms.ts';
 
 // Synthetic masked fixtures only — no real names, numbers or balances.
 const at = new Date(2026, 11, 31, 12, 0).getTime();
@@ -105,4 +105,26 @@ test('draft identity is stable and account key separates SIMs', async () => {
   assert.equal(a?.messageIdentity, b?.messageIdentity);
   assert.match(a?.messageIdentity ?? '', /^[0-9a-f]{64}$/);
   assert.notEqual(a?.accountKey, otherSim?.accountKey);
+});
+
+test('no-SIM account identity is always :main; label is display only', async () => {
+  const raw = {
+    sender: 'VF-Cash',
+    body: 'استلمت مبلغ 100 جنيه. رصيدك الحالي 200 جنيه',
+    dateMs: at,
+    subscriptionId: -1,
+  };
+  const a = await buildWalletSmsDraft(raw, 'المحل');
+  const renamed = await buildWalletSmsDraft(raw, 'رقم تاني');
+  const unlabeled = await buildWalletSmsDraft(raw, '');
+  assert.equal(a?.accountKey, 'VF-Cash:main');
+  assert.equal(renamed?.accountKey, 'VF-Cash:main');
+  assert.equal(a?.messageIdentity, renamed?.messageIdentity);
+  assert.equal(a?.messageIdentity, unlabeled?.messageIdentity);
+  assert.equal(walletSmsAccountDisplay(a!), 'المحل');
+  assert.equal(walletSmsAccountDisplay(unlabeled!), 'VF-Cash');
+  assert.equal(
+    walletSmsAccountDisplay({ accountLabel: '', accountKey: 'VF-Cash:sim1', sender: 'VF-Cash' }),
+    'VF-Cash · شريحة 2',
+  );
 });

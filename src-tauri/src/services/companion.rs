@@ -1439,6 +1439,7 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
     draft.invoice_reviewed_at = None;
     draft.device_name = device.name.clone();
     draft.wallet_sms_discrepancy_minor = None;
+    draft.wallet_sms_linked_wallet_id = None;
     if draft_kind(&draft) == Some(DraftKind::WalletSms) {
         if let Ok(sms) = parse_wallet_sms(&draft) {
             if let Some(balance) = sms.balance_after_minor {
@@ -1882,7 +1883,7 @@ async fn build_status(
             last_seen_at: device.last_seen_at,
         })
         .collect();
-    let pending_intakes: Vec<CompanionIntakeDraft> = if is_manager {
+    let mut pending_intakes: Vec<CompanionIntakeDraft> = if is_manager {
         companion_repo::list_pending_intakes(conn)
             .await
             .map_err(|_| DomainError::StorageUnavailable)?
@@ -1892,12 +1893,31 @@ async fn build_status(
                     serde_json::from_str(&row.intake_json).ok()?;
                 draft.id = row.id;
                 draft.product_id = row.resolved_product_id;
+                // Linked-wallet default is PC state, stamped here for the
+                // owner review screen; never stored from the phone claim.
+                draft.wallet_sms_linked_wallet_id = None;
                 Some(draft)
             })
             .collect()
     } else {
         Vec::new()
     };
+    if is_manager {
+        // Stamp each wallet-SMS draft with its account's linked wallet.
+        for draft in pending_intakes.iter_mut().filter(|d| d.kind == "wallet_sms") {
+            if let Ok(sms) = parse_wallet_sms(draft) {
+                if let Ok(Some(event)) =
+                    companion_repo::get_wallet_sms_event(conn, &sms.message_identity).await
+                {
+                    if let Ok(linked) = companion_repo::wallet_sms_account_wallet(
+                        conn, &event.device_id, &event.account_key,
+                    ).await {
+                        draft.wallet_sms_linked_wallet_id = linked.flatten();
+                    }
+                }
+            }
+        }
+    }
     let outbox: Vec<CompanionIntakeDraft> = match repo::get(conn, COMPANION_OUTBOX_KEY)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
@@ -3970,9 +3990,31 @@ async fn accept_wallet_sms_intake(
         _ => return Err(CompanionLinkError::IntakeNotReceivable),
     }
 
+    // Settlement is recomputed at approval against the system wallet's
+    // expected balance (balance before this op + this op's system effect),
+    // never the stale intake-time gap vs the previous SMS. The provider
+    // fee drift is inside it: the SMS balance already reflects the
+    // provider's fee, the system op does not, so the difference lands in
+    // the settlement exactly once.
     let mut adjustment_op_id: Option<String> = None;
+    let mut settlement_minor: Option<i64> = None;
     if decision.apply_discrepancy_adjustment {
-        if let Some(diff) = event.discrepancy_minor.filter(|d| *d != 0) {
+        let balance_after = sms.balance_after_minor
+            .ok_or(CompanionLinkError::IntakeNotReceivable)?;
+        let earlier_pending = companion_repo::wallet_sms_earlier_pending_count(
+            &mut tx, &device_id, &sms.account_key, sms.occurred_at, &sms.message_identity,
+        ).await.map_err(|_| DomainError::StorageUnavailable)?;
+        if earlier_pending > 0 {
+            return Err(CompanionLinkError::IntakeNotReceivable);
+        }
+        // The op above is already inserted in this transaction, so the
+        // live system balance is exactly the expected balance after it.
+        let expected = crate::data::repositories::wallet::compute_wallet_balance_minor(
+            &mut tx, &wallet,
+        ).await.map_err(|_| DomainError::StorageUnavailable)?;
+        let diff = balance_after - expected;
+        settlement_minor = Some(diff);
+        if diff != 0 {
             let mut op = make_op(WalletOpKind::Adjust, None, diff, 0,
                 "تسوية فرق رصيد رسالة محفظة — المالك وافق".to_string());
             op.request_id = Some(format!("wallet-sms-adjust:{}", sms.message_identity));
@@ -3993,7 +4035,7 @@ async fn accept_wallet_sms_intake(
         Timestamp::from_millis(now_ms),
         Some(serde_json::json!({"wallet_sms": sms.message_identity, "classification": decision.classification,
             "wallet_id": wallet.id.as_str(), "amount_minor": sms.amount_minor, "fee_minor": fee,
-            "discrepancy_minor": event.discrepancy_minor}).to_string())).await
+            "discrepancy_minor": settlement_minor.or(event.discrepancy_minor)}).to_string())).await
         .map_err(|_| DomainError::StorageUnavailable)?;
     tx.commit().await.map_err(|_| DomainError::StorageUnavailable)?;
 

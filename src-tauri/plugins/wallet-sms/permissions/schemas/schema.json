@@ -295,6 +295,18 @@
       "type": "string",
       "oneOf": [
         {
+          "description": "Enables the ack_wallet_sms command without any pre-configured scope.",
+          "type": "string",
+          "const": "allow-ack-wallet-sms",
+          "markdownDescription": "Enables the ack_wallet_sms command without any pre-configured scope."
+        },
+        {
+          "description": "Denies the ack_wallet_sms command without any pre-configured scope.",
+          "type": "string",
+          "const": "deny-ack-wallet-sms",
+          "markdownDescription": "Denies the ack_wallet_sms command without any pre-configured scope."
+        },
+        {
           "description": "Enables the drain_wallet_sms command without any pre-configured scope.",
           "type": "string",
           "const": "allow-drain-wallet-sms",
@@ -343,10 +355,10 @@
           "markdownDescription": "Denies the sms_status command without any pre-configured scope."
         },
         {
-          "description": "Lets the app, after explicit owner opt-in, read wallet/bank SMS from\nVF-Cash, et money and QNB EGYPT only and queue them for the shop PC.\n\n#### This default permission set includes:\n\n- `allow-sms-status`\n- `allow-request-sms-permission`\n- `allow-set-sms-opt-in`\n- `allow-drain-wallet-sms`",
+          "description": "Lets the app, after explicit owner opt-in, read wallet/bank SMS from\nVF-Cash, et money and QNB EGYPT only and queue them for the shop PC.\n\n#### This default permission set includes:\n\n- `allow-sms-status`\n- `allow-request-sms-permission`\n- `allow-set-sms-opt-in`\n- `allow-drain-wallet-sms`\n- `allow-ack-wallet-sms`",
           "type": "string",
           "const": "default",
-          "markdownDescription": "Lets the app, after explicit owner opt-in, read wallet/bank SMS from\nVF-Cash, et money and QNB EGYPT only and queue them for the shop PC.\n\n#### This default permission set includes:\n\n- `allow-sms-status`\n- `allow-request-sms-permission`\n- `allow-set-sms-opt-in`\n- `allow-drain-wallet-sms`"
+          "markdownDescription": "Lets the app, after explicit owner opt-in, read wallet/bank SMS from\nVF-Cash, et money and QNB EGYPT only and queue them for the shop PC.\n\n#### This default permission set includes:\n\n- `allow-sms-status`\n- `allow-request-sms-permission`\n- `allow-set-sms-opt-in`\n- `allow-drain-wallet-sms`\n- `allow-ack-wallet-sms`"
         }
       ]
     }

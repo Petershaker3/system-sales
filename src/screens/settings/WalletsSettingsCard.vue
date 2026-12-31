@@ -249,6 +249,11 @@ async function moveWalletRow(
       company: a.company.trim() || null,
       sort: a.sort,
       hidden: a.hidden,
+      feeMode: a.feeMode,
+      feeFixedMinor: Math.max(0, parseMoney(a.feeFixedEgp) ?? 0),
+      feePercentBp: Math.round(Math.max(0, Number(a.feePercent) || 0) * 100),
+      feeMinMinor: Math.max(0, parseMoney(a.feeMinEgp) ?? 0),
+      feeTiers: a.feeTiers.trim(),
     });
     await updateWallet({
       walletId: b.id,
@@ -264,6 +269,11 @@ async function moveWalletRow(
       company: b.company.trim() || null,
       sort: b.sort,
       hidden: b.hidden,
+      feeMode: b.feeMode,
+      feeFixedMinor: Math.max(0, parseMoney(b.feeFixedEgp) ?? 0),
+      feePercentBp: Math.round(Math.max(0, Number(b.feePercent) || 0) * 100),
+      feeMinMinor: Math.max(0, parseMoney(b.feeMinEgp) ?? 0),
+      feeTiers: b.feeTiers.trim(),
     });
     await loadWallets();
   } catch (err) {

@@ -31,6 +31,7 @@ pub struct SmsStatusResponse {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RawWalletSms {
+    pub identity: String,
     pub sender: String,
     pub body: String,
     pub date_ms: i64,
@@ -104,13 +105,30 @@ async fn drain_wallet_sms<R: Runtime>(
     }
 }
 
+#[tauri::command]
+async fn ack_wallet_sms<R: Runtime>(
+    app: tauri::AppHandle<R>,
+    identity: String,
+) -> Result<SmsStatusResponse, String> {
+    #[cfg(mobile)]
+    {
+        return app.state::<WalletSms<R>>().ack_wallet_sms(identity).await;
+    }
+    #[cfg(not(mobile))]
+    {
+        let _ = identity;
+        unavailable!(app)
+    }
+}
+
 pub fn init<R: Runtime>() -> TauriPlugin<R> {
     Builder::new("wallet-sms")
         .invoke_handler(tauri::generate_handler![
             sms_status,
             request_sms_permission,
             set_sms_opt_in,
-            drain_wallet_sms
+            drain_wallet_sms,
+            ack_wallet_sms
         ])
         .setup(|app, api| {
             #[cfg(mobile)]
