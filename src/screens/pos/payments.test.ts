@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 
 import {
   cashSuggestions,
+  exactCashPayments,
   DEFAULT_PAY_METHODS,
   enabledPayMethods,
   isPayMethodEnabled,
@@ -47,6 +48,19 @@ describe('payment methods settings & POS split payment helpers (ADR-020)', () =>
     );
     const summary = paymentsSummaryText(parts);
     assert.ok(summary.includes('كاش') && summary.includes('فودافون كاش'));
+  });
+
+  it('exact cash with trade-in: drawer gets net cash, credit is tradein', () => {
+    assert.deepEqual(exactCashPayments(1000_00, 300_00), [
+      { method: 'cash', amountMinor: 700_00, reference: null },
+      { method: 'tradein', amountMinor: 300_00, reference: null },
+    ]);
+    assert.deepEqual(exactCashPayments(1000_00, 0), [
+      { method: 'cash', amountMinor: 1000_00, reference: null },
+    ]);
+    assert.deepEqual(exactCashPayments(500_00, 800_00), [
+      { method: 'tradein', amountMinor: 500_00, reference: null },
+    ]);
   });
 
   it('builds ascending cash denomination suggestions starting with exact due', () => {

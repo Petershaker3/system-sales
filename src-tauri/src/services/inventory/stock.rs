@@ -1820,7 +1820,7 @@ async fn receive_in_tx(
         if unit_repo::find_by_imei(&mut *conn, imei.as_str())
             .await
             .map_err(|_| DomainError::StorageUnavailable)?
-            .is_some()
+            .is_some_and(|u| u.status == "in_stock")
         {
             return Err(UnitError::ImeiAlreadyRegistered.into());
         }

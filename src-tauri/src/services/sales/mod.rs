@@ -34,7 +34,7 @@ use crate::domain::identity::{
 };
 use crate::domain::organisation::CostMethod;
 use crate::domain::sales::{
-    civil_ymd_from_millis, compute_partial_line_return,
+    cairo_ymd_from_millis, compute_partial_line_return,
     compute_return_refund_minor, discount_exceeds_limit, format_invoice_reference,
     validate_invoice_discount, validate_line_discount, validate_return_reason, validate_surcharge,
     validate_sale_payments, PaymentMethod, ReturnCondition, SaleError, SalePaymentInput,
@@ -1293,7 +1293,7 @@ async fn next_reference(
     prefix: &str,
     now: Timestamp,
 ) -> Result<String, SaleServiceError> {
-    let (year, month, day) = civil_ymd_from_millis(now.as_millis());
+    let (year, month, day) = cairo_ymd_from_millis(now.as_millis());
     let day_key = format!("{year:04}{month:02}{day:02}");
     let prefix_and_date = if prefix.is_empty() {
         format!("{day_key}-")

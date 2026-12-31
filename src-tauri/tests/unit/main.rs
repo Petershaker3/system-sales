@@ -2033,7 +2033,7 @@ fn piastres_multiply_refuses_negative_units() {
 
 #[test]
 fn civil_date_handles_leap_year_and_month_boundaries() {
-    use mobile_shop_system_lib::domain::sales::civil_ymd_from_millis;
+    use mobile_shop_system_lib::domain::sales::{cairo_ymd_from_millis, civil_ymd_from_millis};
     // 2024-02-29 exists (leap year); 2023-02-28 does not roll into March.
     assert_eq!(civil_ymd_from_millis(1709164800000), (2024, 2, 29));
     assert_eq!(civil_ymd_from_millis(1677542400000), (2023, 2, 28));
@@ -2042,6 +2042,8 @@ fn civil_date_handles_leap_year_and_month_boundaries() {
     assert_eq!(civil_ymd_from_millis(1767225600000), (2026, 1, 1));
     // Epoch itself is a Thursday, not a special case.
     assert_eq!(civil_ymd_from_millis(0), (1970, 1, 1));
+    // 2026-01-01 01:00 Cairo = 2025-12-31 23:00 UTC: invoice date is Cairo's.
+    assert_eq!(cairo_ymd_from_millis(1767222000000), (2026, 1, 1));
 }
 
 #[test]

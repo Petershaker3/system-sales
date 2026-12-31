@@ -65,7 +65,9 @@ pub async fn set_product_tracking(
     Ok(())
 }
 
-/// Insert a new row in `units`.
+/// Insert a new row in `units`. A previously sold/retired IMEI bought back
+/// used revives its row (same device, new cost/product); an in-stock IMEI
+/// is never overwritten (callers refuse it first).
 pub async fn insert_unit(
     conn: &mut SqliteConnection,
     unit: &UnitRecord,
@@ -76,7 +78,17 @@ pub async fn insert_unit(
               received_movement_id, sale_line_id, retired_reason, created_by, created_at,
               condition_grade, battery_health_pct, accessories,
               seller_name, seller_phone, seller_national_id, intake_note)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+         ON CONFLICT(imei) DO UPDATE SET
+             product_id=excluded.product_id, imei2=excluded.imei2, color=excluded.color,
+             unit_cost_minor=excluded.unit_cost_minor, status='in_stock',
+             received_movement_id=excluded.received_movement_id, sale_line_id=NULL,
+             retired_reason=NULL, created_by=excluded.created_by, created_at=excluded.created_at,
+             condition_grade=excluded.condition_grade, battery_health_pct=excluded.battery_health_pct,
+             accessories=excluded.accessories, seller_name=excluded.seller_name,
+             seller_phone=excluded.seller_phone, seller_national_id=excluded.seller_national_id,
+             intake_note=excluded.intake_note
+         WHERE units.status != 'in_stock'",
     )
     .bind(&unit.id)
     .bind(&unit.product_id)

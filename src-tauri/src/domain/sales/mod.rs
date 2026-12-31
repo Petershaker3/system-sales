@@ -470,6 +470,14 @@ pub fn civil_ymd_from_millis(millis: i64) -> (i32, u32, u32) {
     (year as i32, m as u32, d as u32)
 }
 
+/// Shop-local (Africa/Cairo, UTC+2 year-round since 2023 DST abolition in
+/// practice for invoice dating) calendar date. Invoice references must match
+/// the wall calendar in the shop, not UTC: a 01:00 Cairo sale is not
+/// yesterday's invoice.
+pub fn cairo_ymd_from_millis(millis: i64) -> (i32, u32, u32) {
+    civil_ymd_from_millis(millis + 2 * 3_600_000)
+}
+
 /// Build an invoice reference from its parts.
 ///
 /// An empty prefix is the documented device default

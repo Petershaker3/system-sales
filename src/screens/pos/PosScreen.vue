@@ -55,8 +55,9 @@ import { isQuickActionShown, type PosQuickAction } from './quick-actions';
 import { buildIndex, looksLikeCode, search } from './search';
 import { posSnapshot, rememberPosSnapshot } from './pos-cache';
 import { isSellableInPos, posOnHand } from './sellable';
-import { holdPendingTradeIn, takePendingTradeIn } from './pendingTradeIn';
+import { holdPendingTradeIn, takePendingTradeIn, tradeInByInvoiceId as sharedTradeInByInvoiceId } from './pendingTradeIn';
 import ServicesModal from './ServicesModal.vue';
+import { exactCashPayments } from './payments';
 import VariantPickerModal from './VariantPickerModal.vue';
 import { collapseFamilies, familyPriceSummary, type PosTileEntry } from './variants';
 import { defaultWarrantyMonthsForKind, warrantyDatesForMonths } from './warranty';
@@ -71,7 +72,7 @@ const productImages = ref<ProductImage[]>([]);
 const customers = ref<Customer[]>([]);
 const loadError = ref('');
 
-const state = reactive(cart.newCart());
+const state = reactive(cart.sharedCart());
 // A scan in the POS search box (`ADR-043`). The box already accepts a barcode or the
 // last digits of an IMEI, so a reading is simply written into it and the existing
 // search does the work — no second lookup path to keep in step.
@@ -92,18 +93,7 @@ const discountInitialScope = ref<'invoice' | 'line'>('invoice');
 const exactCashBusy = ref(false);
 const customerPickerOpen = ref(false);
 const showImeiCheck = ref(false);
-const tradeInByInvoiceId = ref<
-  Record<
-    string,
-    {
-      unitId: string;
-      productName: string;
-      imei: string;
-      conditionGrade: string;
-      creditMinor: number;
-    }
-  >
->({});
+const tradeInByInvoiceId = sharedTradeInByInvoiceId;
 const openFamily = ref<Extract<PosTileEntry<PosProduct>, { kind: 'family' }> | null>(null);
 const imeiTarget = ref<
   | null
@@ -932,7 +922,7 @@ async function payExactCash(): Promise<void> {
             };
           }),
           netTotal,
-          [{ method: 'cash', amountMinor: netTotal, reference: null }],
+          exactCashPayments(netTotal, activeTradeIn.value?.creditMinor ?? 0),
           selectedCustomer.value?.id ?? null,
           discSummary.value.invoiceDiscountMinor,
           discSummary.value.surchargeMinor

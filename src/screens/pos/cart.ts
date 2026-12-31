@@ -173,6 +173,16 @@ export function newCart(): CartState {
   return { invoices: [newInvoice()], active: 0, selected: -1 };
 }
 
+// Held invoices must survive leaving the sales screen and coming back:
+// screens unmount on navigation (v-if in AppShell), so the cart lives here,
+// outside the component. App restart still starts fresh.
+let shared: CartState | null = null;
+export function sharedCart(): CartState {
+  if (shared === null) shared = newCart();
+  return shared;
+}
+export function resetSharedCartForTests(): void { shared = null; }
+
 export function current(state: CartState): Invoice {
   const inv = state.invoices[state.active];
   if (inv === undefined) throw new Error('cart has no active invoice');

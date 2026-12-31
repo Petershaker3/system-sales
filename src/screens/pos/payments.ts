@@ -164,3 +164,14 @@ export function paymentsSummaryText(payments: readonly DraftPayment[]): string {
     .map((p) => `${money(p.amountMinor)} ${methodLabel(p.method, p.reference)}`)
     .join(' + ');
 }
+
+/** Exact cash with a trade-in: drawer gets net cash only; device credit is
+ * its own payment kind ('tradein'), never drawer cash. */
+export function exactCashPayments(totalMinor: number, tradeInCreditMinor: number) {
+  const credit = Math.min(totalMinor, Math.max(0, tradeInCreditMinor));
+  const payments: { method: string; amountMinor: number; reference: null }[] = [];
+  if (totalMinor - credit > 0) payments.push({ method: 'cash', amountMinor: totalMinor - credit, reference: null });
+  if (credit > 0) payments.push({ method: 'tradein', amountMinor: credit, reference: null });
+  if (payments.length === 0) payments.push({ method: 'cash', amountMinor: 0, reference: null });
+  return payments;
+}

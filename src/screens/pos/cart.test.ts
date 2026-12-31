@@ -29,6 +29,8 @@ import {
   setLineImei,
   setLineWarranty,
   setQuantity,
+  sharedCart,
+  resetSharedCartForTests,
   switchTo,
   takenImeis,
   totals,
@@ -330,4 +332,15 @@ test('a quick part/service line needs no stock and keeps its typed cost', () => 
   // A catalogue reload (which never lists one_off products) keeps the lines.
   assert.deepEqual(reprice(state, []), []);
   assert.equal(current(state).lines.length, 2);
+});
+
+test('shared cart survives screen navigation (same state object)', () => {
+  resetSharedCartForTests();
+  const first = sharedCart();
+  addProduct(first, charger);
+  hold(first);
+  const afterNavigation = sharedCart();
+  assert.equal(afterNavigation, first);
+  assert.equal(afterNavigation.invoices.some((inv) => inv.held && inv.lines.length === 1), true);
+  resetSharedCartForTests();
 });

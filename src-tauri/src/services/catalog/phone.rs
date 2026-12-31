@@ -342,7 +342,7 @@ pub async fn create_used_phone(
     if unit_repo::find_by_imei(&mut tx, imei.as_str())
         .await
         .map_err(storage)?
-        .is_some()
+        .is_some_and(|u| u.status == "in_stock")
     {
         return Err(UnitError::ImeiAlreadyRegistered.into());
     }
@@ -350,7 +350,7 @@ pub async fn create_used_phone(
         if unit_repo::find_by_imei(&mut tx, second.as_str())
             .await
             .map_err(storage)?
-            .is_some()
+            .is_some_and(|u| u.status == "in_stock" || u.imei != imei.as_str())
         {
             return Err(UnitError::ImeiAlreadyRegistered.into());
         }
