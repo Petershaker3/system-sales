@@ -422,7 +422,7 @@ async function submitWalletOp(): Promise<void> {
     svcFeeInput.value?.focus();
     return;
   }
-  if (walletType.value === 'withdraw' && feeMinor > svcAmtMinor.value) {
+  if (feeMinor < 0 || feeMinor > svcAmtMinor.value) {
     toast('العمولة أكبر من المبلغ', 'err');
     svcFeeInput.value?.focus();
     return;

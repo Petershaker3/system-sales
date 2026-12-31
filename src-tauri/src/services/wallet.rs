@@ -339,7 +339,9 @@ pub async fn record_wallet_op(
     if fee_minor < 0 {
         return Err(WalletError::WalletOpFeeInvalid.into());
     }
-    if kind == WalletOpKind::Withdraw && fee_minor > amount_minor {
+    // Every kind: 0 <= fee <= amount (deposit included — a fee above the
+    // operation amount is a data-entry error, never a posting).
+    if fee_minor > amount_minor {
         return Err(WalletError::WalletOpFeeExceedsAmount.into());
     }
     let note = validate_optional_note(note_raw)?;
@@ -479,7 +481,12 @@ pub async fn record_service_op(
             if fee_minor < 0 {
                 return Err(WalletError::WalletOpFeeInvalid.into());
             }
+            if fee_minor > amount_minor {
+                return Err(WalletError::WalletOpFeeExceedsAmount.into());
+            }
         }
+        // Software: amount is 0 by model and the fee IS the charge
+        // (drawer + fee), so the bound is fee > 0, checked here.
         WalletOpKind::Software => {
             if fee_minor <= 0 {
                 return Err(WalletError::WalletOpAmountInvalid.into());

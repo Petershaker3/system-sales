@@ -1377,3 +1377,31 @@ async fn concurrent_same_request_id_records_exactly_one_wallet_op() {
         "exactly one audit entry was written"
     );
 }
+
+#[tokio::test]
+async fn fee_must_be_between_zero_and_amount_for_every_kind() {
+    let (pool, tokens, _manager, _seller, _wallet) = setup_shop().await;
+    for kind in ["deposit", "withdraw"] {
+        let err = wallet_service::record_wallet_op(
+            &pool, tokens.as_ref(), "vf", kind, 10_000, 10_001, None, None, None,
+        ).await.expect_err("fee above amount refused");
+        assert_eq!(err.code(), "WALLET_OP_FEE_EXCEEDS_AMOUNT", "{kind}");
+        let err = wallet_service::record_wallet_op(
+            &pool, tokens.as_ref(), "vf", kind, 10_000, -1, None, None, None,
+        ).await.expect_err("negative fee refused");
+        assert_eq!(err.code(), "WALLET_OP_FEE_INVALID", "{kind}");
+    }
+    for kind in ["bill", "card"] {
+        let err = wallet_service::record_service_op(
+            &pool, tokens.as_ref(), kind, "svc", None, 10_000, 10_001, None, None,
+        ).await.expect_err("service fee above amount refused");
+        assert_eq!(err.code(), "WALLET_OP_FEE_EXCEEDS_AMOUNT", "{kind}");
+    }
+    // Zero fee («من غير رسوم») and fee == amount stay valid.
+    wallet_service::record_wallet_op(
+        &pool, tokens.as_ref(), "vf", "withdraw", 10_000, 0, None, None, None,
+    ).await.expect("zero fee ok");
+    wallet_service::record_wallet_op(
+        &pool, tokens.as_ref(), "vf", "withdraw", 10_000, 10_000, None, None, None,
+    ).await.expect("fee == amount ok");
+}

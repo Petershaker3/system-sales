@@ -1126,7 +1126,7 @@ async fn a_reviewed_paper_invoice_lands_in_stock_once_with_confirmation() {
     assert_eq!(reaccept.code(), "COMPANION_INVOICE_CONFIRMATION_FAILED");
 }
 
-fn wallet_sms_body(id: &str, identity: &str, account: &str, amount: i64, balance: i64, occurred: i64) -> String {
+fn wallet_sms_body(device_id: &str, secret: &str, id: &str, identity: &str, account: &str, amount: i64, balance: i64, occurred: i64) -> String {
     let sms = serde_json::json!({
         "messageIdentity": identity,
         "accountKey": account,
@@ -1152,7 +1152,7 @@ fn wallet_sms_body(id: &str, identity: &str, account: &str, amount: i64, balance
         "unitCostMinor": 0,
         "imeis": [],
         "photos": [],
-        "walletSmsJson": sms.to_string(),
+        "walletSmsJson": companion::encrypt_wallet_sms_payload(secret, device_id, id, &sms.to_string()).expect("encrypt"),
     })
     .to_string()
 }
@@ -1164,7 +1164,7 @@ async fn wallet_sms_pending_dedupe_replay_and_zero_fee_approval() {
     let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
     let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", ip).await;
     let identity = "a".repeat(64);
-    let body = wallet_sms_body("sms-1", &identity, "VF-Cash:sim1", 100_000, 500_000, now_ms() - 60_000);
+    let body = wallet_sms_body(&device_id, &secret, "sms-1", &identity, "VF-Cash:sim1", 100_000, 500_000, now_ms() - 60_000);
 
     // Unsigned attacker push is refused; nothing pending.
     let unsigned = companion::handle_lan_request(&pool, &LanRequest {
@@ -1177,13 +1177,30 @@ async fn wallet_sms_pending_dedupe_replay_and_zero_fee_approval() {
     }).await;
     assert_ne!(unsigned.status, 202);
 
+    // Plaintext wallet fields on the LAN are refused, signed or not.
+    assert!(!body.contains("amountMinor"), "no plaintext fields on the wire: {body}");
+    let mut plain: serde_json::Value = serde_json::from_str(&body).expect("body json");
+    plain["id"] = serde_json::json!("sms-plain");
+    plain["walletSmsJson"] = serde_json::json!(serde_json::json!({
+        "messageIdentity": identity, "accountKey": "VF-Cash:sim1", "sender": "VF-Cash",
+        "direction": "in", "amountMinor": 100_000, "feeMinor": 0,
+        "balanceAfterMinor": 500_000, "occurredAt": now_ms() - 60_000,
+    }).to_string());
+    let plain_res = signed_intake(&pool, &device_id, &secret, plain.to_string(), ip, "sms-nonce-plain-pad").await;
+    assert_eq!(plain_res.status, 400, "plaintext refused: {}", plain_res.body);
+    // Tampered envelope (valid signature over tampered body) is refused.
+    let mut tampered: serde_json::Value = serde_json::from_str(&body).expect("body json");
+    tampered["id"] = serde_json::json!("sms-tampered");
+    let tampered_res = signed_intake(&pool, &device_id, &secret, tampered.to_string(), ip, "sms-nonce-tamper-pad").await;
+    assert_eq!(tampered_res.status, 400, "AAD-bound envelope: {}", tampered_res.body);
+
     let taken = signed_intake(&pool, &device_id, &secret, body.clone(), ip, "sms-nonce-1-padpad").await;
     assert_eq!(taken.status, 202, "{}", taken.body);
     // Replay of the captured signed request (same nonce) is refused.
     let replay = signed_intake(&pool, &device_id, &secret, body.clone(), ip, "sms-nonce-1-padpad").await;
     assert_ne!(replay.status, 202, "replay must be refused: {}", replay.body);
     // Same message identity under a fresh draft id dedupes, no second pending.
-    let dup_body = wallet_sms_body("sms-1-again", &identity, "VF-Cash:sim1", 100_000, 500_000, now_ms() - 60_000);
+    let dup_body = wallet_sms_body(&device_id, &secret, "sms-1-again", &identity, "VF-Cash:sim1", 100_000, 500_000, now_ms() - 60_000);
     let dup = signed_intake(&pool, &device_id, &secret, dup_body, ip, "sms-nonce-2-padpad").await;
     assert_eq!(dup.status, 202);
     assert!(dup.body.contains("\"duplicate\":true"), "{}", dup.body);
@@ -1195,7 +1212,7 @@ async fn wallet_sms_pending_dedupe_replay_and_zero_fee_approval() {
     // Another paired phone claiming the same identity is refused, not merged.
     let status2 = companion::overview(&pool, tokens.as_ref()).await.expect("overview2");
     let (device2, secret2) = pair_phone(&pool, &status2.pair_code, "موبايل تاني", "192.168.1.61").await;
-    let stolen = wallet_sms_body("sms-stolen", &identity, "VF-Cash:sim9", 100_000, 500_000, now_ms() - 60_000);
+    let stolen = wallet_sms_body(&device2, &secret2, "sms-stolen", &identity, "VF-Cash:sim9", 100_000, 500_000, now_ms() - 60_000);
     let refused = signed_intake(&pool, &device2, &secret2, stolen, "192.168.1.61", "sms-nonce-3-padpad").await;
     assert_eq!(refused.status, 409, "{}", refused.body);
 
@@ -1240,10 +1257,10 @@ async fn wallet_sms_discrepancy_posts_append_only_adjustment() {
     let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
     let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", ip).await;
     let t0 = now_ms() - 120_000;
-    let first = wallet_sms_body("sms-a", &"b".repeat(64), "VF-Cash:sim1", 100_000, 500_000, t0);
+    let first = wallet_sms_body(&device_id, &secret, "sms-a", &"b".repeat(64), "VF-Cash:sim1", 100_000, 500_000, t0);
     assert_eq!(signed_intake(&pool, &device_id, &secret, first, ip, "sms-nonce-a-padpad").await.status, 202);
     // Balance should be 600_000 after +100_000; SMS says 590_000: gap -10_000.
-    let second = wallet_sms_body("sms-b", &"c".repeat(64), "VF-Cash:sim1", 100_000, 590_000, t0 + 60_000);
+    let second = wallet_sms_body(&device_id, &secret, "sms-b", &"c".repeat(64), "VF-Cash:sim1", 100_000, 590_000, t0 + 60_000);
     assert_eq!(signed_intake(&pool, &device_id, &secret, second, ip, "sms-nonce-b-padpad").await.status, 202);
 
     let inbox = companion::overview(&pool, tokens.as_ref()).await.expect("inbox");

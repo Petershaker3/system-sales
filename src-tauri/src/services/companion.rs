@@ -42,7 +42,10 @@
 //! that asked, bound to the exact operation like a PIN approval (`0068`),
 //! and is spent once by the operation itself. The PIN prompt stays on
 //! screen the whole time: the phone is a convenience, never a dependency.
-//! Transport is signed, not encrypted — a passive listener on the shop
+//! Wallet-SMS payloads are additionally encrypted (XChaCha20-Poly1305,
+//! key derived from the per-device secret) so amounts/balances/names are
+//! not plaintext on the LAN; other drafts are signed, not encrypted — a
+//! passive listener on the shop
 //! Wi-Fi can read the description and amount (the same accepted residual
 //! as drafts, below), but cannot forge, replay or alter a decision.
 //!
@@ -530,6 +533,41 @@ pub fn unwrap_device_secret(code: &str, nonce_hex: &str, wrapped_hex: &str) -> O
             },
         )
         .ok()?;
+    String::from_utf8(plain).ok()
+}
+
+/// Wallet-SMS transport encryption: key derived from the per-device
+/// signing key (phone derives it from its secret, PC from the stored
+/// hash — the same bytes), XChaCha20-Poly1305, AAD binds device + draft
+/// so a captured envelope cannot be replayed under another draft/device.
+fn wallet_sms_enc_key(signing_key: &[u8; 32]) -> [u8; 32] {
+    hmac_sha256(signing_key, b"mshop-wallet-sms-enc-v1")
+}
+
+pub fn encrypt_wallet_sms_payload(
+    secret_hex: &str, device_id: &str, draft_id: &str, plaintext: &str,
+) -> Option<String> {
+    let signing = device_signing_key(secret_hex)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&wallet_sms_enc_key(&signing)).ok()?;
+    let nonce = random_bytes::<24>().ok()?;
+    let xnonce = XNonce::try_from(&nonce[..]).ok()?;
+    let aad = format!("mshop-wallet-sms\0{device_id}\0{draft_id}");
+    let data = cipher.encrypt(&xnonce, Payload { msg: plaintext.as_bytes(), aad: aad.as_bytes() }).ok()?;
+    Some(serde_json::json!({"enc":1,"nonce":hex_encode(&nonce),"data":hex_encode(&data)}).to_string())
+}
+
+fn decrypt_wallet_sms_payload(
+    secret_hash_hex: &str, device_id: &str, draft_id: &str, envelope: &str,
+) -> Option<String> {
+    let signing: [u8; 32] = hex_decode(secret_hash_hex)?.try_into().ok()?;
+    let value: serde_json::Value = serde_json::from_str(envelope).ok()?;
+    if value.get("enc")?.as_i64()? != 1 { return None; }
+    let nonce = hex_decode(value.get("nonce")?.as_str()?)?;
+    let data = hex_decode(value.get("data")?.as_str()?)?;
+    let cipher = XChaCha20Poly1305::new_from_slice(&wallet_sms_enc_key(&signing)).ok()?;
+    let xnonce = XNonce::try_from(&nonce[..]).ok()?;
+    let aad = format!("mshop-wallet-sms\0{device_id}\0{draft_id}");
+    let plain = cipher.decrypt(&xnonce, Payload { msg: &data, aad: aad.as_bytes() }).ok()?;
     String::from_utf8(plain).ok()
 }
 
@@ -1354,8 +1392,11 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
         note_auth_failure(&req.peer_ip, now_ms);
         return lan_error(401, "bad device credential");
     }
-    if let Err(reason) = validate_intake_draft(&draft) {
-        return lan_error(400, reason);
+    let is_wallet_sms = draft_kind(&draft) == Some(DraftKind::WalletSms);
+    if !is_wallet_sms {
+        if let Err(reason) = validate_intake_draft(&draft) {
+            return lan_error(400, reason);
+        }
     }
     let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
         return lan_error(503, "storage unavailable");
@@ -1367,6 +1408,22 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
             return response;
         }
     };
+    if is_wallet_sms {
+        // Plaintext wallet fields never travel the LAN: only the
+        // authenticated-encryption envelope is accepted, decrypted here
+        // with the per-device key, then validated like any draft.
+        let Some(secret_hash) = device.secret_hash.as_deref() else {
+            return lan_error(403, "this phone must pair again");
+        };
+        let Some(plain) = decrypt_wallet_sms_payload(secret_hash, &device.id, &draft.id, &draft.wallet_sms_json) else {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return lan_error(400, "wallet SMS payload not encrypted");
+        };
+        draft.wallet_sms_json = plain;
+        if let Err(reason) = validate_intake_draft(&draft) {
+            return lan_error(400, reason);
+        }
+    }
     // Sanitize: nothing the client claims about identity or resolution is
     // trusted. The product is resolved by the desktop (barcode or owner
     // choice), the device name is the authenticated device's, and the
@@ -2721,6 +2778,11 @@ fn lan_push_draft(
     wire.pair_code = String::new();
     wire.product_id = None;
     wire.receipt_id = None;
+    if wire.kind == "wallet_sms" {
+        wire.wallet_sms_json = encrypt_wallet_sms_payload(
+            device_secret, device_id, &wire.id, &wire.wallet_sms_json,
+        ).ok_or_else(|| "رسالة المحفظة ما اتشفرتش".to_string())?;
+    }
     let body =
         serde_json::to_string(&wire).map_err(|_| "المسودة ما اتكتبش بشكل سليم".to_string())?;
     let headers = signed_headers(
@@ -3841,7 +3903,7 @@ async fn accept_wallet_sms_intake(
     let now_ms = Timestamp::now().as_millis();
     let sms = parse_wallet_sms(draft).map_err(|_| CompanionLinkError::IntakeNotReceivable)?;
     let device_id = row.device_id.clone().ok_or(CompanionLinkError::IntakeNotReceivable)?;
-    if decision.fee_override_minor.is_some_and(|f| f < 0) {
+    if decision.fee_override_minor.is_some_and(|f| f < 0 || f > sms.amount_minor) {
         return Err(CompanionLinkError::IntakeNotReceivable);
     }
     let mut tx = pool.begin_with("BEGIN IMMEDIATE").await
@@ -3886,7 +3948,7 @@ async fn accept_wallet_sms_intake(
         "service" => {
             // in = customer withdraw service (wallet +), out = deposit service (wallet -)
             let kind = if sms.direction == "in" { WalletOpKind::Withdraw } else { WalletOpKind::Deposit };
-            if kind == WalletOpKind::Withdraw && fee > sms.amount_minor {
+            if fee < 0 || fee > sms.amount_minor {
                 return Err(CompanionLinkError::IntakeNotReceivable);
             }
             let op = make_op(kind, None, sms.amount_minor, fee, fee_note);
