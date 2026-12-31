@@ -73,8 +73,9 @@ const MAX_LINE_COST_MINOR: i64 = 100_000_000;
 /// shelf actually held, and letting a caller name it would rewrite profit.
 /// A positive cost is a manager's figure (`ManageCatalog`) — a seller adding
 /// a service could otherwise inflate its cost and shrink the shop's profit —
-/// while a seller's service at zero cost is ordinary till work. `None` and
-/// `Some(0)` both mean the line costs nothing, said out loud.
+/// while a seller's service at zero cost needs the owner's approval at sale
+/// time (see the approval gates in `record_sale_…`). `None` and `Some(0)`
+/// both mean the line costs nothing, said out loud.
 fn typed_line_cost_minor(
     session: &Session,
     disposition: Disposition,
@@ -692,22 +693,55 @@ pub async fn record_sale_with_line_prices_and_surcharge(
         clean_customer_id.is_some(),
     )?;
 
-    // Discount approval gate (`ADR-021` §2.3, `ADR-017` §3): if the total
-    // discount exceeds `ui.discount_limit_pct`, spend one owner PIN approval
-    // inside this transaction (after all business validations have passed so
-    // a refused sale does not burn the approval).
-    let approved_by = if discount_exceeds_limit(
+    // Owner-approval gates, spent inside this transaction after all business
+    // validations have passed so a refused sale does not burn the approval:
+    //  - discount over `ui.discount_limit_pct` (`ADR-021` §2.3);
+    //  - a seller (not a manager account — open-shop included) selling a
+    //    quick part/service at zero cost, absent cost included: only with
+    //    the owner's approval, by phone biometric or PIN, bound to the
+    //    zero-cost lines' net total (Peter, 2026-12-31). A manager selling
+    //    at zero cost is unchanged. Historical sales are never revisited.
+    // When both ride one invoice, one approval binds both amounts: kind
+    // `seller_zero_cost_service`, amount = zero-cost total, target =
+    // `sale_discount:<discount_minor>`.
+    let zero_cost_service_total_minor: i64 = pending
+        .iter()
+        .filter(|line| {
+            line.disposition == Disposition::OneOff.as_str()
+                && line.unit_cost_minor == Some(0)
+        })
+        .try_fold(0i64, |sum, line| sum.checked_add(line.line_total_minor))
+        .ok_or(CostError::Overflow)?;
+    let has_zero_cost_service = pending.iter().any(|line| {
+        line.disposition == Disposition::OneOff.as_str() && line.unit_cost_minor == Some(0)
+    });
+    let discount_needs_approval = discount_exceeds_limit(
         gross_subtotal_minor,
         total_discount_minor,
         appearance.discount_limit_pct_num(),
-    ) {
-        let approval = session.require_sensitivity_for(
-            &ApprovalOperation::new(approval_kind::SALE_DISCOUNT).with_amount(total_discount_minor),
-            now,
-        )?;
-        approval_service::consume_in_tx(&mut tx, &session, approval).await?
+    );
+    let approval_operation = if has_zero_cost_service && !session.is_manager_account() {
+        let operation = ApprovalOperation::new(approval_kind::SELLER_ZERO_COST_SERVICE)
+            .with_amount(zero_cost_service_total_minor);
+        Some(if discount_needs_approval {
+            operation.with_target(format!("sale_discount:{total_discount_minor}"))
+        } else {
+            operation
+        })
+    } else if discount_needs_approval {
+        Some(
+            ApprovalOperation::new(approval_kind::SALE_DISCOUNT)
+                .with_amount(total_discount_minor),
+        )
     } else {
         None
+    };
+    let approved_by = match approval_operation {
+        Some(operation) => {
+            let approval = session.require_sensitivity_for(&operation, now)?;
+            approval_service::consume_in_tx(&mut tx, &session, approval).await?
+        }
+        None => None,
     };
 
     let reference = next_reference(&mut tx, &prefix, now).await?;

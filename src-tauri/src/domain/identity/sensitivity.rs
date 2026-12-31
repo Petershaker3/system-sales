@@ -107,6 +107,11 @@ impl ApprovalOperation {
 /// at the command boundary rather than stamped.
 pub mod approval_kind {
     pub const SALE_DISCOUNT: &str = "sale_discount";
+    /// Seller selling a quick part/service at zero cost: owner approval
+    /// bound to the zero-cost lines' net total (Peter, 2026-12-31). When an
+    /// over-limit discount rides the same invoice, the target carries
+    /// `sale_discount:<discount_minor>` so one approval binds both amounts.
+    pub const SELLER_ZERO_COST_SERVICE: &str = "seller_zero_cost_service";
     pub const SALE_CANCEL: &str = "sale_cancel";
     pub const SALE_RETURN: &str = "sale_return";
     pub const SALE_EXCHANGE: &str = "sale_exchange";
@@ -135,7 +140,7 @@ pub mod approval_kind {
     pub const DEVICE_APPROVER_DESIGNATE: &str = "device_approver_designate";
 
     pub const ALL: &[&str] = &[
-        SALE_DISCOUNT, SALE_CANCEL, SALE_RETURN, SALE_EXCHANGE,
+        SALE_DISCOUNT, SELLER_ZERO_COST_SERVICE, SALE_CANCEL, SALE_RETURN, SALE_EXCHANGE,
         STOCK_OPENING_RECEIVE, STOCK_COUNT_RECONCILE, STOCK_OWNER_EDIT,
         USED_PHONE_OPENING, USED_PHONE_PAYOUT, WALLET_OPENING_EDIT,
         BACKUP_RESTORE_SAVED, OWNER_DRAW, DRAWER_EXPENSE,

@@ -26,6 +26,7 @@ import type { SaleExchangeOutcome, SaleLine, SaleOutcome, SaleReturnOutcome } fr
 import { addShortage } from '../../api/shortages';
 import { consumeCompanionScans } from '../../api/companion';
 import { withOwnerApproval } from '../../shell/approval';
+import { openMode } from '../../shell/open-mode';
 import { appearance, discountLimitPctNum, enabledPayMethods } from '../../ui/appearance';
 import { hiddenCount, LIST_PAGE, windowOf } from '../../ui/list-window';
 import { countWord, kindsWord, money, monthsTxt, num, pcsWord } from '../../ui/format';
@@ -122,6 +123,8 @@ const showQuickAction = (id: PosQuickAction): boolean =>
 const linesBox = ref<HTMLElement | null>(null);
 
 const isOwner = computed(() => props.session.role === 'manager');
+/** Manager account, not the open-shop row: zero-cost service approval gate. */
+const isManagerAccount = computed(() => isOwner.value && !openMode.value.active);
 
 // --- the catalogue ---------------------------------------------------------
 
@@ -906,6 +909,12 @@ async function payExactCash(): Promise<void> {
   try {
     const netTotal = totals.value.totalMinor;
     const saleTimestamp = new Date();
+    const approval = cart.saleApproval(
+      invoice.value.lines,
+      discSummary.value.totalDiscountMinor,
+      discountNeedsOwnerBadge.value,
+      isManagerAccount.value
+    );
     const approvalOutcome = await withOwnerApproval(
       () =>
         salesApi.recordSale(
@@ -927,8 +936,8 @@ async function payExactCash(): Promise<void> {
           discSummary.value.invoiceDiscountMinor,
           discSummary.value.surchargeMinor
         ),
-      'موافقة المالك على خصم الفاتورة',
-      { kind: 'sale_discount', amountMinor: discSummary.value.totalDiscountMinor }
+      approval.label,
+      approval.operation
     );
     if (approvalOutcome.status === 'cancelled') return;
     await onPaid(approvalOutcome.value);
@@ -1792,6 +1801,7 @@ const KEYS: readonly [string, string][] = [
       :surcharge-minor="discSummary.surchargeMinor"
       :gross-subtotal-minor="discSummary.grossSubtotalMinor"
       :seller-name="props.session.displayName"
+      :is-manager="isManagerAccount"
       :trade-in-credit-minor="activeTradeIn?.creditMinor ?? 0"
       :trade-in-label="activeTradeIn?.productName ?? null"
       :stock-on-hand="stockOnHandMap"

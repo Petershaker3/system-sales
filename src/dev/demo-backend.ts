@@ -672,6 +672,7 @@ interface DemoBiometricRequest {
 let demoBiometricRequest: DemoBiometricRequest | null = null;
 const DEMO_APPROVAL_DESCRIPTIONS: Record<string, string> = {
   sale_discount: 'خصم على فاتورة بيع',
+  seller_zero_cost_service: 'خدمة سريعة بتكلفة صفر من البائع',
   sale_cancel: 'إلغاء فاتورة بيع',
   sale_return: 'مرتجع من فاتورة بيع',
   sale_exchange: 'استبدال في فاتورة بيع',
@@ -3181,6 +3182,8 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (lines.length === 0) fail('SALE_EMPTY');
     let grossSubtotal = 0;
     let linesNetSubtotal = 0;
+    let zeroCostServiceTotal = 0;
+    let hasZeroCostService = false;
     for (const line of lines) {
       const x = findProduct(line.productId);
       if (x.status !== 'active') fail('SALE_PRODUCT_ARCHIVED');
@@ -3223,6 +3226,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
       }
       grossSubtotal += lineGross;
       linesNetSubtotal += lineGross - lineDisc;
+      if (x.disposition === 'one_off' && (typeof typedCost === 'number' ? typedCost : 0) === 0) {
+        hasZeroCostService = true;
+        zeroCostServiceTotal += lineGross - lineDisc;
+      }
     }
     // A price typed for one sale is a price change in everything but name, so it takes
     // the same authority that may change a model's price (`ADR-013`) — and it writes
@@ -3249,7 +3256,21 @@ const handlers: Record<string, (args: Args) => unknown> = {
     if (typeof confirmed === 'number' && confirmed !== total) fail('SALE_PRICE_CHANGED');
 
     const limitPct = Number(appearance.discountLimitPct ?? '5');
-    if (totalDiscount > 0 && totalDiscount * 100 > grossSubtotal * limitPct) {
+    const discountNeedsApproval =
+      totalDiscount > 0 &&
+      (grossSubtotal <= 0 || totalDiscount * 100 > grossSubtotal * limitPct);
+    // Seller zero-cost quick service: owner approval only (Peter 2026-12-31),
+    // bound to the zero-cost total; an over-limit discount on the same
+    // invoice binds in the target. Manager unchanged.
+    if (hasZeroCostService && !(claimed && current?.role === 'manager')) {
+      spendOwnerApproval(
+        op(
+          'seller_zero_cost_service',
+          discountNeedsApproval ? `sale_discount:${totalDiscount}` : null,
+          zeroCostServiceTotal
+        )
+      );
+    } else if (discountNeedsApproval) {
       spendOwnerApproval(op('sale_discount', null, totalDiscount));
     }
 

@@ -32,6 +32,8 @@ import {
   sharedCart,
   resetSharedCart,
   resetSharedCartForTests,
+  saleApproval,
+  zeroCostServiceTotalMinor,
   switchTo,
   takenImeis,
   totals,
@@ -357,4 +359,24 @@ test('sign-out reset drops held invoices', () => {
   assert.equal(next.invoices.length, 1);
   assert.equal(current(next).lines.length, 0);
   resetSharedCartForTests();
+});
+
+test('seller zero-cost service approval binds to its net total', () => {
+  const lines = [
+    { productId: 's', name: 'نقل بيانات', unitPriceMinor: 10_000, quantity: 2, discountMinor: 1_000, oneOff: true, unitCostMinor: 0 },
+    { productId: 'c', name: 'وصلة', unitPriceMinor: 5_000, quantity: 1 },
+    { productId: 't', name: 'تركيب', unitPriceMinor: 7_000, quantity: 1, oneOff: true, unitCostMinor: 2_000 },
+  ];
+  assert.equal(zeroCostServiceTotalMinor(lines), 19_000);
+  assert.deepEqual(saleApproval(lines, 1_000, false, false).operation, {
+    kind: 'seller_zero_cost_service', amountMinor: 19_000,
+  });
+  // Over-limit discount on the same invoice binds in the target.
+  assert.deepEqual(saleApproval(lines, 9_000, true, false).operation, {
+    kind: 'seller_zero_cost_service', amountMinor: 19_000, target: 'sale_discount:9000',
+  });
+  // Manager unchanged: plain discount descriptor.
+  assert.deepEqual(saleApproval(lines, 9_000, true, true).operation, {
+    kind: 'sale_discount', amountMinor: 9_000,
+  });
 });

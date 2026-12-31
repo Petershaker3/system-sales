@@ -1,8 +1,9 @@
 //! «إضافة قطعة / خدمة» (F7): a quick part/service (`one_off`) sells from the
 //! till with no stock balance, an optional manager-typed cost snapshot on the
 //! line, and returns/cancels that reverse money and cost without ever
-//! restocking. A seller may create and sell one at zero cost; naming a cost
-//! is the manager's authority, because cost is profit's other half.
+//! restocking. A seller may create one, and sell it at zero cost only with
+//! the owner's approval (phone biometric or PIN, bound to the amount);
+//! naming a cost is the manager's authority, because cost is profit's other half.
 
 use std::sync::Arc;
 
@@ -215,17 +216,50 @@ async fn quick_service_sells_with_typed_cost_and_returns_without_restocking() {
 }
 
 #[tokio::test]
-async fn seller_sells_a_service_at_zero_cost_but_cannot_name_a_cost() {
+async fn seller_zero_cost_service_needs_owner_approval_and_cannot_name_a_cost() {
     let shop = shop().await;
     login(&shop, shop.seller).await;
 
     // Creating the quick service itself is till work (Sell), not cataloguing.
     let service = quick(&shop, "نقل بيانات", 10_000).await;
+    // Zero cost without the owner's approval: refused, nothing recorded.
+    // Absent cost is zero cost too — no bypass by omitting it.
+    for costs in [&[Some(0)][..], &[None][..]] {
+        let refused = sell(&shop, &[line(&service, 1)], costs)
+            .await
+            .expect_err("seller zero-cost service without owner approval");
+        assert!(matches!(
+            refused,
+            SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+        ));
+    }
+    // Approval bound to a different amount does not spend.
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SELLER_ZERO_COST_SERVICE).with_amount(9_999))
+        .await
+        .expect("owner approves a different amount");
+    let refused = sell(&shop, &[line(&service, 1)], &[Some(0)])
+        .await
+        .expect_err("approval for another amount must not spend");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+    ));
+    // The exact amount: sells, cost zero, approval spent once.
+    approval::approve_with_owner_pin(&shop.pool, shop.tokens.as_ref(), shop.manager, OWNER_PIN, ApprovalOperation::new(approval_kind::SELLER_ZERO_COST_SERVICE).with_amount(10_000))
+        .await
+        .expect("owner approves zero-cost service");
     let outcome = sell(&shop, &[line(&service, 1)], &[Some(0)])
         .await
-        .expect("seller sells at zero cost");
+        .expect("seller sells at zero cost with owner approval");
     assert_eq!(outcome.total_minor, 10_000);
     assert_eq!(outcome.cost_total_minor, 0);
+    let refused = sell(&shop, &[line(&service, 1)], &[Some(0)])
+        .await
+        .expect_err("the spent approval does not sell a second service");
+    assert!(matches!(
+        refused,
+        SaleServiceError::Identity(DomainError::OwnerApprovalRequired)
+    ));
 
     let refused = sell(&shop, &[line(&service, 1)], &[Some(4_000)])
         .await
@@ -238,6 +272,11 @@ async fn seller_sells_a_service_at_zero_cost_but_cannot_name_a_cost() {
     // A typed cost on a stocked line is refused whoever types it: that cost
     // is what the shelf held, not a number from the counter.
     login(&shop, shop.manager).await;
+    // Manager at zero cost: unchanged, no approval needed.
+    let manager_outcome = sell(&shop, &[line(&service, 1)], &[Some(0)])
+        .await
+        .expect("manager sells at zero cost without approval");
+    assert_eq!(manager_outcome.cost_total_minor, 0);
     let ctx = CatalogContext::new(shop.pool.clone(), shop.tokens.clone());
     let manager_session = session::resolve(&shop.pool, shop.tokens.as_ref())
         .await
