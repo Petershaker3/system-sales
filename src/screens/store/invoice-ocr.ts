@@ -183,6 +183,38 @@ export function matchOcrLines(
 }
 
 /** Why these OCR lines may not join the invoice yet, or ''. */
+/**
+ * Fold the OCR engine's per-line confidence into parsed lines: a line is
+ * only as trustworthy as the weaker of (parser equation check, engine
+ * reading). Engine lines match parsed raws by normalized containment;
+ * unmatched parsed lines take the page's weakest engine line, never a
+ * free pass. Reviewed is recomputed, so a weak engine reading blocks
+ * for owner review exactly like a disagreeing total.
+ */
+export function applyEngineConfidence(
+  lines: readonly OcrLine[],
+  engineLines: readonly { text: string; confidence: number }[],
+): OcrLine[] {
+  if (engineLines.length === 0) {
+    return lines.map((line) => ({ ...line, confidence: Math.min(line.confidence, 0.5), reviewed: false }));
+  }
+  const norm = (s: string): string =>
+    normalizeOcrDigits(s).replace(/\s+/g, ' ').trim().toLocaleLowerCase('ar');
+  const weakest = Math.min(...engineLines.map((l) => l.confidence));
+  return lines.map((line) => {
+    const raw = norm(line.raw);
+    const hits = engineLines.filter((engine) => {
+      const text = norm(engine.text);
+      return text !== '' && (raw.includes(text) || text.includes(raw));
+    });
+    const engineConfidence = hits.length > 0
+      ? Math.min(...hits.map((h) => h.confidence))
+      : weakest;
+    const confidence = Math.min(line.confidence, engineConfidence);
+    return { ...line, confidence, reviewed: confidence >= LOW_CONFIDENCE && line.reviewed };
+  });
+}
+
 export function ocrReviewProblem(lines: readonly OcrLine[]): string {
   if (lines.length === 0) return 'مفيش سطور مقروءة من الفاتورة.';
   // Any unreviewed line blocks, not only low-confidence ones: an owner
