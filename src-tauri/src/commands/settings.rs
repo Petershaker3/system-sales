@@ -126,6 +126,7 @@ pub struct AppearanceDto {
     /// empty means «show them all».
     pub pos_hidden_buttons: String,
     /// Comma-separated expense reasons kept for one-tap entry (`ui.expense_reasons`).
+    pub pos_visible_count: String,
     pub expense_reasons: String,
 }
 
@@ -170,6 +171,7 @@ impl From<Appearance> for AppearanceDto {
             backup_verify: a.backup_verify,
             nav_order: a.nav_order,
             pos_hidden_buttons: a.pos_hidden_buttons,
+            pos_visible_count: a.pos_visible_count,
             expense_reasons: a.expense_reasons,
         }
     }

@@ -98,6 +98,7 @@ pub async fn update(
         AppearanceKey::BackupVerify => validated.backup_verify,
         AppearanceKey::NavOrder => validated.nav_order,
         AppearanceKey::PosHiddenButtons => validated.pos_hidden_buttons,
+        AppearanceKey::PosVisibleCount => validated.pos_visible_count,
         AppearanceKey::ExpenseReasons => validated.expense_reasons,
     };
     let now = Timestamp::now();

@@ -375,6 +375,7 @@ const appearance = {
   // Empty: the till shows every quick action, and the expense chips come from
   // the shop's own history (the two settings added on 2026-11-05).
   posHiddenButtons: '',
+  posVisibleCount: '3',
   expenseReasons: '',
 };
 let shopLogoDataUrl: string | null = null;
@@ -2985,6 +2986,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       'ui.backup_usb_auto': 'backupUsbAuto',
       'ui.backup_verify': 'backupVerify',
       'ui.pos_hidden_buttons': 'posHiddenButtons',
+      'ui.pos_visible_count': 'posVisibleCount',
       'ui.expense_reasons': 'expenseReasons',
     };
     const key = keyMap[rawKey] ?? fail('SETTING_UNKNOWN_KEY');
@@ -3018,6 +3020,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       key === 'backupUsbAuto' ||
       key === 'backupVerify' ||
       key === 'posHiddenButtons' ||
+      key === 'posVisibleCount' ||
       key === 'expenseReasons'
     )
       requireManager(false);

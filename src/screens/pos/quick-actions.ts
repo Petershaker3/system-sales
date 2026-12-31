@@ -194,3 +194,12 @@ export function hiddenButtonsSummary(raw: string): string {
   );
   return `مخفي: ${names.join('، ')}`;
 }
+
+/** Default buttons beside search (Peter: at least three), owner-set 0..7. */
+export const DEFAULT_POS_VISIBLE_COUNT = 3;
+export function parsePosVisibleCount(raw: string): number {
+  const n = Number.parseInt((raw ?? '').trim(), 10);
+  return Number.isInteger(n) && n >= 0 && n <= POS_QUICK_ACTIONS.length
+    ? n
+    : DEFAULT_POS_VISIBLE_COUNT;
+}

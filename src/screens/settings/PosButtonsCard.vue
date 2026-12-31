@@ -21,6 +21,7 @@ import {
 } from '../pos/quick-actions';
 
 const raw = computed(() => appearance.posHiddenButtons);
+const visibleCount = computed(() => appearance.posVisibleCount);
 const summary = computed(() => hiddenButtonsSummary(raw.value));
 const busy = ref(false);
 
@@ -68,6 +69,19 @@ function move(id: PosQuickAction, direction: -1 | 1): void {
   );
 }
 
+async function setVisibleCount(count: string): Promise<void> {
+  if (busy.value || count === visibleCount.value) return;
+  busy.value = true;
+  try {
+    await setAppearance({ posVisibleCount: count });
+    toast(`هيظهر ${count} زرار جنب البحث والباقي في الثلاث نقط`, 'info');
+  } catch (err) {
+    toast(describeError(err), 'err');
+  } finally {
+    busy.value = false;
+  }
+}
+
 function reset(): void {
   void save('', 'رجعت زراير شاشة البيع للترتيب الافتراضي والكل ظاهر');
 }
@@ -81,6 +95,27 @@ function reset(): void {
       الترتيب بيظهروا جنبها والباقي في قائمة الثلاث نقط على الشمال. إخفاء الزرار بيخفي
       الزرار بس، واختصاره من الكيبورد شغال.
     </p>
+
+    <div class="s-row" data-pos-visible-count-row>
+      <div class="t">
+        <b>عدد الزراير جنب البحث</b>
+        <small>الباقي بيروح قائمة الثلاث نقط على الشمال. الافتراضي ٣.</small>
+      </div>
+      <div class="seg" role="group" aria-label="عدد الزراير جنب البحث">
+        <button
+          v-for="count in ['0', '1', '2', '3', '4', '5', '6', '7']"
+          :key="count"
+          type="button"
+          :data-pos-visible-count="count"
+          :class="{ active: visibleCount === count }"
+          :aria-pressed="visibleCount === count"
+          :disabled="busy"
+          @click="setVisibleCount(count)"
+        >
+          {{ count }}
+        </button>
+      </div>
+    </div>
 
     <div
       v-for="row in rows"

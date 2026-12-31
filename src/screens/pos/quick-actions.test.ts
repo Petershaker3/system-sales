@@ -9,6 +9,7 @@ import {
   isQuickActionShown,
   moveQuickAction,
   parsePosButtons,
+  parsePosVisibleCount,
   POS_QUICK_ACTIONS,
   shownPosButtons,
   toggleQuickAction,
@@ -69,4 +70,12 @@ test('camera and IMEI check share one icon', () => {
   const imei = POS_QUICK_ACTIONS.find((action) => action.id === 'imei');
   assert.ok(camera && imei);
   assert.equal(camera.icon, imei.icon);
+});
+
+test('visible count beside search defaults to three and clamps to the setting range', () => {
+  assert.equal(parsePosVisibleCount(''), 3);
+  assert.equal(parsePosVisibleCount('5'), 5);
+  assert.equal(parsePosVisibleCount('0'), 0);
+  assert.equal(parsePosVisibleCount('99'), 3);
+  assert.equal(parsePosVisibleCount('x'), 3);
 });
