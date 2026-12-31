@@ -467,10 +467,7 @@ function receiveMore(productId: string): void {
 
     <!-- الجرد هنا في نفس الشاشة: تدوس «الجرد» تظهر أدواته فوق الأجهزة،
          من غير ما تروح قسم أو نافذة تانية (طلب المالك 2026-12-31). -->
-    <StockCountModal
-      v-if="stockCountOpen"
-      inline
-      context="phones"
+    <StockCountModal v-if="stockCountOpen" inline context="phones"
       @close="stockCountOpen = false"
       @reconciled="() => void load()"
     />

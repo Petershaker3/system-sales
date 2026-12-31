@@ -159,6 +159,36 @@ pub async fn set_phone_details(
     Ok(())
 }
 
+/// Replace a phone product's details in an owner edit (`0060`): all five
+/// columns at once, nulls clear, and the `0017` triggers refuse half a
+/// phone. Unlike [`set_phone_details`] this does not touch `tracking` —
+/// the product already exists and its tracking is not the edit's to change.
+#[allow(clippy::too_many_arguments)]
+pub async fn replace_phone_details(
+    conn: &mut SqliteConnection,
+    product_id: &str,
+    brand_id: Option<&str>,
+    model: Option<&str>,
+    device_type: Option<&str>,
+    storage_gb: Option<i64>,
+    ram_gb: Option<i64>,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE products
+         SET brand_id = ?2, model = ?3, device_type = ?4, storage_gb = ?5, ram_gb = ?6
+         WHERE id = ?1",
+    )
+    .bind(product_id)
+    .bind(brand_id)
+    .bind(model)
+    .bind(device_type)
+    .bind(storage_gb)
+    .bind(ram_gb)
+    .execute(&mut *conn)
+    .await?;
+    Ok(())
+}
+
 /// A live product that is already this phone — the same company, model
 /// (whatever the case), storage and RAM — as `(id, name)`.
 pub async fn find_phone(

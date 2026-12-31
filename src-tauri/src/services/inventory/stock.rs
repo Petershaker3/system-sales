@@ -44,6 +44,7 @@ use std::fmt;
 
 use sqlx::SqlitePool;
 
+use crate::data::repositories::catalog::brand as brand_repo;
 use crate::data::repositories::catalog::product as product_repo;
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::inventory::stock as repo;
@@ -2168,11 +2169,20 @@ pub async fn position(
 ) -> Result<StockPositionView, StockServiceError> {
     let session = identity_session::resolve(pool, tokens).await?;
     session.authorize(Permission::ManageInventory)?;
-    if session.authorize(Permission::ViewCostAndProfit).is_err() {
-        session.require_sensitivity_for(
-            &ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT).with_target(product_id),
-            Timestamp::now(),
-        )?;
+    if let Err(refused) = session.authorize(Permission::ViewCostAndProfit) {
+        // The scoped exception above: a pending approval for editing this
+        // product opens the read. Without one, the original refusal stands
+        // (reauthentication for a plain manager login, permission for a
+        // seller) — the approval check must not mask it with
+        // OWNER_APPROVAL_REQUIRED, or the screen prompts for a PIN where a
+        // password was asked for.
+        session
+            .require_sensitivity_for(
+                &ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT)
+                    .with_target(product_id),
+                Timestamp::now(),
+            )
+            .map_err(|_| refused)?;
     }
 
     let mut conn = pool.acquire().await.map_err(|_| DomainError::StorageUnavailable)?;
@@ -3535,16 +3545,15 @@ pub async fn owner_edit_stock(
     };
     if let Some(phone) = &input.phone {
         // Same transaction: a bad brand/type rolls the whole edit back.
-        sqlx::query(
-            "UPDATE products SET brand_id = ?, model = ?, device_type = ?,              storage_gb = ?, ram_gb = ? WHERE id = ?",
+        brand_repo::replace_phone_details(
+            &mut tx,
+            product_id,
+            phone.brand_id.as_deref(),
+            phone.model.as_deref().map(str::trim).filter(|m| !m.is_empty()),
+            phone.device_type.as_deref(),
+            phone.storage_gb,
+            phone.ram_gb,
         )
-        .bind(&phone.brand_id)
-        .bind(phone.model.as_deref().map(str::trim).filter(|m| !m.is_empty()))
-        .bind(&phone.device_type)
-        .bind(phone.storage_gb)
-        .bind(phone.ram_gb)
-        .bind(product_id)
-        .execute(&mut *tx)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
     }
