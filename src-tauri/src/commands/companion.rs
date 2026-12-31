@@ -239,6 +239,16 @@ pub async fn companion_clear_outbox(
     Ok(use_cases::clear_outbox(&ctx.pool, ctx.tokens.as_ref()).await?)
 }
 
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WalletSmsDecisionDto {
+    pub wallet_id: String,
+    pub classification: String,
+    pub fee_override_minor: Option<i64>,
+    pub fee_reason: String,
+    pub apply_discrepancy_adjustment: bool,
+}
+
 /// Apply one captured draft, through the ordinary audited receipt (`ADR-042`).
 #[tauri::command]
 pub async fn companion_accept_intake(
@@ -246,14 +256,20 @@ pub async fn companion_accept_intake(
     catalog: State<'_, CatalogContext>,
     app: AppHandle,
     intake_id: String,
+    wallet_decision: Option<WalletSmsDecisionDto>,
 ) -> Result<CompanionIntakeApplied, CompanionCommandError> {
     let data_dir = resolve_data_dir(&app)?;
-    let (status, draft) = use_cases::accept_intake(
+    let (status, draft) = use_cases::accept_intake_decision(
         &ctx.pool,
         ctx.tokens.as_ref(),
         catalog.inner(),
         &data_dir,
         &intake_id,
+        wallet_decision.map(|d| use_cases::WalletSmsDecision {
+            wallet_id: d.wallet_id, classification: d.classification,
+            fee_override_minor: d.fee_override_minor, fee_reason: d.fee_reason,
+            apply_discrepancy_adjustment: d.apply_discrepancy_adjustment,
+        }),
     )
     .await?;
     Ok(CompanionIntakeApplied { status, draft })

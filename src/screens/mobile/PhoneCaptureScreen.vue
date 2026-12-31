@@ -50,6 +50,8 @@ import {
   validateCaptureDraft,
   validateExpenseDraft,
 } from './companion.ts';
+import { buildWalletSmsDraft } from './wallet-sms.ts';
+import { drainWalletSms, requestSmsPermission, setSmsOptIn, smsStatus } from '../../api/wallet-sms.ts';
 
 const props = defineProps<{
   session: Session;
@@ -534,6 +536,7 @@ async function saveCapture(): Promise<void> {
     invoiceNoNumber: false,
     invoiceReviewedBy: null,
     invoiceReviewedAt: null,
+    walletSmsJson: '', walletSmsDiscrepancyMinor: null,
   };
   saving.value = true;
   try {
@@ -599,6 +602,7 @@ async function saveExpense(): Promise<void> {
     invoiceNoNumber: false,
     invoiceReviewedBy: null,
     invoiceReviewedAt: null,
+    walletSmsJson: '', walletSmsDiscrepancyMinor: null,
   };
   expenseSaving.value = true;
   try {
@@ -622,6 +626,73 @@ async function saveExpense(): Promise<void> {
   }
 }
 
+const smsGranted = ref(false);
+const smsOptedIn = ref(false);
+const smsLabel = ref(localStorage.getItem('walletSmsLabel') ?? '');
+const smsBusy = ref(false);
+let smsTick = 0;
+
+async function refreshSmsStatus(): Promise<void> {
+  try {
+    const status = await smsStatus();
+    smsGranted.value = status.granted;
+    smsOptedIn.value = status.optedIn;
+  } catch { smsGranted.value = false; smsOptedIn.value = false; }
+}
+
+async function enableWalletSms(): Promise<void> {
+  smsBusy.value = true;
+  try {
+    await setSmsOptIn(true);
+    const status = await requestSmsPermission();
+    smsGranted.value = status.granted;
+    smsOptedIn.value = true;
+    toast(status.granted ? 'رسايل المحافظ مفعّلة' : 'وافق على إذن الرسايل من نافذة النظام وبعدين دوس تاني', 'info');
+    if (status.granted) await syncWalletSms();
+  } catch (error) { toast(describeError(error), 'err'); }
+  finally { smsBusy.value = false; }
+}
+
+async function disableWalletSms(): Promise<void> {
+  await setSmsOptIn(false).catch(() => undefined);
+  smsOptedIn.value = false;
+  toast('رسايل المحافظ وقفت — مفيش قراءة ولا بعته', 'info');
+}
+
+async function syncWalletSms(): Promise<void> {
+  if (smsBusy.value) return;
+  smsBusy.value = true;
+  try {
+    localStorage.setItem('walletSmsLabel', smsLabel.value.trim());
+    const since = Number(localStorage.getItem('walletSmsSince') ?? '0') || (Date.now() - 7 * 24 * 3600_000);
+    const messages = await drainWalletSms(since);
+    let saved = 0;
+    let newest = since;
+    for (const raw of messages) {
+      newest = Math.max(newest, raw.dateMs);
+      const sms = await buildWalletSmsDraft(raw, smsLabel.value);
+      if (sms === null) continue;
+      const draft: CompanionIntakeDraft = {
+        id: '', kind: 'wallet_sms', pairCode: hostCode.value.trim(),
+        deviceName: deviceName.value, createdAt: 0, disposition: 'quantity',
+        productName: '', barcode: '', quantity: 1, unitCostMinor: 0,
+        imeis: [], photos: [], productId: null, receiptId: null,
+        pushedAt: null, pushError: null, note: null,
+        expenseCategory: '', expenseAmountMinor: 0, expensePaidFrom: '', expenseNote: '',
+        invoiceLinesJson: '', invoicePaidMinor: 0, invoiceDocumentRef: '',
+        invoiceNoNumber: false, invoiceReviewedBy: null, invoiceReviewedAt: null,
+        walletSmsJson: JSON.stringify(sms), walletSmsDiscrepancyMinor: null,
+      };
+      companion.value = await companionSaveCapture(draft);
+      saved++;
+    }
+    localStorage.setItem('walletSmsSince', String(newest));
+    if (saved > 0 && storedHost.value !== '') await pushAll();
+    else if (saved > 0) toast(`${dg(saved)} رسالة محفظة مستنية الربط`, 'ok');
+  } catch (error) { toast(describeError(error), 'err'); }
+  finally { smsBusy.value = false; }
+}
+
 async function clearDelivered(): Promise<void> {
   try {
     companion.value = await companionClearOutbox();
@@ -633,6 +704,7 @@ async function clearDelivered(): Promise<void> {
 
 onMounted(() => {
   void loadAll().then(() => tryoutLink());
+  void refreshSmsStatus();
   void pollApproval();
   ticker = setInterval(() => {
     nowMs.value = Date.now();
@@ -640,6 +712,8 @@ onMounted(() => {
       .then((status) => (companion.value = status))
       .catch(() => undefined);
     void pollApproval();
+    smsTick++;
+    if (smsTick % 12 === 0 && smsOptedIn.value && smsGranted.value) void syncWalletSms();
   }, 2_500);
 });
 
@@ -1152,6 +1226,32 @@ async function tryoutLink(): Promise<void> {
         <span class="muted">
           بيتحفظ هنا مع باقي اللي مستني — وبيتبعت للكمبيوتر بنفس زر «ابعت للكمبيوتر» تحت.
         </span>
+      </div>
+    </section>
+
+    <section class="card" data-wallet-sms-card>
+      <div class="card-h"><h3>رسايل المحافظ والبنك</h3></div>
+      <p class="muted">
+        اختياري: بيقرا بس رسايل VF-Cash وet money وQNB EGYPT، وبيبعت العملية
+        للكمبيوتر مستنية موافقتك في قسم المحافظ. نص الرسالة نفسه وأي كود ما
+        بيطلعوش من الموبايل، والعروض ما بتتحسبش.
+      </p>
+      <div class="field">
+        <label class="lbl">اسم الحساب على الموبايل ده (لتمييزه عن غيره)</label>
+        <input v-model="smsLabel" class="in" placeholder="مثلاً: فودافون المحل" data-wallet-sms-label />
+      </div>
+      <div class="row" style="gap: 8px; margin-top: 8px">
+        <button v-if="!smsOptedIn || !smsGranted" type="button" class="btn primary" :disabled="smsBusy" data-wallet-sms-enable @click="enableWalletSms">
+          فعّل رسايل المحافظ
+        </button>
+        <template v-else>
+          <button type="button" class="btn primary" :disabled="smsBusy" data-wallet-sms-sync @click="syncWalletSms">
+            ابعت الجديد للكمبيوتر
+          </button>
+          <button type="button" class="btn ghost" :disabled="smsBusy" data-wallet-sms-disable @click="disableWalletSms">
+            وقّفها
+          </button>
+        </template>
       </div>
     </section>
 

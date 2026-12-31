@@ -1,0 +1,15 @@
+[package]
+name = "tauri-plugin-wallet-sms"
+version = "0.1.0"
+description = "Opt-in wallet/bank SMS reader (VF-Cash, et money, QNB EGYPT only) for the companion."
+edition = "2021"
+rust-version = "1.98.1"
+links = "tauri-plugin-wallet-sms"
+
+[dependencies]
+tauri = { version = "=2.12.0" }
+serde = { version = "~1.0.229", features = ["derive"] }
+serde_json = "~1.0.145"
+
+[build-dependencies]
+tauri-plugin = { version = "=2.7.1", features = ["build"] }

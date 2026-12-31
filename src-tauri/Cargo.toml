@@ -27,6 +27,8 @@ tauri-plugin-dialog = "=2.8.4"
 # (`0070`, `ADR-062`). Local path, no new registry dependency; its only
 # Android library is androidx.biometric, declared in its build.gradle.kts.
 tauri-plugin-biometric-approval = { path = "plugins/biometric-approval" }
+# In-repo plugin: opt-in wallet/bank SMS reader (`0073`).
+tauri-plugin-wallet-sms = { path = "plugins/wallet-sms" }
 
 # Persistence lives under src-tauri/src/data/repositories/ and is the ONLY
 # place SQLx may appear. src-tauri/src/domain/ must not depend on it.

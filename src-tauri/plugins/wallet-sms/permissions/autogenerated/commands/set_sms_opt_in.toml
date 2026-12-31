@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-set-sms-opt-in"
+description = "Enables the set_sms_opt_in command without any pre-configured scope."
+commands.allow = ["set_sms_opt_in"]
+
+[[permission]]
+identifier = "deny-set-sms-opt-in"
+description = "Denies the set_sms_opt_in command without any pre-configured scope."
+commands.deny = ["set_sms_opt_in"]

@@ -1125,3 +1125,149 @@ async fn a_reviewed_paper_invoice_lands_in_stock_once_with_confirmation() {
     ).await.expect_err("unverifiable stock is never a success");
     assert_eq!(reaccept.code(), "COMPANION_INVOICE_CONFIRMATION_FAILED");
 }
+
+fn wallet_sms_body(id: &str, identity: &str, account: &str, amount: i64, balance: i64, occurred: i64) -> String {
+    let sms = serde_json::json!({
+        "messageIdentity": identity,
+        "accountKey": account,
+        "accountLabel": "المحل",
+        "sender": "VF-Cash",
+        "direction": "in",
+        "amountMinor": amount,
+        "feeMinor": 0,
+        "balanceAfterMinor": balance,
+        "occurredAt": occurred,
+        "counterpartyName": "",
+        "counterpartyNumber": "",
+        "reference": "",
+    });
+    serde_json::json!({
+        "id": id,
+        "kind": "wallet_sms",
+        "deviceName": "موبايل بيتر",
+        "disposition": "quantity",
+        "productName": "",
+        "barcode": "",
+        "quantity": 1,
+        "unitCostMinor": 0,
+        "imeis": [],
+        "photos": [],
+        "walletSmsJson": sms.to_string(),
+    })
+    .to_string()
+}
+
+#[tokio::test]
+async fn wallet_sms_pending_dedupe_replay_and_zero_fee_approval() {
+    let (pool, tokens) = signed_in_manager().await;
+    let ip = "192.168.1.60";
+    let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
+    let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", ip).await;
+    let identity = "a".repeat(64);
+    let body = wallet_sms_body("sms-1", &identity, "VF-Cash:sim1", 100_000, 500_000, now_ms() - 60_000);
+
+    // Unsigned attacker push is refused; nothing pending.
+    let unsigned = companion::handle_lan_request(&pool, &LanRequest {
+        method: "POST".to_string(),
+        path: "/api/companion/intake".to_string(),
+        body: body.clone(),
+        peer_ip: "192.168.1.99".to_string(),
+        device_id: device_id.clone(),
+        ..Default::default()
+    }).await;
+    assert_ne!(unsigned.status, 202);
+
+    let taken = signed_intake(&pool, &device_id, &secret, body.clone(), ip, "sms-nonce-1-padpad").await;
+    assert_eq!(taken.status, 202, "{}", taken.body);
+    // Replay of the captured signed request (same nonce) is refused.
+    let replay = signed_intake(&pool, &device_id, &secret, body.clone(), ip, "sms-nonce-1-padpad").await;
+    assert_ne!(replay.status, 202, "replay must be refused: {}", replay.body);
+    // Same message identity under a fresh draft id dedupes, no second pending.
+    let dup_body = wallet_sms_body("sms-1-again", &identity, "VF-Cash:sim1", 100_000, 500_000, now_ms() - 60_000);
+    let dup = signed_intake(&pool, &device_id, &secret, dup_body, ip, "sms-nonce-2-padpad").await;
+    assert_eq!(dup.status, 202);
+    assert!(dup.body.contains("\"duplicate\":true"), "{}", dup.body);
+
+    let inbox = companion::overview(&pool, tokens.as_ref()).await.expect("inbox");
+    assert_eq!(inbox.pending_intakes.len(), 1);
+    assert_eq!(inbox.pending_intakes[0].kind, "wallet_sms");
+
+    // Another paired phone claiming the same identity is refused, not merged.
+    let status2 = companion::overview(&pool, tokens.as_ref()).await.expect("overview2");
+    let (device2, secret2) = pair_phone(&pool, &status2.pair_code, "موبايل تاني", "192.168.1.61").await;
+    let stolen = wallet_sms_body("sms-stolen", &identity, "VF-Cash:sim9", 100_000, 500_000, now_ms() - 60_000);
+    let refused = signed_intake(&pool, &device2, &secret2, stolen, "192.168.1.61", "sms-nonce-3-padpad").await;
+    assert_eq!(refused.status, 409, "{}", refused.body);
+
+    // Owner approves as a customer service with explicit zero fee.
+    let decision = companion::WalletSmsDecision {
+        wallet_id: "vf".to_string(),
+        classification: "service".to_string(),
+        fee_override_minor: Some(0),
+        fee_reason: "زبون المحل".to_string(),
+        apply_discrepancy_adjustment: false,
+    };
+    let data_dir = std::env::temp_dir();
+    let catalog = CatalogContext::new(pool.clone(), tokens.clone());
+    let (_status, applied) = companion::accept_intake_decision(&pool, tokens.as_ref(), &catalog, &data_dir, "sms-1", Some(decision.clone()))
+        .await
+        .expect("accept wallet sms");
+    assert!(applied.note.as_deref().unwrap_or("").contains("المحافظ"));
+    let (kind, fee): (String, i64) = sqlx::query_as(
+        "SELECT kind, fee_minor FROM wallet_ops WHERE reference = ?1",
+    )
+    .bind(&identity)
+    .fetch_one(&pool)
+    .await
+    .expect("posted op");
+    assert_eq!(kind, "withdraw");
+    assert_eq!(fee, 0, "«من غير رسوم» posts fee zero");
+
+    // Second approval of the same intake cannot post again.
+    let _ = companion::accept_intake_decision(&pool, tokens.as_ref(), &catalog, &data_dir, "sms-1", Some(decision)).await;
+    let ops: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM wallet_ops WHERE reference = ?1")
+        .bind(&identity)
+        .fetch_one(&pool)
+        .await
+        .expect("count ops");
+    assert_eq!(ops, 1);
+}
+
+#[tokio::test]
+async fn wallet_sms_discrepancy_posts_append_only_adjustment() {
+    let (pool, tokens) = signed_in_manager().await;
+    let ip = "192.168.1.62";
+    let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
+    let (device_id, secret) = pair_phone(&pool, &status.pair_code, "موبايل بيتر", ip).await;
+    let t0 = now_ms() - 120_000;
+    let first = wallet_sms_body("sms-a", &"b".repeat(64), "VF-Cash:sim1", 100_000, 500_000, t0);
+    assert_eq!(signed_intake(&pool, &device_id, &secret, first, ip, "sms-nonce-a-padpad").await.status, 202);
+    // Balance should be 600_000 after +100_000; SMS says 590_000: gap -10_000.
+    let second = wallet_sms_body("sms-b", &"c".repeat(64), "VF-Cash:sim1", 100_000, 590_000, t0 + 60_000);
+    assert_eq!(signed_intake(&pool, &device_id, &secret, second, ip, "sms-nonce-b-padpad").await.status, 202);
+
+    let inbox = companion::overview(&pool, tokens.as_ref()).await.expect("inbox");
+    let gap_draft = inbox.pending_intakes.iter().find(|d| d.id == "sms-b").expect("sms-b pending");
+    assert_eq!(gap_draft.wallet_sms_discrepancy_minor, Some(-10_000));
+
+    let decision = companion::WalletSmsDecision {
+        wallet_id: "vf".to_string(),
+        classification: "already_recorded".to_string(),
+        fee_override_minor: None,
+        fee_reason: String::new(),
+        apply_discrepancy_adjustment: true,
+    };
+    let data_dir = std::env::temp_dir();
+    let catalog = CatalogContext::new(pool.clone(), tokens.clone());
+    companion::accept_intake_decision(&pool, tokens.as_ref(), &catalog, &data_dir, "sms-b", Some(decision))
+        .await
+        .expect("accept with adjustment");
+    let (kind, amount): (String, i64) = sqlx::query_as(
+        "SELECT kind, amount_minor FROM wallet_ops WHERE kind = 'adjust'",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("adjustment op");
+    assert_eq!(kind, "adjust");
+    assert_eq!(amount, -10_000);
+}

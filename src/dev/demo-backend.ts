@@ -1112,7 +1112,9 @@ interface DemoIntakeDraft {
   id: string;
   source: 'phone' | 'scanner';
   /** `'product'` or `'expense'`; one queue, two destinations (`ADR-043`). */
-  kind: 'product' | 'expense';
+  kind: 'product' | 'expense' | 'wallet_sms' | 'invoice_ocr';
+  walletSmsJson?: string;
+  walletSmsDiscrepancyMinor?: number | null;
   expenseCategory: string | null;
   expenseAmountMinor: number;
   expensePaidFrom: 'drawer' | 'outside' | null;
@@ -1178,6 +1180,7 @@ function demoIntakeDto(d: DemoIntakeDraft) {
     invoiceNoNumber: false,
     invoiceReviewedBy: null,
     invoiceReviewedAt: null,
+    walletSmsJson: d.walletSmsJson ?? '', walletSmsDiscrepancyMinor: d.walletSmsDiscrepancyMinor ?? null,
   };
 }
 
@@ -1297,6 +1300,7 @@ interface DemoWallet {
   hidden: boolean;
   isCustom: boolean;
   createdAt: number;
+  feeMode: string; feeFixedMinor: number; feePercentBp: number; feeMinMinor: number; feeTiers: string;
 }
 
 interface DemoWalletOp {
@@ -1344,7 +1348,7 @@ const demoWallets: DemoWallet[] = [
     sort: 1,
     hidden: false,
     isCustom: false,
-    createdAt: 1,
+    createdAt: 1, feeMode: 'global', feeFixedMinor: 0, feePercentBp: 0, feeMinMinor: 0, feeTiers: '',
   },
   {
     id: 'et',
@@ -1361,7 +1365,7 @@ const demoWallets: DemoWallet[] = [
     sort: 2,
     hidden: false,
     isCustom: false,
-    createdAt: 1,
+    createdAt: 1, feeMode: 'global', feeFixedMinor: 0, feePercentBp: 0, feeMinMinor: 0, feeTiers: '',
   },
   {
     id: 'or',
@@ -1378,7 +1382,7 @@ const demoWallets: DemoWallet[] = [
     sort: 3,
     hidden: false,
     isCustom: false,
-    createdAt: 1,
+    createdAt: 1, feeMode: 'global', feeFixedMinor: 0, feePercentBp: 0, feeMinMinor: 0, feeTiers: '',
   },
   {
     id: 'we',
@@ -1395,7 +1399,7 @@ const demoWallets: DemoWallet[] = [
     sort: 4,
     hidden: false,
     isCustom: false,
-    createdAt: 1,
+    createdAt: 1, feeMode: 'global', feeFixedMinor: 0, feePercentBp: 0, feeMinMinor: 0, feeTiers: '',
   },
   {
     id: 'ip',
@@ -1412,7 +1416,7 @@ const demoWallets: DemoWallet[] = [
     sort: 5,
     hidden: false,
     isCustom: false,
-    createdAt: 1,
+    createdAt: 1, feeMode: 'global', feeFixedMinor: 0, feePercentBp: 0, feeMinMinor: 0, feeTiers: '',
   },
 ];
 
@@ -6235,7 +6239,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
       sort: maxSort + 1,
       hidden: false,
       isCustom: true,
-      createdAt: now(),
+      createdAt: now(), feeMode: 'global', feeFixedMinor: 0, feePercentBp: 0, feeMinMinor: 0, feeTiers: '',
     };
     demoWallets.push(wallet);
     return { ...wallet };
@@ -6287,6 +6291,11 @@ const handlers: Record<string, (args: Args) => unknown> = {
     w.company = company || null;
     w.sort = numArg(args, 'sort');
     w.hidden = Boolean(args?.['hidden']);
+    w.feeMode = str(args, 'feeMode') || 'global';
+    w.feeFixedMinor = Math.max(0, numArg(args, 'feeFixedMinor'));
+    w.feePercentBp = Math.max(0, numArg(args, 'feePercentBp'));
+    w.feeMinMinor = Math.max(0, numArg(args, 'feeMinMinor'));
+    w.feeTiers = str(args, 'feeTiers');
     return { ...w };
   },
   delete_wallet: (args) => {
@@ -7285,6 +7294,28 @@ const handlers: Record<string, (args: Args) => unknown> = {
       throw { code: 'COMPANION_INTAKE_GONE', message: 'المسودة دي اتعملها حاجة من قبل كده.' };
     }
     const draft = demoIntakes[idx]!;
+    if (draft.kind === 'wallet_sms') {
+      const decision = (args?.['walletDecision'] ?? {}) as Record<string, unknown>;
+      const sms = JSON.parse(draft.walletSmsJson || '{}') as Record<string, unknown>;
+      const classification = String(decision['classification'] ?? 'service');
+      if (classification !== 'already_recorded') {
+        const direction = String(sms['direction'] ?? 'in');
+        const kind = classification === 'service'
+          ? (direction === 'in' ? 'withdraw' : 'deposit')
+          : classification === 'owner_in' ? 'topup' : 'unload';
+        demoWalletOps.push({
+          id: newId('wop'), walletId: String(decision['walletId'] ?? 'vf'), toWalletId: null,
+          kind: kind as DemoWalletOp['kind'], via: kind === 'topup' || kind === 'unload' ? 'out' : null,
+          serviceType: null, reference: String(sms['messageIdentity'] ?? ''),
+          amountMinor: Number(sms['amountMinor'] ?? 0),
+          feeMinor: typeof decision['feeOverrideMinor'] === 'number' ? decision['feeOverrideMinor'] : 0,
+          note: decision['feeOverrideMinor'] === 0 ? 'من غير رسوم' : 'رسالة محفظة',
+          createdAt: Number(sms['occurredAt'] ?? now()), createdBy: 'demo', requestId: `wallet-sms:${String(sms['messageIdentity'] ?? draft.id)}`,
+        } as DemoWalletOp);
+      }
+      demoIntakes.splice(idx, 1);
+      return { status: demoCompanionStatusDto(), draft: { ...demoIntakeDto(draft), note: 'اتسجلت في المحافظ (عرض)' } };
+    }
     if (draft.kind === 'expense') {
       // The desktop is what writes money down (`ADR-043`): the same handler the
       // expenses screen calls, so a phone draft cannot take a shortcut.
@@ -7465,6 +7496,10 @@ const handlers: Record<string, (args: Args) => unknown> = {
   'plugin:biometric-approval|sign_challenge': () => ({
     signature: 'demo-simulation-no-signature',
   }),
+  'plugin:wallet-sms|sms_status': () => ({ granted: false, optedIn: false }),
+  'plugin:wallet-sms|request_sms_permission': () => ({ granted: false, optedIn: false }),
+  'plugin:wallet-sms|set_sms_opt_in': () => ({ granted: false, optedIn: false }),
+  'plugin:wallet-sms|drain_wallet_sms': () => ({ messages: [] }),
 };
 
 /** Install the stand-in backend. Call once, before the app mounts. */

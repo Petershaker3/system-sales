@@ -127,6 +127,7 @@ async fn wallet_balance_and_shift_drawer_reflect_deposits_withdrawals_bills_soft
             sort: 1,
             hidden: false,
             opening_reason: Some("رصيد المحفظة الفعلي أول التشغيل".to_owned()),
+            ..Default::default()
         },
     )
     .await
@@ -441,6 +442,7 @@ async fn two_numbers_of_one_company_keep_their_own_money() {
             sort: second.sort,
             hidden: false,
             opening_reason: None,
+            ..Default::default()
         },
     )
     .await
@@ -576,6 +578,7 @@ async fn every_money_flow_names_the_number_that_took_it() {
             sort: second.sort,
             hidden: false,
             opening_reason: None,
+            ..Default::default()
         },
     )
     .await
@@ -1099,6 +1102,7 @@ async fn opening_balance_change_needs_reason_and_owner_pin_and_posts_an_adjustme
         sort: 1,
         hidden: false,
         opening_reason: opening_reason.map(str::to_owned),
+    ..Default::default()
     };
 
     // No reason: refused before the PIN is even asked for.

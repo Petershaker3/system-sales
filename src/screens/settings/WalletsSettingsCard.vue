@@ -54,6 +54,7 @@ interface EditableWalletRow {
   /** Opening balance as loaded; changing it needs `openingReason`. */
   originalOpeningMinor: number;
   openingReason: string;
+  feeMode: string; feeFixedEgp: string; feePercent: string; feeMinEgp: string; feeTiers: string;
 }
 
 const rows = ref<EditableWalletRow[]>([]);
@@ -138,6 +139,9 @@ function summaryToRow(ws: WalletSummary): EditableWalletRow {
     balanceMinor: ws.balanceMinor,
     originalOpeningMinor: w.openingBalanceMinor,
     openingReason: '',
+    feeMode: w.feeMode ?? 'global', feeFixedEgp: moneyInputValue(w.feeFixedMinor ?? 0),
+    feePercent: String((w.feePercentBp ?? 0) / 100), feeMinEgp: moneyInputValue(w.feeMinMinor ?? 0),
+    feeTiers: w.feeTiers ?? '',
   };
 }
 
@@ -195,6 +199,11 @@ async function saveWalletRow(
       company: row.company.trim() || null,
       sort: row.sort,
       hidden: row.hidden,
+      feeMode: row.feeMode,
+      feeFixedMinor: Math.max(0, parseMoney(row.feeFixedEgp) ?? 0),
+      feePercentBp: Math.round(Math.max(0, Number(row.feePercent) || 0) * 100),
+      feeMinMinor: Math.max(0, parseMoney(row.feeMinEgp) ?? 0),
+      feeTiers: row.feeTiers.trim(),
     }), `تعديل الرصيد الافتتاحي لمحفظة ${row.name}`, {
       kind: 'wallet_opening_edit',
       target: row.id,
@@ -629,6 +638,31 @@ async function saveAutoFeeSettings(): Promise<void> {
                 {{ opt.name }}
               </option>
             </select>
+          </div>
+          <div class="field">
+            <label class="lbl">عمولة المحفظة دي</label>
+            <select v-model="view.row.feeMode" class="in" :data-wal-fee-mode="view.row.id">
+              <option value="global">الافتراضي العام</option>
+              <option value="fixed">مبلغ ثابت</option>
+              <option value="percent">نسبة بحد أدنى</option>
+              <option value="tiers">شرائح خاصة</option>
+            </select>
+          </div>
+          <div v-if="view.row.feeMode === 'fixed'" class="field">
+            <label class="lbl">العمولة الثابتة ({{ moneyUnitWord() }})</label>
+            <input v-model="view.row.feeFixedEgp" class="in mono" dir="ltr" inputmode="numeric" />
+          </div>
+          <div v-if="view.row.feeMode === 'percent'" class="field">
+            <label class="lbl">النسبة ٪</label>
+            <input v-model="view.row.feePercent" class="in mono" dir="ltr" inputmode="decimal" />
+          </div>
+          <div v-if="view.row.feeMode === 'percent'" class="field">
+            <label class="lbl">أقل عمولة ({{ moneyUnitWord() }})</label>
+            <input v-model="view.row.feeMinEgp" class="in mono" dir="ltr" inputmode="numeric" />
+          </div>
+          <div v-if="view.row.feeMode === 'tiers'" class="field">
+            <label class="lbl">شرائح: لحد:نسبة:أقل، مثال 500:1:5,*:2:10</label>
+            <input v-model="view.row.feeTiers" class="in mono" dir="ltr" />
           </div>
           <div
             v-if="(parseMoney(view.row.openingEgp) ?? 0) !== view.row.originalOpeningMinor"

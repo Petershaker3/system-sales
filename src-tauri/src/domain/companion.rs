@@ -500,6 +500,9 @@ pub struct CompanionIntakeDraft {
     /// a phone can never claim the owner already reviewed its draft.
     pub invoice_reviewed_by: Option<String>,
     pub invoice_reviewed_at: Option<i64>,
+    /// Wallet-SMS drafts only (`0073`): JSON parsed SMS, no raw body/OTP.
+    pub wallet_sms_json: String,
+    pub wallet_sms_discrepancy_minor: Option<i64>,
 }
 
 /// Why the responder refuses a draft before it queues anything.
@@ -516,8 +519,9 @@ pub fn validate_intake_draft(draft: &CompanionIntakeDraft) -> Result<(), &'stati
     match draft_kind(draft) {
         Some(DraftKind::Expense) => validate_expense_draft(draft),
         Some(DraftKind::InvoiceOcr) => validate_invoice_ocr_draft(draft),
+        Some(DraftKind::WalletSms) => validate_wallet_sms_draft(draft),
         Some(DraftKind::Product) => validate_product_draft(draft),
-        None => Err("a draft is a product, an expense, or an invoice"),
+        None => Err("a draft is a product, an expense, an invoice, or a wallet SMS"),
     }
 }
 
@@ -528,6 +532,7 @@ pub enum DraftKind {
     Product,
     Expense,
     InvoiceOcr,
+    WalletSms,
 }
 
 /// Read the kind. An empty field is a product (drafts stored before expenses
@@ -538,6 +543,7 @@ pub fn draft_kind(draft: &CompanionIntakeDraft) -> Option<DraftKind> {
         "" | "product" => Some(DraftKind::Product),
         "expense" => Some(DraftKind::Expense),
         "invoice_ocr" => Some(DraftKind::InvoiceOcr),
+        "wallet_sms" => Some(DraftKind::WalletSms),
         _ => None,
     }
 }
@@ -634,6 +640,60 @@ fn validate_invoice_ocr_draft(draft: &CompanionIntakeDraft) -> Result<(), &'stat
         return Err("too many photos in one draft");
     }
     parse_invoice_ocr_lines(draft).map(|_| ())
+}
+
+/// One parsed wallet/bank SMS (`0073`). Raw SMS body never crosses: the
+/// phone parses, drops promo/OTP text, and sends only these fields plus a
+/// SHA-256 message identity for dedupe.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", default)]
+pub struct WalletSmsDraft {
+    pub message_identity: String,
+    /// Stable per-account key on that handset (SIM/account label identity).
+    /// Accounts are never merged by sender name alone.
+    pub account_key: String,
+    pub account_label: String,
+    pub sender: String,
+    /// "in" money arrived in the shop account, "out" money left it.
+    pub direction: String,
+    pub amount_minor: i64,
+    pub fee_minor: i64,
+    pub balance_after_minor: Option<i64>,
+    pub occurred_at: i64,
+    pub counterparty_name: String,
+    pub counterparty_number: String,
+    pub reference: String,
+}
+
+pub fn parse_wallet_sms(draft: &CompanionIntakeDraft) -> Result<WalletSmsDraft, &'static str> {
+    serde_json::from_str(&draft.wallet_sms_json).map_err(|_| "wallet SMS unreadable")
+}
+
+fn validate_wallet_sms_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static str> {
+    if draft.device_name.trim().is_empty() { return Err("draft carries no device name"); }
+    if !draft.photos.is_empty() { return Err("wallet SMS carries no photos"); }
+    let sms = parse_wallet_sms(draft)?;
+    if sms.message_identity.len() != 64 || !sms.message_identity.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err("wallet SMS identity invalid");
+    }
+    if sms.account_key.trim().is_empty() || sms.account_key.chars().count() > 80 {
+        return Err("wallet SMS account invalid");
+    }
+    if sms.account_label.chars().count() > 80 || sms.counterparty_name.chars().count() > 80
+        || sms.counterparty_number.chars().count() > 32 || sms.reference.chars().count() > 80 {
+        return Err("wallet SMS field too long");
+    }
+    // Only the senders Peter specified; anything else is not a wallet op.
+    let sender = sms.sender.trim().to_ascii_lowercase();
+    if !matches!(sender.as_str(), "vf-cash" | "et money" | "qnb egypt") {
+        return Err("wallet SMS sender not allowed");
+    }
+    if !matches!(sms.direction.as_str(), "in" | "out") { return Err("wallet SMS direction invalid"); }
+    if sms.amount_minor <= 0 || sms.amount_minor > 100_000_000_00 { return Err("wallet SMS amount invalid"); }
+    if sms.fee_minor < 0 || sms.fee_minor > sms.amount_minor { return Err("wallet SMS fee invalid"); }
+    if sms.balance_after_minor.is_some_and(|b| b < 0) { return Err("wallet SMS balance invalid"); }
+    if sms.occurred_at <= 0 { return Err("wallet SMS time invalid"); }
+    Ok(())
 }
 
 fn validate_product_draft(draft: &CompanionIntakeDraft) -> Result<(), &'static str> {
