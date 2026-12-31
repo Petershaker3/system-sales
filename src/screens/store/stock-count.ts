@@ -11,6 +11,7 @@ export type StockCountScopeKind =
   | 'brand'
   | 'selected'
   | 'imei'
+  | 'phones'
   | 'items'
   | 'shortages';
 
@@ -64,6 +65,8 @@ export interface StockCountRowState {
   readonly isShortage: boolean;
   readonly barcode: string | null;
   readonly isSerialized: boolean;
+  /** A phone by the shared classifier — the «الهواتف» count scope. */
+  readonly isPhone: boolean;
   /** Stock movements for this product when the shelf was read (ABA guard). */
   readonly movementCount?: number;
   readonly expectedQty: number;
@@ -119,6 +122,7 @@ export function createStockCountRows(
     readonly isShortage?: boolean;
     readonly barcode: string | null;
     readonly isSerialized: boolean;
+    readonly isPhone?: boolean;
     readonly onHand: number;
     readonly movementCount?: number | undefined;
   }[],
@@ -167,6 +171,7 @@ export function createStockCountRows(
       isShortage: p.isShortage ?? false,
       barcode: p.barcode,
       isSerialized: p.isSerialized || hasUnits,
+      isPhone: p.isPhone ?? p.isSerialized,
       ...(p.movementCount !== undefined ? { movementCount: p.movementCount } : {}),
       expectedQty: p.onHand,
       countedQty: hasUnits ? unregQty : p.onHand,
@@ -365,6 +370,8 @@ export function rowInScope(row: StockCountRowState, scope: StockCountScope): boo
       return (scope.productIds ?? []).includes(row.productId);
     case 'imei':
       return row.isSerialized || row.units.length > 0;
+    case 'phones':
+      return row.isPhone;
     case 'items':
       return !row.isSerialized && row.units.length === 0;
     case 'shortages':
@@ -406,6 +413,8 @@ export function scopeLabel(scope: StockCountScope): string {
       return `أصناف محددة (${(scope.productIds ?? []).length} صنف)`;
     case 'imei':
       return 'أجهزة الـ IMEI';
+    case 'phones':
+      return 'الهواتف';
     case 'items':
       return 'الأصناف بالعدد';
     case 'shortages':
@@ -463,6 +472,11 @@ export function makeStockCountSessionId(nowMs: number, random: number): string {
 
 /** Where the in-progress count draft lives on this device. */
 export const STOCK_COUNT_DRAFT_KEY = 'system-sales:stock-count-draft:v1';
+/** Phones count keeps its own draft: it never collides with a store count. */
+export const STOCK_COUNT_PHONES_DRAFT_KEY = 'system-sales:stock-count-draft:phones:v1';
+export function stockCountDraftKey(context: 'store' | 'phones'): string {
+  return context === 'phones' ? STOCK_COUNT_PHONES_DRAFT_KEY : STOCK_COUNT_DRAFT_KEY;
+}
 
 /**
  * A count in progress, saved on every change so closing the modal (or a
@@ -506,7 +520,7 @@ export function parseStockCountDraft(raw: string | null): StockCountDraft | null
       return null;
     }
     const kinds: readonly string[] = [
-      'all', 'category', 'brand', 'selected', 'imei', 'items', 'shortages',
+      'all', 'category', 'brand', 'selected', 'imei', 'phones', 'items', 'shortages',
     ];
     if (!kinds.includes(value.scope.kind)) return null;
     for (const row of value.rows) {
@@ -526,7 +540,7 @@ export function parseStockCountDraft(raw: string | null): StockCountDraft | null
       sessionId: value.sessionId,
       startedAt: value.startedAt,
       scope: value.scope,
-      rows: value.rows,
+      rows: value.rows.map((row) => ({ ...row, isPhone: row.isPhone ?? row.isSerialized ?? false })),
       reason: typeof value.reason === 'string' ? value.reason : '',
       note: typeof value.note === 'string' ? value.note : '',
       surplusCostInputs:

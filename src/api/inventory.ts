@@ -36,6 +36,11 @@ export interface StockPosition {
   readonly salePriceMinor: number | null;
   /** Pieces on hand carrying a registered IMEI — «منهم X برقم» (`0060`). */
   readonly registeredUnitCount: number;
+  readonly brandId?: string | null;
+  readonly model?: string | null;
+  readonly deviceType?: 'touch' | 'keypad' | null;
+  readonly storageGb?: number | null;
+  readonly ramGb?: number | null;
 }
 
 /** What one movement changed. */
@@ -135,7 +140,7 @@ export async function setUnitImei(unitId: string, imei: string): Promise<string>
 /** Update descriptive fields on an in-stock phone. Cost is intentionally immutable here. */
 export async function updateUnitDetails(
   unitId: string,
-  details: Omit<ProductUnit, 'id' | 'productId' | 'unitCostMinor' | 'createdAt'>,
+  details: Omit<ProductUnit, 'id' | 'productId' | 'createdAt'> & { readonly reason?: string | null },
 ): Promise<void> {
   return invoke<void>('update_unit_details', { unitId, details });
 }
@@ -554,6 +559,13 @@ export interface OwnerEditStockInput {
   readonly clearBarcode?: boolean;
   readonly categoryId?: string | null;
   readonly clearCategory?: boolean;
+  readonly phone?: {
+    readonly brandId: string | null;
+    readonly model: string | null;
+    readonly deviceType: 'touch' | 'keypad' | null;
+    readonly storageGb: number | null;
+    readonly ramGb: number | null;
+  } | null;
 }
 
 /** The item's position after an owner edit (`0060`). */

@@ -5,6 +5,18 @@
 // is pre-selected, because there is nothing to choose.
 
 import type { PaidFrom } from '../../api/expenses';
+import { keptReasons } from '../expenses/expenses.ts';
+
+/**
+ * The quick-expense chips are the shop's own kept expense categories
+ * (`appearance.expenseReasons`, the list «المصاريف» maintains) — never a
+ * fixed default list the shop did not choose. A shop that kept nothing
+ * yet gets the free-text field alone, so no invented بند is recorded.
+ */
+export function quickExpenseCategories(expenseReasons: string): readonly string[] {
+  const kept = keptReasons(expenseReasons);
+  return kept === '' ? [] : kept.split(',');
+}
 
 export function quickExpenseSources(
   isManager: boolean,

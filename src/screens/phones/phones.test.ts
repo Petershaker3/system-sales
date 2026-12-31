@@ -55,10 +55,10 @@ const unit = (
   ...extra,
 });
 
-test('only serialized and one-off products are phones, and an archived one is not', () => {
+test('one_off quick services are not phones; serialized/tracked are, archived is not', () => {
   assert.equal(isPhoneProduct(product('a', 'Galaxy A16', 100)), true);
   assert.equal(isPhoneProduct(product('b', 'كفر', 100, 'quantity')), false);
-  assert.equal(isPhoneProduct(product('c', 'Nokia 105', 100, 'one_off')), true);
+  assert.equal(isPhoneProduct(product('c', 'قطعة سريعة', 100, 'one_off')), false);
   // A phone registered as a tracked quantity product is still a phone: the
   // disposition split came later than the phones did.
   assert.equal(
@@ -277,11 +277,13 @@ test('stock received by quantity is counted on its own shelf and named as a gap'
   ];
 
   const fresh = buildShelfCards(models, handsets, 'new');
-  assert.equal(fresh[0]!.count, 4);
-  assert.equal(fresh[0]!.unregistered, 2);
-  assert.equal(fresh[0]!.costMinor, 1_800_000, 'only the registered handsets have a cost');
-  assert.equal(fresh[0]!.saleMinor, 1_300_000 * 4, 'the price is per handset on the shelf');
-  assert.equal(cardsTotals(fresh).unregistered, 2);
+  assert.equal(fresh[0]!.count, 2, 'unregistered quantity is not assumed new');
+  assert.equal(fresh[0]!.unregistered, 0);
+  const unknown = buildShelfCards(models, handsets, 'unknown');
+  assert.equal(unknown[0]!.count, 2);
+  assert.equal(unknown[0]!.unregistered, 2);
+  assert.equal(unknown[0]!.saleMinor, 1_300_000 * 2);
+  assert.equal(cardsTotals(unknown).unregistered, 2);
 });
 
 test('a shelf with nothing on it says nothing rather than zero', () => {
@@ -369,11 +371,8 @@ test('shelf age is the oldest device, not the one received yesterday', () => {
   ]);
   assert.deepEqual(shelfAgeDays(card!, NOW), { oldestDays: 90, newestDays: 1 });
   assert.equal(card!.registered, 2);
-  // No registered device: no age to claim.
-  const [gap] = shelfOf([{ id: 'p2', name: 'Nokia 105', onHand: 3, units: [] }]);
-  assert.equal(shelfAgeDays(gap!, NOW), null);
-  assert.equal(gap!.count, 3);
-  assert.equal(gap!.registered, 0);
+  // No registered device: quantity alone is unknown, not new, and has no age.
+  assert.deepEqual(shelfOf([{ id: 'p2', name: 'Nokia 105', onHand: 3, units: [] }]), []);
 });
 
 test('IMEI search is exact or last digits, on either IMEI', () => {
@@ -405,7 +404,7 @@ test('an IMEI search opens the matching model and explains 1 من 10', () => {
   ]);
   const hit = searchShelfCard(cards.find((c) => c.productId === 'p1')!, '5678');
   assert.equal(hit?.matched, 1);
-  assert.equal(hit?.total, 10, 'the count is the quantity, not the registered rows');
+  assert.equal(hit?.total, 2, 'new shelf counts registered only; 8 unregistered sit on unknown');
   assert.equal(hit?.autoExpand, true);
   assert.equal(hit?.narrowed, true);
   assert.deepEqual(hit?.handsets.map((h) => h.id), ['1']);
@@ -446,7 +445,7 @@ test('details are collapsed by default and toggle per model', () => {
 
 test('sorting: by count by default, then name, newest, oldest, value', () => {
   const cards = shelfOf([
-    { id: 'a', name: 'Galaxy A16', price: 1_000_000, onHand: 5, units: [{ id: '1', ageDays: 90 }] },
+    { id: 'a', name: 'Galaxy A16', price: 1_000_000, units: [{ id: '1', ageDays: 90 }, { id: '5', ageDays: 80 }, { id: '6', ageDays: 70 }] },
     { id: 'b', name: 'iPhone 13', price: 3_000_000, units: [{ id: '2', ageDays: 1 }, { id: '3', ageDays: 40 }] },
     { id: 'c', name: 'Nokia 105', price: null, units: [{ id: '4', ageDays: 10 }] },
   ]);
@@ -495,8 +494,10 @@ test('purchase value uses the authoritative stock total, including unregistered 
     handset({ id: '1', productId: 'a', costMinor: 640_000 }),
     handset({ id: '2', productId: 'a', costMinor: 660_000 }),
   ], 'new');
-  assert.equal(cards[0]?.costMinor, 2_600_000);
-  assert.equal(cards[0]?.avgCostMinor, 650_000);
+  assert.equal(cards[0]?.costMinor, 1_300_000, 'registered shelf only');
+  const unknown = buildShelfCards(models, [], 'unknown');
+  assert.equal(unknown[0]?.costMinor, 1_300_000, 'unregistered remainder on its own shelf');
+  assert.equal(cards[0]!.costMinor + unknown[0]!.costMinor, 2_600_000);
 });
 
 test('Arabic digits search IMEIs by tail', () => {

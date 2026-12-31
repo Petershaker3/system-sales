@@ -12,6 +12,92 @@ export function recordedDayNet(values: readonly (number | null | undefined)[]): 
 /** A half-open window covering every period used by a displayed report. */
 export interface ReportWindow { readonly from: number; readonly to: number }
 
+export interface SalesCostEvidence {
+  readonly occurredAt: number;
+  readonly isCancelled?: boolean;
+  readonly costTotalMinor?: number | null;
+  readonly profitMinor?: number | null;
+}
+
+/**
+ * Sales costs are judged inside the reported period only. A sale from an
+ * earlier month whose cost was never recorded does not make this month's
+ * profit unavailable — it was never part of this month's sum. Cancelled
+ * sales are excluded for the same reason the profit sums exclude them.
+ */
+export function missingSalesCostsInWindow(
+  history: readonly SalesCostEvidence[],
+  window: ReportWindow,
+): number {
+  if (!Number.isSafeInteger(window.from) || !Number.isSafeInteger(window.to) || window.from >= window.to) {
+    return history.length;
+  }
+  return history.filter(sale =>
+    !sale.isCancelled &&
+    sale.occurredAt >= window.from && sale.occurredAt < window.to &&
+    (sale.costTotalMinor == null || sale.profitMinor == null),
+  ).length;
+}
+
+export function salesCostsCompleteInWindow(
+  history: readonly SalesCostEvidence[],
+  window: ReportWindow,
+): boolean {
+  return Number.isSafeInteger(window.from) && Number.isSafeInteger(window.to) &&
+    window.from < window.to && missingSalesCostsInWindow(history, window) === 0;
+}
+
+export interface RepairProfitBucket {
+  readonly netProfitMinor: number | null;
+  readonly recordedProfitMinor?: number | null;
+}
+
+export interface PeriodNetProfit {
+  readonly netMinor: number;
+  /** True when a repair bucket fell back to its recorded profit. */
+  readonly recorded: boolean;
+}
+
+/**
+ * A period's net the way the day already shows it: when a repair bucket's
+ * final net is still open (pending parts or an unresolved refund), the
+ * recorded profit stands in and the result is labelled «حسب المسجل»
+ * instead of vanishing. The same for goods: a sale whose cost was never
+ * recorded contributes its recorded profit (the aggregator sums what is
+ * recorded) and flags the result recorded — «تكلفة ناقصة» is a warning
+ * beside the number, never a reason to hide it (owner, 2026-12-31).
+ * A bucket with neither value keeps the net unavailable — a source that
+ * never loaded is not read as zero.
+ */
+export function periodNetProfit(input: {
+  readonly goodsProfitMinor: number | null | undefined;
+  readonly hardware: RepairProfitBucket | null | undefined;
+  readonly software: RepairProfitBucket | null | undefined;
+  readonly walletFeesMinor: number | null | undefined;
+  readonly expensesMinor: number | null | undefined;
+  /** False when a sale in the period has no recorded cost. */
+  readonly goodsCostsComplete?: boolean;
+}): PeriodNetProfit | null {
+  const hardware = input.hardware?.netProfitMinor ?? input.hardware?.recordedProfitMinor;
+  const software = input.software?.netProfitMinor ?? input.software?.recordedProfitMinor;
+  if (input.expensesMinor == null) return null;
+  const netMinor = recordedDayNet([
+    input.goodsProfitMinor,
+    hardware,
+    software,
+    input.walletFeesMinor,
+    -input.expensesMinor,
+  ]);
+  if (netMinor === null) return null;
+  return {
+    netMinor,
+    recorded:
+      input.goodsCostsComplete === false ||
+      (input.hardware?.netProfitMinor == null && input.hardware?.recordedProfitMinor != null) ||
+      (input.software?.netProfitMinor == null && input.software?.recordedProfitMinor != null),
+  };
+}
+
 export interface SalesEventTotals {
   readonly saleTotalMinor: number;
   readonly saleCostMinor: number;

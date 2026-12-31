@@ -231,6 +231,7 @@ pub fn run() {
             commands::companion::companion_overview,
             commands::companion::pair_companion_device,
             commands::companion::unpair_companion_device,
+            commands::companion::approve_companion_device_link,
             commands::companion::push_companion_scan,
             commands::companion::consume_companion_scans,
             commands::companion::set_companion_remote,
@@ -247,6 +248,7 @@ pub fn run() {
             commands::companion::biometric_approval_status,
             commands::companion::cancel_biometric_approval,
             commands::companion::companion_poll_biometric_approval,
+            commands::companion::companion_approver_status,
             commands::companion::companion_decide_biometric_approval,
             commands::companion::companion_register_approver_key,
         ])
@@ -302,12 +304,17 @@ pub fn run() {
             // device has no accounts. There is no setup form to fall back to any more
             // (`ADR-039`), and this line is the reason that is survivable: it runs on
             // every launch, so starting the program again is the repair.
-            let opening =
-                tauri::async_runtime::block_on(services::identity::open_mode::ensure_open_account(
-                    &pool,
-                ));
-            if let Err(error) = &opening {
-                eprintln!("could not open the shop without an account: {error:?}");
+            // A phone never creates an owner/manager row: it is a companion
+            // whose identity is the shop computer's account, approved there
+            // (`0076`). Only the desktop opens an account-less shop.
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            {
+                let opening = tauri::async_runtime::block_on(
+                    services::identity::open_mode::ensure_open_account(&pool),
+                );
+                if let Err(error) = &opening {
+                    eprintln!("could not open the shop without an account: {error:?}");
+                }
             }
 
             // The default categories, for a database made before the tree

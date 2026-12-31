@@ -15,6 +15,7 @@ import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
 import WalletNumberChips from './WalletNumberChips.vue';
+import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 
 const emit = defineEmits<{ close: []; created: []; }>();
 const kind = ref<RepairServiceKind>('software');
@@ -166,12 +167,12 @@ nextTick(()=>deviceInput.value?.focus());
       <p v-if="receiptStatus" role="status" data-quick-repair-wa-status>{{ receiptStatus }}</p>
       <p v-if="error" class="error" role="alert">{{ error }}</p>
     </div>
-    <form v-else id="quick-repair-form" class="qr" data-quick-repair @submit.prevent="submit">
+    <form v-else id="quick-repair-form" class="qr repair-form" data-quick-repair @submit.prevent="submit">
       <div class="seg" role="group" aria-label="نوع الخدمة">
         <button type="button" class="seg-b" :class="{on:kind==='software'}" data-quick-repair-kind="software" @click="switchKind('software')"><Icon name="zap" /> سوفت وير</button>
         <button type="button" class="seg-b" :class="{on:kind==='hardware'}" data-quick-repair-kind="hardware" @click="switchKind('hardware')"><Icon name="wrench" /> صيانة</button>
       </div>
-      <div class="form-grid" :class="{ 'cols-3': !paidNow }" data-quick-repair-basics>
+      <div class="form-grid" :class="{ 'cols-3': !paidNow, 'basics-single': paidNow }" data-quick-repair-basics>
         <label class="field"><span>{{ paidNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span><input v-model="priceText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-price /></label>
         <label v-if="!paidNow" class="field"><span>العربون ({{ moneyUnitWord() }})</span><input v-model="depositText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-deposit /></label>
         <div v-if="!paidNow" class="field"><span>الباقي على العميل</span><strong class="readout num" data-quick-repair-remaining>{{ money(remainingMinor) }}</strong></div>
@@ -184,16 +185,16 @@ nextTick(()=>deviceInput.value?.focus());
         <WalletNumberChips :method="payMethod" v-model="payWalletId" data-quick-repair-pay-wallet />
       </div>
       <div class="form-grid">
-        <label class="field"><span>رقم العميل</span><input v-model="customerPhone" inputmode="tel" dir="ltr" autocomplete="off" placeholder="010xxxxxxxx" data-quick-repair-phone /></label>
+        <CustomerPhoneField v-model:phone="customerPhone" v-model:name="customerName" phone-attr="data-quick-repair-phone" picker-attr="data-quick-repair-customer-picker" @picked="otherOpen = true" />
         <label class="field"><span>الشركة</span><span class="row" style="gap:6px"><select v-model="brandId" class="input" data-quick-repair-brand><option value="">من غير شركة</option><option v-for="b in brands.filter(x=>!x.hidden)" :key="b.id" :value="b.id">{{ b.name }}</option></select><input v-model="newBrandName" class="input" placeholder="+ شركة" @keydown.enter.prevent="addBrand" /><button type="button" class="btn sm" @click="addBrand">ضيف</button></span></label>
         <label class="field"><span>الموديل *</span><input ref="deviceInput" v-model="device" autocomplete="off" list="quick-repair-models" placeholder="مثال: Galaxy A54" data-quick-repair-device /><datalist id="quick-repair-models"><option v-for="m in models" :key="m" :value="m" /></datalist></label>
         <label class="field"><span>حالة الجهاز</span><input v-model="condition" autocomplete="off" placeholder="خدوش / كسر / شغال..." data-quick-repair-condition /></label>
       </div>
-      <div class="qr-issues">
+      <div class="qr-issues issue-choices">
         <button v-for="word in issues" :key="word" type="button" class="btn sm" :class="{primary:isIssueOn(word)}" :data-quick-repair-issue="word" @click="toggleIssue(word)">{{ word }}</button>
       </div>
       <label class="field"><span>العيب / بيان إضافي</span><input v-model="issueText" autocomplete="off" placeholder="أو اكتب العطل بنفسك" data-quick-repair-issue-text /></label>
-      <div class="row" style="gap:8px;flex-wrap:wrap">
+      <div class="row preset-row" style="gap:8px;flex-wrap:wrap">
         <input v-model="presetDraft" class="input" style="flex:1;min-width:180px" maxlength="80" placeholder="+ عيب جديد يتحفظ في القائمة" data-quick-repair-preset-draft @keydown.enter.prevent="savePreset" />
         <button type="button" class="btn sm" data-quick-repair-save-preset @click="savePreset">حفظ العيب</button>
       </div>
@@ -202,7 +203,7 @@ nextTick(()=>deviceInput.value?.focus());
         <label class="field"><span>الفني المسؤول</span><input v-model="technician" autocomplete="off" placeholder="اسم الفني" list="quick-repair-techs" data-quick-repair-tech /><datalist id="quick-repair-techs"><option v-for="t in technicians" :key="t" :value="t" /></datalist></label>
         <label class="field"><span>مدة الضمان</span><select v-model="warrantyDays" class="input" data-quick-repair-warranty><option v-for="w in REPAIR_WARRANTY_OPTIONS" :key="w.days" :value="w.days">{{ w.label }}</option></select><span v-if="warrantyDays > 0" class="hint">الضمان ينتهي <bdi class="num">{{ fmtDate(new Date(Date.now() + warrantyDays * 86400000)) }}</bdi></span></label>
       </div>
-      <div class="form-grid cols-3">
+      <div class="form-grid" :class="{ 'cols-3': kind === 'hardware', 'basics-single': kind === 'software' && !canSeeCost }">
         <label class="field"><span>{{ kind==='software' ? 'المصدر/السيرفر (اختياري)' : paidNow ? 'اسم القطعة (اختياري)' : 'القطعة المتوقعة (اختياري)' }}</span><input v-model="partName" autocomplete="off" :placeholder="kind==='software' ? 'اسم السيرفر أو مصدر الكريدت' : 'مثال: شاشة أصلية'" data-quick-repair-part-name /></label>
         <label v-if="canSeeCost" class="field"><span>{{ kind==='software' ? 'تكلفة كريدت/شير' : 'سعر القطعة' }} ({{ moneyUnitWord() }})</span><input v-model="partCostText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-part-cost /><span class="hint">{{ kind==='software' ? 'اللي اتصرف كريدت/شير — بيتحسب من الربح عند التسليم.' : 'متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.' }}</span></label>
         <label v-if="kind==='hardware'" class="field"><span>المورد</span><span class="row" style="gap:6px"><select v-model="supplierId" class="input" data-quick-repair-supplier><option value="">من غير مورد</option><option v-for="s in suppliers" :key="s.id" :value="s.id">{{ s.name }}</option></select><input v-model="newSupplierName" class="input" placeholder="+ مورد" @keydown.enter.prevent="addSupplier" /><button type="button" class="btn sm" @click="addSupplier">ضيف</button></span></label>

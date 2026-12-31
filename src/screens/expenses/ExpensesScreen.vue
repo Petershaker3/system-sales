@@ -273,7 +273,6 @@ onMounted(() => {
     <div class="page-h" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
       <div>
         <h2>المصاريف</h2>
-        <p class="sub">كل اللي خرج من المحل في الفترة دي — من الدرج ومن برّاه — في قايمة واحدة.</p>
       </div>
       <div class="seg" role="tablist" aria-label="فترة المصاريف">
         <button
@@ -309,14 +308,12 @@ onMounted(() => {
         <div class="num" style="font-size: 1.45rem; font-weight: 700" data-expenses-drawer>
           {{ money(totals.drawer) }}
         </div>
-        <div class="muted" style="font-size: 0.8rem">بتخصم من متوقع الدرج في الوردية</div>
       </div>
       <div class="card">
         <div class="muted" style="font-size: 0.85rem">من برّه الدرج</div>
         <div class="num" style="font-size: 1.45rem; font-weight: 700" data-expenses-outside>
           {{ money(totals.outside) }}
         </div>
-        <div class="muted" style="font-size: 0.8rem">مدفوعة من جيب المالك أو حساب تاني</div>
       </div>
     </div>
 
@@ -394,77 +391,70 @@ onMounted(() => {
             data-expenses-amount
           />
         </label>
-        <div class="row" style="gap: 8px; align-items: center; margin: 4px 0 8px; flex-wrap: wrap">
-        <div class="seg" role="radiogroup" aria-label="مصدر الفلوس">
+        <!-- One action row, sized by importance: record first, pin second,
+             then the minor source/note switches as small checkboxes. -->
+        <div class="exp-actions" data-expenses-actions>
           <button
             type="button"
-            :class="{ active: paidFrom === 'outside' }"
-            :disabled="openShiftId === null"
-            data-expenses-paid-from="outside"
-            @click="chosenPaidFrom = 'outside'"
+            class="btn primary"
+            :disabled="saving"
+            data-expenses-save
+            @click="submitExpense"
           >
-            من برّه الدرج
+            <Icon name="plus" />
+            {{ saving ? 'بيتسجل…' : 'سجّل المصروف' }}
           </button>
-          <button
-            type="button"
-            :class="{ active: paidFrom === 'drawer' }"
-            :disabled="openShiftId === null"
-            data-expenses-paid-from="drawer"
-            @click="chosenPaidFrom = 'drawer'"
-          >
+          <button type="button" class="btn ghost" data-fixed-expenses-pin @click="pinCurrentExpense">ثبّت البند</button>
+          <label class="exp-check" :title="openShiftId === null ? drawerAvailabilityNote(openShiftId) : 'متعلّم = من الدرج، مش متعلّم = من برّه الدرج'">
+            <input
+              type="checkbox"
+              :checked="paidFrom === 'drawer'"
+              :disabled="openShiftId === null"
+              data-expenses-paid-from="drawer"
+              @change="chosenPaidFrom = ($event.target as HTMLInputElement).checked ? 'drawer' : 'outside'"
+            />
             من الدرج
+          </label>
+          <label class="exp-check">
+            <input
+              type="checkbox"
+              :checked="showNote"
+              data-expenses-note-toggle
+              @change="showNote = ($event.target as HTMLInputElement).checked"
+            />
+            ملاحظة<span v-if="noteText.trim() !== ''" data-expenses-note-indicator aria-label="في ملاحظة مكتوبة" style="color: var(--accent-text); font-size: .6rem">●</span>
+          </label>
+        </div>
+        <div v-if="showNote" class="row" style="gap: 8px; margin-top: 8px">
+          <input
+            v-model="noteText"
+            type="text"
+            maxlength="300"
+            placeholder="ملاحظة (اختياري) — مثال: دفعت لمحمد"
+            class="in sm"
+            data-expenses-note
+            style="flex: 1; min-width: 180px"
+          />
+          <button
+            v-if="noteText !== ''"
+            type="button"
+            class="btn sm ghost"
+            data-expenses-note-clear
+            @click="noteText = ''"
+          >
+            مسح
           </button>
         </div>
-        <button
-          type="button"
-          class="btn sm ghost"
-          data-expenses-note-toggle
-          :aria-expanded="showNote"
-          @click="showNote = !showNote"
-        >
-          <Icon name="plus" /> ملاحظة<span v-if="noteText.trim() !== ''" data-expenses-note-indicator aria-label="في ملاحظة مكتوبة" style="color: var(--accent-text); font-size: .6rem; margin-inline-start: 4px">●</span>
-        </button>
-        <input
-          v-if="showNote"
-          v-model="noteText"
-          type="text"
-          maxlength="300"
-          placeholder="ملاحظة (اختياري) — مثال: دفعت لمحمد"
-          class="in sm"
-          data-expenses-note
-          style="flex: 1; min-width: 180px"
-        />
-        <button
-          v-if="showNote && noteText !== ''"
-          type="button"
-          class="btn sm ghost"
-          data-expenses-note-clear
-          @click="noteText = ''"
-        >
-          مسح
-        </button>
-        </div>
-        <p class="muted" style="margin: 0 0 10px" data-expenses-drawer-note>
+        <p v-if="openShiftId === null" class="muted" style="margin: 8px 0 0; font-size: 0.82rem" data-expenses-drawer-note>
           {{ drawerAvailabilityNote(openShiftId) }}
         </p>
-
-        <button
-          type="button"
-          class="btn primary"
-          :disabled="saving"
-          data-expenses-save
-          @click="submitExpense"
-        >
-          <Icon name="plus" />
-          {{ saving ? 'بيتسجل…' : 'سجّل المصروف' }}
-        </button>
-        <button type="button" class="btn ghost" data-fixed-expenses-pin @click="pinCurrentExpense">ثبّت البند الحالي</button>
-        <button v-if="editingFixedId" type="button" class="btn" data-fixed-expenses-update @click="updateFixed">احفظ تعديل البند</button>
-        <button v-if="editingFixedId" type="button" class="btn ghost" @click="editingFixedId = null">إلغاء تعديل البند</button>
+        <div v-if="editingFixedId" class="row" style="gap: 8px; margin-top: 8px">
+          <button type="button" class="btn sm" data-fixed-expenses-update @click="updateFixed">احفظ تعديل البند</button>
+          <button type="button" class="btn sm ghost" @click="editingFixedId = null">إلغاء تعديل البند</button>
+        </div>
         <p v-if="fixedStorageError" role="alert" class="danger-t">{{ fixedStorageError }}</p>
         <div data-fixed-expenses>
           <h3>البنود الثابتة</h3>
-          <p class="muted">محفوظة على الجهاز فقط ولا تشملها نسخة المحل الاحتياطية. اختيار البند يملأ النموذج ولا يسجّل حركة تلقائياً.</p>
           <p v-if="fixedExpenses.length === 0 && !fixedStorageError" class="muted">مفيش بنود مثبّتة.</p>
           <div v-for="entry in fixedExpenses" :key="entry.id" class="row" style="gap: 8px; margin: 6px 0" :data-fixed-expense="entry.id">
             <button type="button" class="btn sm" @click="selectFixed(entry)">{{ entry.category }} · {{ entry.amountMinor === null ? 'المبلغ اختياري' : money(entry.amountMinor) }} · {{ paidFromLabel(entry.paidFrom) }}</button>
@@ -472,10 +462,6 @@ onMounted(() => {
             <button type="button" class="icon-btn sm" aria-label="شيل التثبيت" @click="removeFixed(entry.id)"><Icon name="x" /></button>
           </div>
         </div>
-        <p class="muted" style="margin: 10px 0 0; font-size: 0.82rem">
-          المصروف بيتسجل مرة واحدة ومابيتعدّلش — لو غلطت سجّل الحركة الصح واكتب في الملاحظة إنها
-          تصحيح للغلطة.
-        </p>
       </section>
 
       <!-- Where the money went. -->
@@ -641,4 +627,7 @@ onMounted(() => {
     grid-template-columns: minmax(0, 1fr);
   }
 }
+.exp-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
+.exp-check { display: inline-flex; align-items: center; gap: 5px; font-size: 0.85rem; color: var(--muted); cursor: pointer; }
+.exp-check input { width: 16px; height: 16px; accent-color: var(--accent-fill); }
 </style>

@@ -37,6 +37,14 @@ import AppShell from './shell/AppShell.vue';
 import ApprovalPrompt from './shell/ApprovalPrompt.vue';
 import { dismissApproval, pendingApproval } from './shell/approval';
 import LockCard from './shell/LockCard.vue';
+import CompanionFirstRun from './shell/CompanionFirstRun.vue';
+import {
+  applyDeviceRole,
+  decideDeviceRole,
+  readStoredDeviceRole,
+} from './shell/companion-mode';
+import { isPhone } from './shell/device';
+import { companionOverview } from './api/companion';
 import { openMode, readOpenMode } from './shell/open-mode';
 import PinSetup from './shell/PinSetup.vue';
 import Toasts from './ui/Toasts.vue';
@@ -44,7 +52,7 @@ import { clearToasts, toast } from './ui/toast';
 import { resetSharedCart } from './screens/pos/cart';
 import { resetPendingTradeIns } from './screens/pos/pendingTradeIn';
 
-type View = 'loading' | 'login' | 'forced-change' | 'shell';
+type View = 'loading' | 'login' | 'forced-change' | 'first-run' | 'shell';
 
 const view = ref<View>('loading');
 const session = ref<Session | null>(null);
@@ -94,6 +102,29 @@ async function decideView(): Promise<void> {
     const current = await api.whoami();
     if (current !== null) {
       session.value = current;
+      // A fresh handset decides what it is before it becomes a till: with
+      // no owner account of its own it is asked once, QR first, and a phone
+      // that already paired with the shop computer is its companion
+      // without being asked again (`shell/companion-mode.ts`).
+      if (isPhone()) {
+        let remoteHost = '';
+        try {
+          remoteHost = (await companionOverview()).remoteHost;
+        } catch {
+          // No answer about a remembered computer is not a pairing.
+        }
+        const decision = decideDeviceRole({
+          phone: true,
+          openMode: openMode.value.active,
+          remoteHost,
+          stored: readStoredDeviceRole(),
+        });
+        if (decision.kind === 'first-run') {
+          view.value = 'first-run';
+          return;
+        }
+        applyDeviceRole(decision.kind);
+      }
       // A forced password change narrows the session to exactly that one
       // operation, so the shell would refuse every command until it is done.
       mustChangePassword.value = await lifecycle.passwordChangeRequired();
@@ -106,7 +137,52 @@ async function decideView(): Promise<void> {
     // never be papered over with a fake session.
   }
 
+  // A fresh phone has no local account at all (`0076`): no owner row is
+  // created here, so there is nobody to sign in as. It goes to the
+  // companion first-run (QR → PC approval → fingerprint), or straight
+  // into the companion shell when it already paired. The display
+  // session below grants nothing — Rust authorizes phone-side calls by
+  // the device credential and the PC link approval.
+  if (isPhone()) {
+    let remoteHost = '';
+    try {
+      remoteHost = (await companionOverview()).remoteHost;
+    } catch {
+      // No remembered computer: first run asks.
+    }
+    const stored = readStoredDeviceRole();
+    session.value = {
+      userId: 'companion',
+      displayName: 'موبايل مساعد',
+      role: 'sales',
+      assurance: 'normal',
+    } as Session;
+    if (remoteHost !== '' || stored === 'companion') {
+      applyDeviceRole('companion');
+      view.value = 'shell';
+    } else if (stored === 'standalone') {
+      session.value = null;
+      view.value = 'login';
+      await loadUsers();
+    } else {
+      view.value = 'first-run';
+    }
+    return;
+  }
+
   view.value = 'login';
+  await loadUsers();
+}
+
+async function afterFirstRun(): Promise<void> {
+  // Standalone created a real owner session; companion has none.
+  try {
+    const current = await api.whoami();
+    if (current !== null) session.value = current;
+  } catch {
+    // Companion display session stands.
+  }
+  view.value = 'shell';
   await loadUsers();
 }
 
@@ -291,8 +367,14 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey, true));
 </script>
 
 <template>
+  <CompanionFirstRun
+    v-if="view === 'first-run' && session"
+    :session="session"
+    @done="afterFirstRun"
+  />
+
   <AppShell
-    v-if="view === 'shell' && session"
+    v-else-if="view === 'shell' && session"
     :session="session"
     :busy="busy"
     :users="users"
@@ -301,6 +383,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onGlobalKey, true));
     @switched="onSwitched"
     @set-pin="openPinSetup"
     @open-lock-for="lockFor"
+    @refresh-users="loadUsers"
   />
 
   <!-- The lock: over the running screens, so open invoices survive it. -->

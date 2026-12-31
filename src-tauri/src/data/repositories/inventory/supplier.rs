@@ -298,6 +298,11 @@ pub struct ProductStockFields {
     pub supplier_name: Option<String>,
     pub sale_price_minor: Option<i64>,
     pub default_cost_minor: Option<i64>,
+    pub brand_id: Option<String>,
+    pub model: Option<String>,
+    pub device_type: Option<String>,
+    pub storage_gb: Option<i64>,
+    pub ram_gb: Option<i64>,
 }
 
 pub async fn product_stock_fields(
@@ -306,7 +311,8 @@ pub async fn product_stock_fields(
 ) -> Result<Option<ProductStockFields>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT p.supplier_id, s.name AS supplier_name,
-                p.sale_price_minor, p.default_cost_minor
+                p.sale_price_minor, p.default_cost_minor,
+                p.brand_id, p.model, p.device_type, p.storage_gb, p.ram_gb
            FROM products p
            LEFT JOIN suppliers s ON s.id = p.supplier_id
           WHERE p.id = ?1",
@@ -320,6 +326,11 @@ pub async fn product_stock_fields(
         supplier_name: row.get("supplier_name"),
         sale_price_minor: row.get("sale_price_minor"),
         default_cost_minor: row.get("default_cost_minor"),
+        brand_id: row.get("brand_id"),
+        model: row.get("model"),
+        device_type: row.get("device_type"),
+        storage_gb: row.get("storage_gb"),
+        ram_gb: row.get("ram_gb"),
     }))
 }
 

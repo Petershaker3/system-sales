@@ -8,7 +8,7 @@
 //    البحث، بنفس الارتفاع ونفس الشكل، والكاميرا وفحص الـIMEI بنفس العلامة.
 // 2. إخفاء أي زرار منهم من الإعدادات، ورجوعه تاني.
 // 3. «إضافة مخزون» بقت نافذة، وبتقفل لوحدها بعد اشعار الاستلام.
-// 4. تبويب المخزن بقى «رف الموبايلات» بقايمة حقيقية وفلتر «من غير سعر بس».
+// 4. «رف الموبايلات» زر واحد لقسم الهواتف، والجرد جوّه نفس الشاشة.
 // 5. «إضافة» جنب سبب الصرف: البند المتكرر يتسجل مرة وبعدها بضغطة.
 // 6. الزرار المختار بيبان مختار (خلفية الأكتيف مختلفة فعلاً).
 // 7. في المحافظ، النافذة بتفتح على «سحب».
@@ -212,33 +212,24 @@ check(
 );
 await shot('04-after-receive');
 
-// --- 4) the shelf tab explains itself --------------------------------------
-await clickText('[data-store-tab]', 'رف الموبايلات');
-await sleep(600);
-const deviceRows = await count('[data-store-device-row]');
+// --- 4) «رف الموبايلات» is one button into «الهواتف», no duplicate list ----
 check(
-  'the «الأجهزة» tab is now «رف الموبايلات» with a real list behind it',
-  (await count('[data-store-devices-table]')) === 1 && deviceRows > 0,
-  `rows=${deviceRows}`
+  'the store has no duplicate phones shelf list',
+  (await count('[data-store-devices]')) === 0 && (await count('[data-store-open-phones]')) === 1
 );
-const filterEmpty = await count('[data-store-device-filter-noprice]');
-check('it offers a «من غير سعر بس» filter', filterEmpty === 1);
-if (filterEmpty === 1) {
-  await page.$eval('[data-store-device-filter-noprice]', (el) => el.click());
-  await sleep(400);
-  const rowsAfter = await count('[data-store-device-row]');
-  const allNoPrice = await page.$$eval('[data-store-device-row]', (rows) =>
-    rows.every((r) => r.querySelector('[data-device-no-price]') !== null)
-  );
-  check(
-    'the filter keeps only models without a sale price',
-    rowsAfter <= deviceRows && (rowsAfter === 0 || allNoPrice),
-    `${deviceRows} → ${rowsAfter}`
-  );
-  await page.$eval('[data-store-device-filter-all]', (el) => el.click());
-  await sleep(200);
-}
-await shot('05-device-shelf');
+await page.$eval('[data-store-open-phones]', (el) => el.click());
+await sleep(900);
+check(
+  'the shelf button lands on the phones screen itself',
+  (await count('[data-phones-screen]')) === 1 && (await count('[data-phone-model]')) > 0
+);
+await page.$eval('[data-phone-act="stock-count"]', (el) => el.click());
+await sleep(900);
+check(
+  'count controls open inline on the phones screen, not a modal',
+  (await count('[data-stock-count-inline]')) === 1 && (await count('[data-sc-setup]')) === 1
+);
+await shot('05-phones-inline-count');
 
 // --- 5) «إضافة» beside the expense reason ----------------------------------
 await openScreen('المصاريف');

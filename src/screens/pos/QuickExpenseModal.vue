@@ -10,12 +10,16 @@ import { describeError } from '../../api/errors';
 import { recordShopExpense, type PaidFrom } from '../../api/expenses';
 import { currentShiftSummary, recordExpense } from '../../api/shift';
 import { withOwnerApproval } from '../../shell/approval';
+import { appearance } from '../../ui/appearance';
 import { money, parseMoney } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
 import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
-import { DEFAULT_EXPENSE_CATEGORIES } from './shift';
-import { defaultQuickExpenseSource, quickExpenseSources } from './quick-expense';
+import {
+  defaultQuickExpenseSource,
+  quickExpenseCategories,
+  quickExpenseSources,
+} from './quick-expense';
 
 const props = defineProps<{
   /** Manager account may record outside-drawer expenses; a seller drawer only. */
@@ -26,6 +30,12 @@ const emit = defineEmits<{ close: []; recorded: [] }>();
 
 /** No default category: the operator picks or types the بند explicitly. */
 const category = ref<string>('');
+/**
+ * The chips are the shop's own kept expense categories
+ * (`appearance.expenseReasons`) — the same list «المصاريف» offers — not a
+ * fixed default list. Empty means free text only.
+ */
+const categories = computed(() => quickExpenseCategories(appearance.expenseReasons));
 const amountText = ref('');
 const noteText = ref('');
 const showNote = ref(false);
@@ -124,9 +134,9 @@ async function submit(): Promise<void> {
     <form data-quick-expense @submit.prevent="submit">
       <div class="field">
         <label class="lbl">بند المصروف</label>
-        <div class="chips" style="margin-bottom: 6px">
+        <div v-if="categories.length > 0" class="chips" style="margin-bottom: 6px">
           <button
-            v-for="cat in DEFAULT_EXPENSE_CATEGORIES"
+            v-for="cat in categories"
             :key="cat"
             type="button"
             class="chip"
@@ -141,10 +151,13 @@ async function submit(): Promise<void> {
         <input
           v-model="category"
           class="in"
-          placeholder="مثلًا: شاي وضيافة، مواصلات، أكياس..."
+          placeholder="اكتب بند المصروف"
           data-quick-expense-category
           :disabled="busy"
         />
+        <p v-if="categories.length === 0" class="muted" style="margin: 6px 0 0; font-size: 0.85rem" data-quick-expense-no-categories>
+          لسه مفيش بنود محفوظة — اكتب البند، واحفظ بنودك من شاشة «المصاريف» عشان تظهر هنا أزرار جاهزة.
+        </p>
       </div>
 
       <div class="field" style="margin-top: 10px">

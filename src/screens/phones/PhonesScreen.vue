@@ -35,13 +35,7 @@ import { imeiLabel, isPlaceholderImei } from '../pos/imei';
 import ImeiEditModal from './ImeiEditModal.vue';
 import UnitEditModal from './UnitEditModal.vue';
 import StockCountModal from '../store/StockCountModal.vue';
-import {
-  buildCountSheet,
-  countScopePieces,
-  countSheetPieces,
-  filterCountRows,
-  type CountScope,
-} from '../store/count-sheet';
+import ReceivingWizard from '../store/ReceivingWizard.vue';
 import Icon from '../../ui/Icon.vue';
 import {
   buildPhoneModels,
@@ -97,7 +91,6 @@ const canSeeCost = computed(() => canSeePhoneCost(props.session?.role ?? fallbac
 const imeiCheckOpen = ref(false);
 const tradeInOpen = ref(false);
 const stockCountOpen = ref(false);
-const countScope = ref<CountScope>('all');
 
 const loadState = ref<'loading' | 'ready' | 'error'>('loading');
 const loadError = ref('');
@@ -176,12 +169,6 @@ async function onUnitSaved(): Promise<void> {
 
 const productById = computed(() => new Map(products.value.map((p) => [p.id, p])));
 const brandById = computed(() => new Map(brands.value.map((b) => [b.id, b])));
-const phoneCountSheet = computed(() =>
-  buildCountSheet(products.value.filter(isPhoneProduct), (brandId) => brandById.value.get(brandId ?? '')?.name ?? 'بدون شركة'),
-);
-const phoneCountRows = computed(() => filterCountRows(phoneCountSheet.value.rows, countScope.value));
-const phoneCountTotal = computed(() => countSheetPieces(phoneCountSheet.value));
-const phoneCountScopeTotal = computed(() => countScopePieces(phoneCountSheet.value, countScope.value));
 
 /** Only handsets: a screen protector is stock, not a phone. */
 const phoneProducts = computed(() => products.value.filter(isPhoneProduct));
@@ -199,6 +186,7 @@ const models = computed(() =>
       totalCostMinor: totalCostByProduct.value.get(p.id) ?? null,
       tracking: p.tracking ?? 'none',
       deviceType: p.deviceType ?? null,
+      brand: p.brandId ? (brandById.value.get(p.brandId)?.name ?? '') : '',
     })),
     units.value,
   ),
@@ -231,9 +219,11 @@ const handsets = computed<PhoneHandset[]>(() =>
 /** The two shelves, each built from its own kind only. */
 const newCards = computed(() => buildShelfCards(models.value, handsets.value, 'new'));
 const usedCards = computed(() => buildShelfCards(models.value, handsets.value, 'used'));
+const unknownCards = computed(() => buildShelfCards(models.value, handsets.value, 'unknown'));
 
 const newTotals = computed(() => cardsTotals(newCards.value));
 const usedTotals = computed(() => cardsTotals(usedCards.value));
+const unknownTotals = computed(() => cardsTotals(unknownCards.value));
 
 /** The count switch. Same shelf, read the other way. */
 const countMode = ref<'number' | 'money'>('number');
@@ -263,13 +253,12 @@ watch(query, () => {
   expansion.value = { opened: expansion.value.opened, searchClosed: new Set() };
 });
 const moneyOpen = ref(false);
-const countOpen = ref(false);
-const companyOpen = ref<Record<'new' | 'used', boolean>>({ new: false, used: false });
+const companyOpen = ref<Record<'new' | 'used' | 'unknown', boolean>>({ new: false, used: false, unknown: false });
 
 /** Every company on both shelves, with how many models it has — the chips. */
 const companyChips = computed(() => {
   const counts = new Map<string, number>();
-  for (const card of [...newCards.value, ...usedCards.value]) {
+  for (const card of [...newCards.value, ...usedCards.value, ...unknownCards.value]) {
     if (!card.brand) continue;
     counts.set(card.brand, (counts.get(card.brand) ?? 0) + 1);
   }
@@ -278,13 +267,13 @@ const companyChips = computed(() => {
     .sort((a, b) => b.models - a.models || a.name.localeCompare(b.name, 'ar'));
 });
 
-const kindTotals = computed(() => kindCounts([...newCards.value, ...usedCards.value]));
+const kindTotals = computed(() => kindCounts([...newCards.value, ...usedCards.value, ...unknownCards.value]));
 
 /** Categories actually holding phones — a filter only when there is a choice. */
 const categoryChips = computed(() => {
   const byId = new Map(categories.value.map((c) => [c.id, c.name]));
   const counts = new Map<string, number>();
-  for (const card of [...newCards.value, ...usedCards.value]) {
+  for (const card of [...newCards.value, ...usedCards.value, ...unknownCards.value]) {
     if (card.categoryId) counts.set(card.categoryId, (counts.get(card.categoryId) ?? 0) + 1);
   }
   return [...counts.entries()]
@@ -293,6 +282,21 @@ const categoryChips = computed(() => {
 });
 const categoryName = (id: string | null): string =>
   id ? (categories.value.find((c) => c.id === id)?.name ?? '') : '';
+
+/** سطر تأكيد تحت مربعات الفلاتر: إيه الشغال دلوقتي فعلًا (طلب المالك 2026-12-31). */
+const activeFiltersText = computed(() => {
+  const bits = [
+    `العرض ${countMode.value === 'money' ? 'بالفلوس' : 'بالعدد'}`,
+    `الشركة ${brandFilter.value === 'all' ? 'الكل' : brandFilter.value}`,
+    `النوع ${typeFilter.value === 'all' ? 'الكل' : typeFilter.value === 'touch' ? 'سمارت' : 'زراير'}`,
+  ];
+  if (categoryChips.value.length > 1) {
+    bits.push(`التصنيف ${categoryFilter.value === 'all' ? 'الكل' : categoryName(categoryFilter.value)}`);
+  }
+  bits.push(`الفرز ${PHONE_SORT_LABELS[sortMode.value]}`);
+  if (query.value.trim()) bits.push(`البحث «${query.value.trim()}»`);
+  return bits.join(' · ');
+});
 
 function matchesFilters(card: {
   brand: string;
@@ -309,9 +313,9 @@ function matchesFilters(card: {
  * Rendered cards per shelf, capped like the sales list; search and filters
  * still run over every card, and «اعرض … كمان» widens the window.
  */
-const shelfLimits = ref<Record<'new' | 'used', number>>({ new: LIST_PAGE, used: LIST_PAGE });
+const shelfLimits = ref<Record<'new' | 'used' | 'unknown', number>>({ new: LIST_PAGE, used: LIST_PAGE, unknown: LIST_PAGE });
 watch([query, brandFilter, typeFilter, categoryFilter, sortMode], () => {
-  shelfLimits.value = { new: LIST_PAGE, used: LIST_PAGE };
+  shelfLimits.value = { new: LIST_PAGE, used: LIST_PAGE, unknown: LIST_PAGE };
 });
 
 const shelves = computed(() =>
@@ -319,6 +323,7 @@ const shelves = computed(() =>
     [
       { kind: 'new', label: 'جديد', icon: 'sparkles', cards: newCards.value, totals: newTotals.value },
       { kind: 'used', label: 'مستعمل', icon: 'recycle', cards: usedCards.value, totals: usedTotals.value },
+      { kind: 'unknown', label: 'بالعدد من غير IMEI', icon: 'info', cards: unknownCards.value, totals: unknownTotals.value },
     ] as const
   ).map((shelf) => {
     const allCards = sortShelfCards(
@@ -356,6 +361,8 @@ const shelves = computed(() =>
   }),
 );
 
+const visibleModels = computed(() => shelves.value.reduce((n, sh) => n + sh.totalCards, 0));
+
 /** Table width, for the full-width rows under a model. */
 const colCount = computed(
   () => 5 + (canSeeCost.value ? 1 : 0) + (countMode.value === 'money' ? (canSeeCost.value ? 2 : 1) : 0),
@@ -379,7 +386,7 @@ function conditionText(handset: PhoneHandset): string {
 }
 
 /** Jump to a shelf without turning the two into tabs. */
-function scrollToShelf(kind: 'new' | 'used'): void {
+function scrollToShelf(kind: 'new' | 'used' | 'unknown'): void {
   const el = document.querySelector(`[data-phone-shelf="${kind}"]`);
   if (el instanceof HTMLElement) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
@@ -417,8 +424,11 @@ function onTradeInSaved(registered: RegisteredUsedPhone): void {
  * «+ مخزون» on a model: the delivery form is in «المخزن», and this row is the one
  * place that knows which model is short. The store opens on it (`0035`).
  */
+const receivingProduct = ref<string | null>(null);
+const receivingNonce = ref(0);
 function receiveMore(productId: string): void {
-  window.dispatchEvent(new CustomEvent('mshop:open-receive', { detail: { productId } }));
+  receivingProduct.value = productId;
+  receivingNonce.value += 1;
 }
 </script>
 
@@ -447,12 +457,20 @@ function receiveMore(productId: string): void {
         type="button"
         class="btn sm"
         data-phone-act="stock-count"
-        title="جرد المخزون بالحركة الموثقة"
-        @click="stockCountOpen = true"
+        title="افتح أدوات الجرد هنا في نفس شاشة الهواتف"
+        :aria-expanded="stockCountOpen"
+        @click="stockCountOpen = !stockCountOpen"
       >
         <Icon name="scan-line" /> الجرد
       </button>
     </div>
+
+    <!-- الجرد هنا في نفس الشاشة: تدوس «الجرد» تظهر أدواته فوق الأجهزة،
+         من غير ما تروح قسم أو نافذة تانية (طلب المالك 2026-12-31). -->
+    <StockCountModal v-if="stockCountOpen" inline context="phones"
+      @close="stockCountOpen = false"
+      @reconciled="() => void load()"
+    />
 
     <!-- A credit that is already waiting for an invoice: the cashier must see it
          before taking a second handset in, because the waiting one is only kept
@@ -503,28 +521,10 @@ function receiveMore(productId: string): void {
       </span>
     </div>
 
-    <!-- one switch for the whole screen: read the shelf by number or by money -->
-    <div class="phone-bar">
-      <div class="count-switch" data-phone-count-mode>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ primary: countMode === 'number' }"
-          data-count-mode="number"
-          @click="countMode = 'number'"
-        >
-          <Icon name="boxes" /> بالعدد
-        </button>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ primary: countMode === 'money' }"
-          data-count-mode="money"
-          @click="countMode = 'money'"
-        >
-          <Icon name="banknote" /> بالفلوس
-        </button>
-      </div>
+    <!-- كل الفلاتر مربعات قوائم في سطر البحث نفسه (طلب المالك 2026-12-31):
+         العدد/الفلوس، الشركة، النوع، التصنيف، الفرز — تدوس يظهر الاختيار،
+         وتحت السطر تأكيد بإيه الشغال وعدد الموديلات اللي وصلت له. -->
+    <div class="phone-bar" data-phone-filters>
       <label class="phone-search">
         <Icon name="search" />
         <input
@@ -535,103 +535,53 @@ function receiveMore(productId: string): void {
           placeholder="ابحث بالموديل أو الـIMEI أو اللون…"
         />
       </label>
+      <label class="filter-box">
+        <span>العرض</span>
+        <select v-model="countMode" data-phone-count-mode aria-label="العرض بالعدد أو بالفلوس">
+          <option value="number">بالعدد</option>
+          <option value="money">بالفلوس</option>
+        </select>
+      </label>
+      <label class="filter-box">
+        <span>الشركة</span>
+        <select v-model="brandFilter" data-brand-filter-select aria-label="فلترة حسب الشركة">
+          <option value="all">الكل</option>
+          <option v-for="company in companyChips" :key="`bf-${company.name}`" :value="company.name">
+            {{ company.name }} ({{ num(company.models) }})
+          </option>
+        </select>
+      </label>
+      <label class="filter-box">
+        <span>النوع</span>
+        <select v-model="typeFilter" data-kind-filter-select aria-label="فلترة حسب النوع">
+          <option value="all">الكل</option>
+          <option value="touch">سمارت ({{ num(kindTotals.touch) }})</option>
+          <option value="keypad">زراير ({{ num(kindTotals.keypad) }})</option>
+        </select>
+      </label>
+      <label v-if="categoryChips.length > 1" class="filter-box">
+        <span>التصنيف</span>
+        <select v-model="categoryFilter" data-category-filter-select aria-label="فلترة حسب التصنيف">
+          <option value="all">الكل</option>
+          <option v-for="cat in categoryChips" :key="`cf-${cat.id}`" :value="cat.id">
+            {{ cat.name }} ({{ num(cat.models) }})
+          </option>
+        </select>
+      </label>
+      <label class="filter-box">
+        <span>الفرز</span>
+        <select v-model="sortMode" data-phone-sort-select aria-label="فرز الهواتف">
+          <option v-for="[value, label] in sortOptions" :key="`sort-${value}`" :value="value">
+            {{ label }}
+          </option>
+        </select>
+      </label>
     </div>
-
-    <!-- الشركة والنوع: فلترين بيقروا الرفين، ومش بيخلطوا جديد بمستعمل -------- -->
-    <div class="phone-filters" data-phone-filters>
-      <div class="filter-line">
-        <span class="filter-label">الشركة</span>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ primary: brandFilter === 'all' }"
-          data-brand-filter="all"
-          @click="brandFilter = 'all'"
-        >
-          الكل
-        </button>
-        <button
-          v-for="company in companyChips"
-          :key="`bf-${company.name}`"
-          type="button"
-          class="btn sm"
-          :class="{ primary: brandFilter === company.name }"
-          :data-brand-filter="company.name"
-          @click="brandFilter = company.name"
-        >
-          {{ company.name }} <b class="num">{{ num(company.models) }}</b>
-        </button>
-      </div>
-      <div class="filter-line">
-        <span class="filter-label">النوع</span>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ primary: typeFilter === 'all' }"
-          data-kind-filter="all"
-          @click="typeFilter = 'all'"
-        >
-          الكل
-        </button>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ primary: typeFilter === 'touch' }"
-          data-kind-filter="touch"
-          @click="typeFilter = 'touch'"
-        >
-          <Icon name="smartphone" /> سمارت <b class="num">{{ num(kindTotals.touch) }}</b>
-        </button>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ primary: typeFilter === 'keypad' }"
-          data-kind-filter="keypad"
-          @click="typeFilter = 'keypad'"
-        >
-          <Icon name="phone" /> زراير <b class="num">{{ num(kindTotals.keypad) }}</b>
-        </button>
-      </div>
-      <div v-if="categoryChips.length > 1" class="filter-line">
-        <span class="filter-label">التصنيف</span>
-        <button
-          type="button"
-          class="btn sm"
-          :class="{ primary: categoryFilter === 'all' }"
-          data-category-filter="all"
-          @click="categoryFilter = 'all'"
-        >
-          الكل
-        </button>
-        <button
-          v-for="cat in categoryChips"
-          :key="`cf-${cat.id}`"
-          type="button"
-          class="btn sm"
-          :class="{ primary: categoryFilter === cat.id }"
-          :data-category-filter="cat.id"
-          @click="categoryFilter = cat.id"
-        >
-          {{ cat.name }} <b class="num">{{ num(cat.models) }}</b>
-        </button>
-      </div>
-      <div class="filter-line">
-        <span class="filter-label">الفرز</span>
-        <button
-          v-for="[value, label] in sortOptions"
-          :key="`sort-${value}`"
-          type="button"
-          class="btn sm"
-          :class="{ primary: sortMode === value }"
-          :data-phone-sort="value"
-          :aria-pressed="sortMode === value"
-          @click="sortMode = value"
-        >
-          {{ label }}
-        </button>
-        <span class="muted sort-current" data-phone-sort-current>الفرز الحالي: {{ PHONE_SORT_LABELS[sortMode] }}</span>
-      </div>
-    </div>
+    <p class="filters-confirm" data-phone-filters-confirm>
+      <Icon name="check" :size="14" />
+      <span>شغال دلوقتي: {{ activeFiltersText }}</span>
+      <b>— {{ num(visibleModels) }} موديل ظاهر</b>
+    </p>
 
     <div v-if="loadState === 'error'" class="note warn">
       <Icon name="triangle-alert" /><span>{{ loadError }}</span>
@@ -835,7 +785,7 @@ function receiveMore(productId: string): void {
           مفيش {{ shelf.label }} بالبحث ده — جرّب اسم الموديل أو آخر أرقام الـIMEI.
         </span>
         <span v-else>
-          مفيش أجهزة {{ shelf.label }} في الرف دلوقتي. تسجيل جهاز جديد من «المخزن» ← «صنف جديد» ← «موبايل».
+          مفيش أجهزة {{ shelf.label }} في الرف دلوقتي.
         </span>
       </p>
 
@@ -884,49 +834,6 @@ function receiveMore(productId: string): void {
       @saved="onUnitSaved"
     />
 
-    <section class="card phone-count" data-phone-count>
-      <div class="row phone-count-head">
-        <div>
-          <h3><Icon name="scan-line" /> جرد الهواتف</h3>
-          <p class="sub">الأعداد المعروضة من رصيد النظام. المطابقة الفعلية تُسجَّل من زر «الجرد» بالحركة الموثقة.</p>
-        </div>
-        <strong class="num">{{ num(phoneCountTotal) }} جهاز</strong>
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-phone-count-toggle
-          :aria-expanded="countOpen"
-          @click="countOpen = !countOpen"
-        >
-          {{ countOpen ? 'اقفل ▴' : 'افتح ▾' }}
-        </button>
-      </div>
-      <template v-if="countOpen">
-      <div class="chips" role="group" aria-label="تصفية جرد الهواتف">
-        <button type="button" class="chip" :class="{ active: countScope === 'all' }" @click="countScope = 'all'">الكل: {{ num(phoneCountTotal) }}</button>
-        <button type="button" class="chip" :class="{ active: countScope === 'keypad' }" @click="countScope = 'keypad'">زراير: {{ num(phoneCountSheet.keypad.pieces) }}</button>
-        <button type="button" class="chip" :class="{ active: countScope === 'touch' }" @click="countScope = 'touch'">تانش: {{ num(phoneCountSheet.touch.pieces) }}</button>
-      </div>
-      <p class="sub" data-phone-count-scope-total>
-        {{ countScope === 'all' ? 'كل الهواتف' : countScope === 'keypad' ? 'هواتف الزراير' : 'هواتف التانش' }}:
-        <b class="num">{{ num(phoneCountScopeTotal) }}</b> جهاز
-      </p>
-      <div v-if="phoneCountRows.length" class="table-wrap">
-        <table class="t">
-          <thead><tr><th>الموديل</th><th>الشركة</th><th>النوع</th><th class="ta-n">الرصيد</th></tr></thead>
-          <tbody>
-            <tr v-for="row in phoneCountRows" :key="row.productId" :data-phone-count-row="row.productId">
-              <td><bdi dir="auto">{{ row.name }}</bdi></td>
-              <td><bdi dir="auto">{{ row.company }}</bdi></td>
-              <td>{{ row.kind === 'keypad' ? 'زراير' : row.kind === 'touch' ? 'تانش' : 'غير محدد' }}</td>
-              <td class="ta-n num"><b>{{ num(row.pieces) }}</b></td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
-      <p v-else class="note"><Icon name="info" /> لا توجد موديلات هواتف في هذا التصنيف.</p>
-      </template>
-    </section>
 
     <!-- النوافذ اللي بيفتحها الشريط فوق -->
     <NewUsedPhoneModal
@@ -936,7 +843,16 @@ function receiveMore(productId: string): void {
       @saved="onTradeInSaved"
     />
     <ImeiCheckModal v-if="imeiCheckOpen" @close="imeiCheckOpen = false" />
-    <StockCountModal v-if="stockCountOpen" @close="stockCountOpen = false" @reconciled="() => void load()" />
+    <ReceivingWizard
+      v-if="receivingProduct !== null"
+      :key="receivingNonce"
+      :initial-product-id="receivingProduct"
+      initial-step="invoice"
+      :user-id="props.session?.userId ?? null"
+      @close="receivingProduct = null"
+      @saved="() => void load()"
+      @open-used="receivingProduct = null; tradeInOpen = true"
+    />
     <!-- the phone rules, and where they live ------------------------------- -->
     <section class="setup">
       <h3><Icon name="sliders-horizontal" /> إعدادات الهواتف</h3>
@@ -965,6 +881,7 @@ function receiveMore(productId: string): void {
 /* `.page` is a column flex box: without this the shelves are squeezed to a bar. */
 .phone-bar,
 .money-strip,
+:deep(.count-inline),
 .shelf,
 .setup {
   flex-shrink: 0;
@@ -1012,18 +929,9 @@ function receiveMore(productId: string): void {
   gap: 10px;
   flex-wrap: wrap;
 }
-.phone-count-head {
-  justify-content: space-between;
-  gap: var(--space-3, 0.75rem);
-  flex-wrap: wrap;
-}
 .unit-actions {
   min-width: 8rem;
   text-align: end;
-}
-.count-switch {
-  display: flex;
-  gap: 6px;
 }
 .phone-search {
   display: flex;
@@ -1199,11 +1107,39 @@ function receiveMore(productId: string): void {
 }
 
 /* الشركة والنوع: صفّان من الأزرار فوق الرفين، ومجموعة لكل شركة في الجدول */
-.phone-filters {
-  display: grid;
+.filter-box {
+  display: flex;
+  align-items: center;
   gap: 6px;
   flex-shrink: 0;
 }
+.filter-box > span {
+  color: var(--muted);
+  font-size: 0.8rem;
+  white-space: nowrap;
+}
+.filter-box select {
+  height: 42px;
+  max-width: 190px;
+  padding: 0 10px;
+  padding-inline-end: 30px;
+  border: 1px solid var(--border-strong, var(--border));
+  border-radius: var(--r-m, 10px);
+  background: var(--surface);
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+.filters-confirm {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  margin: 6px 0 0;
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+.filters-confirm b { color: inherit; }
 .phone-actions {
   display: flex;
   gap: 8px;
@@ -1222,17 +1158,6 @@ function receiveMore(productId: string): void {
   background: var(--surface-2, var(--surface));
   border: 1px solid var(--border);
   font-size: 0.85rem;
-}
-.filter-line {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-wrap: wrap;
-}
-.filter-label {
-  color: var(--muted);
-  font-size: 0.8rem;
-  min-width: 44px;
 }
 .kind-tag {
   margin-inline-start: 6px;
@@ -1288,9 +1213,6 @@ function receiveMore(productId: string): void {
 }
 .unit-imei2 {
   color: var(--muted);
-  font-size: 0.8rem;
-}
-.sort-current {
   font-size: 0.8rem;
 }
 .company-toggle {

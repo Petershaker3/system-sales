@@ -108,7 +108,7 @@
   .search-row { padding: 8px 12px; }
   .search-row > .btn { flex: 1 1 auto; }
   .tiles { flex: none; overflow: visible; }
-  .cart { border-inline-start: 0; border-top: 1px solid var(--border); max-height: none; }
+  .cart { margin: 8px; max-height: none; }
   .lines { flex: none; min-height: 96px; overflow: visible; }
   .cart-actions {
     position: sticky; bottom: 0; z-index: 6; margin-top: 2px;

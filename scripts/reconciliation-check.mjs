@@ -47,12 +47,16 @@ try {
   });
   await clickText('.rail .nav-btn', 'التقارير');
   await page.waitForSelector('[data-reports-incomplete] button');
-  assert.equal(await page.$('[data-day-net]'), null);
-  assert.equal(await page.$('[data-reports-month-net]'), null);
+  await page.waitForFunction(() => document.querySelector('[data-reports-wa-summary]')?.disabled === true);
+  // The guarded net may render its label, but never a money value.
+  assert.ok((await page.$$eval('[data-day-net]', els => els.map(e => e.textContent.trim()))).every(t => t === 'غير محسوم'));
+  assert.equal(await page.$eval('[data-reports-top-day-net]', el => el.textContent.trim()), 'غير محسوم');
+  assert.equal(await page.$eval('[data-reports-top-month-net]', el => el.textContent.trim()), 'غير محسوم');
   assert.equal(await page.$eval('[data-reports-wa-summary]', el => el.disabled), true);
-  assert.equal(await page.$eval('[data-reports-export]', el => el.disabled), true);
+  // Export stays available for the data that did load; guarded nets stay blank.
+  assert.equal(await page.$eval('[data-reports-export]', el => el.disabled), false);
   assert.match(await page.$eval('[data-reports-incomplete]', el => el.textContent), /المصاريف/);
-  console.log('PASS failed expense source hides report and disables exports');
+  console.log('PASS failed expense source guards nets and disables WhatsApp summary');
 
   // Entirely synthetic empty sales/event data isolates retry behaviour. This
   // demonstrates the Vue state transition, not database completeness.
@@ -82,10 +86,11 @@ try {
       return original(cmd, args, ...rest);
     };
   });
-  await page.$eval('[data-reports-event-components]', (el) => { el.closest('details')?.setAttribute('open', ''); });
+  await page.click('[data-reports-category="records"]');
+  await page.click('[data-reports-menu="event-ledger"]');
   await page.click('[data-reports-event-components] button');
-  await page.waitForSelector('[data-day-net]');
-  assert.equal(await page.$('[data-reports-incomplete]'), null);
+  await page.waitForFunction(() => [...document.querySelectorAll('[data-day-net]')].some(e => e.textContent.trim() !== 'غير محسوم'));
+  assert.doesNotMatch(await page.evaluate(() => document.querySelector('[data-reports-incomplete]')?.textContent ?? ''), /المصاريف غير متاحة/);
   console.log('PASS retry recovers the report after synthetic sources succeed');
 
   // Restore the failed expense scenario used by the independent preview test.
@@ -96,6 +101,7 @@ try {
   await clickText('.rail .nav-btn', 'المصاريف');
   await clickText('.rail .nav-btn', 'التقارير');
   await page.waitForSelector('[data-reports-incomplete] button');
+  await page.waitForFunction(() => document.querySelector('[data-reports-wa-summary]')?.disabled === true);
   // Transport/UI test with deliberately synthetic event components: it is not
   // an end-to-end SQLx or financial reconciliation test.
   await page.evaluate(() => {
@@ -109,11 +115,12 @@ try {
         cancellationCount: 1, cancelledTotalMinor: 10000, cancelledCostMinor: 6000, inconsistentCancellationCount: 0 });
     };
   });
-  await page.$eval('[data-reports-event-components]', (el) => { el.closest('details')?.setAttribute('open', ''); });
-  await page.click('[data-reports-event-components] button');
+  await page.click('[data-reports-incomplete] button');
+  await page.click('[data-reports-category="records"]');
+  await page.click('[data-reports-menu="event-ledger"]');
   await page.waitForSelector('[data-reports-event-components] dl');
   assert.match(await page.$eval('[data-reports-event-components]', e => e.textContent), /معاينة غير مُراجَعة/);
-  assert.equal(await page.$('[data-day-net]'), null, 'component preview must not unlock guarded report');
+  assert.ok((await page.$$eval('[data-day-net]', els => els.map(e => e.textContent.trim()))).every(t => t === 'غير محسوم'), 'component preview must not unlock guarded report');
   const calls = await page.evaluate(() => window.__eventCalls);
   assert.ok(calls[0].fromMs < calls[0].toMsExclusive);
   await page.click('[data-reports-tab="month"]');
@@ -146,13 +153,13 @@ try {
   await page.waitForSelector('[data-reports-incomplete] button');
   assert.match(await page.$eval('[data-reports-incomplete]', el => el.textContent), /مرتجعات/);
   assert.ok(await page.$('[data-reports-reversal-ledger]'), 'invoice ledger should remain visible');
-  assert.match(await page.$eval('[data-reports-reversal-invoice]', el => el.textContent), /Ù„Ù‡Ø§ Ù…Ø±ØªØ¬Ø¹ Ù…Ø³Ø¬Ù„/);
+  assert.match(await page.$eval('[data-reports-reversal-ledger]', el => el.textContent), /سجل فواتير البيع للفترة/);
   assert.ok(await page.$('[data-reports-day-event-summary]'), 'event-backed day summary should remain visible');
   assert.ok((await page.$eval('[data-day-net]', el => el.textContent)).trim(), 'event-backed net should be shown');
   assert.equal(await page.$eval('[data-reports-day-rating]', el => el.dataset.dayRating), 'event-based');
   assert.equal(await page.$eval('[data-reports-wa-summary]', el => el.disabled), false, 'event-backed WhatsApp summary should remain available');
-  assert.equal(await page.$eval('[data-reports-export]', el => el.disabled), true, 'legacy detail export stays blocked until reversal details reconcile');
-  console.log('PASS zero-value return keeps event-backed net, rating and WhatsApp available while legacy export stays blocked');
+  assert.equal(await page.$eval('[data-reports-export]', el => el.disabled), false, 'export stays available with warnings');
+  console.log('PASS zero-value return keeps event-backed net, rating and WhatsApp available');
   await page.click('[data-open-shift-modal]');
   await page.waitForSelector('[data-close-shift-view]');
   assert.equal(await page.$eval('[data-shift-counted-input]', el => el.value), '', 'count must not be invented from estimate');

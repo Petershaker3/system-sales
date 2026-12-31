@@ -77,12 +77,29 @@ export const TITLES: Record<ScreenId, string> = {
  * and a phone has no reason to look at a picture of itself. Removing a rail button is
  * presentation: the screens behind it are still guarded in Rust (`spec:210`).
  */
-export function navFor(role: Role, phone: boolean = false): NavItem[] {
+/**
+ * The helper's rail (`ADR-042`): a companion phone assists the computer —
+ * capture, wallets, repairs — and never sells, reports, or sets up an owner
+ * account of its own. The computer is the original; this is presentation,
+ * Rust still guards every command (`spec:210`).
+ */
+export const COMPANION_SCREENS: readonly ScreenId[] = [
+  'capture',
+  'wallets',
+  'repairs',
+];
+
+export function navFor(
+  role: Role,
+  phone: boolean = false,
+  companion: boolean = false,
+): NavItem[] {
   return NAV.filter(
     (item) =>
       (!item.ownerOnly || role === 'manager') &&
       !(phone && item.id === 'mobile') &&
-      (!item.phoneOnly || phone),
+      (!item.phoneOnly || phone) &&
+      (!companion || COMPANION_SCREENS.includes(item.id)),
   );
 }
 
@@ -109,8 +126,12 @@ export const SECTION_ORDER: readonly ScreenId[] = [
 ];
 
 /** The sections a person may see, without the settings door at the bottom. */
-export function navSectionsFor(role: Role, phone: boolean = false): NavItem[] {
-  return navFor(role, phone).filter((item) => item.id !== 'settings');
+export function navSectionsFor(
+  role: Role,
+  phone: boolean = false,
+  companion: boolean = false,
+): NavItem[] {
+  return navFor(role, phone, companion).filter((item) => item.id !== 'settings');
 }
 
 /** «الإعدادات», for the button that sits apart from the sections. */

@@ -54,6 +54,10 @@ pub struct PairedDevice {
     /// seller's DTO, masked like the designation itself.
     #[serde(default)]
     pub approver_key_fingerprint: Option<String>,
+    /// Owner approved this link on the PC (`0076`); false = pending, the
+    /// handset can do nothing but ask its status.
+    #[serde(default)]
+    pub link_approved: bool,
 }
 
 /// What opening a biometric approval request answered (`0070`).
@@ -99,6 +103,27 @@ pub struct PendingApprovalForPhone {
     /// made for one handset can never be presented as another's (`0072`).
     #[serde(default)]
     pub device_id: String,
+}
+
+/// What the computer answers a paired phone about its own link: the shop
+/// and account it now answers for, and whether the owner has approved
+/// this handset for biometric approval yet. The first-run wizard polls
+/// this so «روح اعتمد الربط من الكمبيوتر» ends by itself the moment the
+/// owner flips the switch there — no guessing, no second scan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ApproverStatusForPhone {
+    pub shop_name: String,
+    pub device_name: String,
+    /// The owner designated this handset on the PC (PIN step done).
+    pub approval_enabled: bool,
+    /// The manager account this handset answers for, once designated.
+    pub approver_name: Option<String>,
+    /// A Keystore approver key is registered for this handset.
+    pub key_registered: bool,
+    pub key_fingerprint: Option<String>,
+    /// Owner approved the link itself (`0076`); until then pending.
+    pub link_approved: bool,
 }
 
 /// A barcode or 15-digit IMEI scanned by a paired phone and forwarded to the desktop.

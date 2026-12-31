@@ -4,6 +4,7 @@
 
 import { computed, onMounted, ref } from 'vue';
 import {
+  approveCompanionDeviceLink,
   companionOverview,
   pairCompanionDevice,
   setCompanionDeviceApprover,
@@ -109,6 +110,22 @@ async function onToggleApprover(id: string, name: string, enabled: boolean): Pro
         : `«${name}» ما بقاش يوافق بالبصمة — الـ PIN على الكمبيوتر زي ما هو`,
       'ok',
     );
+  } catch (err) {
+    toast(describeError(err), 'err');
+    await loadCompanion();
+  }
+}
+
+async function onApproveLink(id: string, name: string): Promise<void> {
+  try {
+    const outcome = await withOwnerApproval(
+      () => approveCompanionDeviceLink(id),
+      `اعتماد ربط «${name}»`,
+      { kind: 'device_link_approve', target: id },
+    );
+    if (outcome.status === 'cancelled') return;
+    companion.value = outcome.value;
+    toast(`اعتمدت ربط «${name}» — الموبايل يقدر يشتغل مساعد دلوقتي`, 'ok');
   } catch (err) {
     toast(describeError(err), 'err');
     await loadCompanion();
@@ -264,6 +281,7 @@ onMounted(() => {
               — يوافق بالبصمة<template v-if="dev.approverName"> عن {{ dev.approverName }}</template>
             </template>
             <template v-else-if="!dev.hasCredential"> — لسه ما مسحش باركود الربط</template>
+            <template v-else-if="!dev.linkApproved"> — مستني اعتماد الربط منك</template>
             <template v-else-if="dev.approverKeyFingerprint === null">
               — لسه ما سجلش مفتاح بصمة
             </template>
@@ -280,6 +298,15 @@ onMounted(() => {
           <span v-if="dev.online" class="dot"></span>
           {{ deviceLinkLabel(dev, linkNow, num) }}
         </span>
+        <button
+          v-if="dev.hasCredential && !dev.linkApproved"
+          type="button"
+          class="btn sm primary"
+          data-approve-device-link
+          @click="onApproveLink(dev.id, dev.name)"
+        >
+          اعتمد الربط
+        </button>
         <label
           class="switch"
           :aria-label="`يوافق بالبصمة: ${dev.name}`"
@@ -288,7 +315,7 @@ onMounted(() => {
           <input
             type="checkbox"
             :checked="dev.approvalEnabled"
-            :disabled="!dev.hasCredential || (!dev.approvalEnabled && dev.approverKeyFingerprint === null)"
+            :disabled="!dev.hasCredential || !dev.linkApproved || (!dev.approvalEnabled && dev.approverKeyFingerprint === null)"
             @change="onToggleApprover(dev.id, dev.name, !dev.approvalEnabled)"
           />
           <span />

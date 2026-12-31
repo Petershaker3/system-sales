@@ -29,20 +29,29 @@
    وأيقونة بلا اسم — الاسم في الـ tooltip وفي عنوان الشاشة لما تتفتح. */
 .rail-foot {
   display: flex; flex-direction: column; align-items: center; gap: 2px;
-  width: 100%; padding-top: 8px; margin-top: 2px;
+  /* الترس والقفل تحت الأقسام بمسافة أوضح، وباهتين عنها (طلب بيتر
+     2026-12-31): دول أبواب البرنامج مش أقسام المحل، فما ياخدوش نفس
+     حضور الأقسام. بيظهروا بكامل وضوحهم عند الوقوف عليهم أو فتحهم. */
+  width: 100%; padding-top: 8px; margin-top: 40px;
   border-top: 1px solid var(--border);
 }
-.nav-btn.nav-icon { width: 46px; height: 44px; padding: 0; justify-content: center; }
-.nav-btn.nav-icon svg.i { width: 24px; height: 24px; }
+.rail-foot .nav-btn { opacity: .55; }
+.rail-foot .nav-btn:hover, .rail-foot .nav-btn.active, .rail-foot .nav-btn:focus-visible { opacity: 1; }
+.nav-btn.nav-icon { width: 42px; height: 40px; padding: 0; justify-content: center; }
+.nav-btn.nav-icon svg.i { width: 20px; height: 20px; }
 .main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
 .topbar {
   height: 58px; flex: none; display: flex; flex-wrap: nowrap; align-items: center; gap: 10px; padding: 0 16px; position: relative; z-index: 30;
-  background: var(--surface); border-bottom: 1px solid var(--border); overflow: hidden;
+  /* No clipping here: the person menu (.sw-menu) opens below the bar
+     and clipping the bar clipped the whole sellers list with it. One line
+     is kept by nowrap + the shrinkable title/shop name below. */
+  background: var(--surface); border-bottom: 1px solid var(--border);
 }
 /* الشريط كله سطر واحد دايمًا (طلب المالك): الأيقونات والعناصر جنب بعض،
    والشخص اللي فاتح السيستم ما ينزلش سطر جديد. اللي يضيق يتقصّر (اسم المحل
    والعنوان) بدل ما الشريط يلف. */
 .topbar > * { flex: none; }
+.topbar h1, .topbar .shop { flex: 0 1 auto; }
 .topbar > .sp { flex: 1 1 auto; min-width: 0; }
 .topbar .btn { white-space: nowrap; }
 /* أدوار العناوين: كل درجة 1.25 من اللي تحتها — عنوان الشاشة 1.5 · النوافذ والأقسام 1.2 · الكروت 0.96 تقيل */

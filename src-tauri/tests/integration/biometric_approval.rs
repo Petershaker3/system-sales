@@ -188,8 +188,31 @@ async fn shop() -> Shop {
     }
 }
 
-/// Pair a phone through the real hello exchange; returns (device_id, secret).
+/// Pair a phone through the real hello exchange and approve its link the
+/// way the owner does (`0076`): fresh PIN approval bound to this handset,
+/// spent by the approval. Until that runs the handset is pending and its
+/// signed requests — key registration included — are refused, so a paired
+/// phone in these tests is an approved one. Returns (device_id, secret).
 async fn pair_phone(shop: &Shop, name: &str, peer_ip: &str) -> (String, String) {
+    let (device_id, secret) = pair_phone_pending(shop, name, peer_ip).await;
+    approval::approve_with_owner_pin(
+        &shop.pool,
+        shop.tokens.as_ref(),
+        shop.owner,
+        OWNER_PIN,
+        ApprovalOperation::new(approval_kind::DEVICE_LINK_APPROVE).with_target(&device_id),
+    )
+    .await
+    .expect("PIN approval for the link");
+    companion::approve_device_link(&shop.pool, shop.tokens.as_ref(), &device_id)
+        .await
+        .expect("owner approves the handset link");
+    (device_id, secret)
+}
+
+/// Pair only, through the real hello exchange: the handset stays pending
+/// owner approval (`0076`). Returns (device_id, secret).
+async fn pair_phone_pending(shop: &Shop, name: &str, peer_ip: &str) -> (String, String) {
     let status = companion::overview(&shop.pool, shop.tokens.as_ref())
         .await
         .expect("overview mints a pairing window");
@@ -791,7 +814,16 @@ async fn manager_without_a_pin_cannot_designate_an_approver() {
         owner: created.user_id,
         seller: created.user_id,
     };
-    let phone = pair_phone(&shop, "موبايل بيتر", "192.168.1.63").await;
+    // Link approval (`0076`) itself spends a PIN approval, which this
+    // manager has not set — so the approved link is stamped as test setup
+    // (as in companion.rs) to isolate the designation guard under test: a
+    // registered key alone must not designate without a PIN fallback.
+    let phone = pair_phone_pending(&shop, "موبايل بيتر", "192.168.1.63").await;
+    sqlx::query("UPDATE companion_devices SET link_approved_at = paired_at WHERE id = ?1")
+        .bind(&phone.0)
+        .execute(&shop.pool)
+        .await
+        .expect("approve link in test setup");
     let registered = register_key(&shop.pool, &phone, &signing_key(7), "register-nopin-00001").await;
     assert_eq!(registered.status, 200, "register: {}", registered.body);
     assert_eq!(

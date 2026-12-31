@@ -42,6 +42,7 @@ import { money, moneyInputValue, moneyUnitWord, num, parseMoney } from '../../ui
 import Icon from '../../ui/Icon.vue';
 import type { IconName } from '../../ui/icons';
 import Modal from '../../ui/Modal.vue';
+import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 import { toast } from '../../ui/toast';
 
 export type ServicesTab = 'wallet' | 'cards' | 'bills';
@@ -88,6 +89,10 @@ const svcFeeText = ref('');
 const svcFeeTouched = ref(false);
 const svcNoteText = ref('');
 const svcCustomerText = ref('');
+// Mockup (owner-approved): customer number and note start as dashed
+// «+» chips and open into fields only when needed.
+const showSvcCustomer = ref(false);
+const showSvcNote = ref(false);
 // Idempotency: the request id is bound to the FROZEN snapshot of the payload
 // that was sent. An unchanged retry reuses id + snapshot verbatim; changing
 // any field after a failure mints a fresh id (with a duplicate warning),
@@ -675,7 +680,7 @@ async function submitBillOp(): Promise<void> {
         <form v-else-if="selectedWallet" @submit.prevent="submitWalletOp">
           <!-- السحب على اليمين والإيداع على الشمال (طلب صاحب المحل، 2026-11-02):
                الأول في الصفحة العربية بيقع على اليمين، فالسحب هو الأول. -->
-          <div class="g2" style="margin-bottom: 12px">
+          <div class="g2 svc-dir" style="margin-bottom: 12px">
             <button
               type="button"
               class="btn"
@@ -698,7 +703,7 @@ async function submitBillOp(): Promise<void> {
             </button>
           </div>
 
-          <div class="wallets" style="margin-bottom: 12px">
+          <div class="wallets svc-cards" style="margin-bottom: 12px">
             <button
               v-for="ws in visibleWallets"
               :key="ws.wallet.id"
@@ -708,12 +713,8 @@ async function submitBillOp(): Promise<void> {
               :data-svc-wallet="ws.wallet.id"
               @click="selectedWalletId = ws.wallet.id"
             >
-              <span
-                class="wl-dot"
-                :style="{ background: ws.wallet.color }"
-              ></span>
               <span class="t">
-                <b><bdi dir="auto">{{ ws.wallet.name }}</bdi></b>
+                <b><span class="wl-dot" :style="{ background: ws.wallet.color }"></span><bdi dir="auto">{{ ws.wallet.name }}</bdi></b>
                 <small v-if="isManager" class="num">{{ money(ws.balanceMinor) }}</small>
               </span>
             </button>
@@ -750,46 +751,59 @@ async function submitBillOp(): Promise<void> {
 
             <div class="field">
               <label class="lbl" for="svc-fee">العمولة ({{ moneyUnitWord() }})</label>
-              <input
-                id="svc-fee"
-                ref="svcFeeInput"
-                v-model="svcFeeText"
-                class="in lg"
-                :class="{ mono: svcFeeText !== '' }"
-                :dir="svcFeeText ? 'ltr' : 'rtl'"
-                inputmode="decimal"
-                :placeholder="isAutoFee ? '0' : 'اكتبها'"
-                data-svc-fee
-                @input="svcFeeTouched = true"
-              />
-              <small class="hint">{{ feeHint }}</small>
-              <button
-                type="button"
-                class="chip"
-                :class="{ on: svcFeeText === '0' }"
-                data-svc-no-fee
-                @click="svcFeeText = '0'; svcFeeTouched = true"
-              >
-                من غير رسوم
-              </button>
+              <span class="fee-wrap">
+                <input
+                  id="svc-fee"
+                  ref="svcFeeInput"
+                  v-model="svcFeeText"
+                  class="in lg"
+                  :class="{ mono: svcFeeText !== '' }"
+                  :dir="svcFeeText ? 'ltr' : 'rtl'"
+                  inputmode="decimal"
+                  :placeholder="isAutoFee ? '0' : 'اكتبها'"
+                  data-svc-fee
+                  @input="svcFeeTouched = true"
+                />
+                <button
+                  type="button"
+                  class="fee-none"
+                  :class="{ on: svcFeeText === '0' }"
+                  title="من غير رسوم"
+                  aria-label="من غير رسوم"
+                  data-svc-no-fee
+                  @click="svcFeeText = '0'; svcFeeTouched = true"
+                >
+                  <Icon name="banknote-x" />
+                </button>
+              </span>
+              <small class="hint">{{ feeHint }} · دوس علامة الفلوس عليها غلط = من غير رسوم</small>
             </div>
           </div>
 
-          <!-- رقم العميل والملاحظة على نفس المستوى في صف واحد (svc-row2). -->
-          <div class="svc-row2" style="margin-top: 10px">
-            <div class="field">
-              <label class="lbl" for="svc-customer">رقم العميل (اختياري، للإيصال واتساب)</label>
-              <input
-                id="svc-customer"
-                v-model="svcCustomerText"
-                class="in sm mono"
-                dir="ltr"
-                inputmode="tel"
-                placeholder="01xxxxxxxxx"
-                data-svc-customer
-              />
-            </div>
-            <div class="field">
+          <!-- رقم العميل والملاحظة: أزرار متقطعة بتفتح الحقل عند الحاجة
+               (الموك أب المعتمد)، ورقم العميل من العملاء المتسجلين. -->
+          <div v-if="!showSvcCustomer && !showSvcNote" class="svc-more">
+            <button type="button" class="svc-more-chip" data-svc-show-customer @click="showSvcCustomer = true">
+              + رقم العميل
+            </button>
+            <button type="button" class="svc-more-chip" data-svc-show-note @click="showSvcNote = true">
+              + ملاحظة
+            </button>
+          </div>
+          <div v-else class="svc-row2" style="margin-top: 10px">
+            <CustomerPhoneField
+              v-if="showSvcCustomer"
+              v-model:phone="svcCustomerText"
+              label="رقم العميل (اختياري، للإيصال واتساب)"
+              placeholder="01xxxxxxxxx"
+              input-class="sm mono"
+              phone-attr="data-svc-customer"
+              picker-attr="data-svc-customer-picker"
+            />
+            <button v-else type="button" class="svc-more-chip" data-svc-show-customer @click="showSvcCustomer = true">
+              + رقم العميل
+            </button>
+            <div v-if="showSvcNote" class="field">
               <label class="lbl" for="svc-note">ملاحظة (اختياري)</label>
               <input
                 id="svc-note"
@@ -799,6 +813,9 @@ async function submitBillOp(): Promise<void> {
                 data-svc-note
               />
             </div>
+            <button v-else type="button" class="svc-more-chip" data-svc-show-note @click="showSvcNote = true">
+              + ملاحظة
+            </button>
           </div>
 
           <div
@@ -808,35 +825,28 @@ async function submitBillOp(): Promise<void> {
             data-svc-changed-warning
           >
             <Icon name="triangle-alert" />
-            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+            <span>{{ CHANGED_AFTER_FAILURE_WARNING }}</span>
           </div>
-          <div
-            class="due-box"
-            style="margin-top: 12px; justify-content: space-between"
-            data-svc-due-box
-          >
-            <div v-if="isManager">
-              <small>رصيد <bdi dir="auto">{{ selectedWallet.wallet.name }}</bdi> بعدها</small>
+          <div class="due-box svc-summary" style="margin-top: 12px" data-svc-due-box>
+            <div v-if="isManager" class="svc-summary-line">
+              <span>رصيد <bdi dir="auto">{{ selectedWallet.wallet.name }}</bdi> بعدها</span>
               <b
                 class="num"
-                :style="{
-                  fontSize: '1.25rem',
-                  color: insufficientWalletBalance ? 'var(--danger)' : '',
-                }"
+                :style="{ color: insufficientWalletBalance ? 'var(--danger)' : '' }"
                 data-svc-after-balance
               >
                 {{ money(afterBalanceMinor) }}
               </b>
             </div>
-            <div style="text-align: end">
-              <small>
+            <div class="svc-summary-line">
+              <span>
                 {{
                   walletType === 'deposit'
                     ? 'تحصّل من العميل كاش'
                     : 'تدفع للعميل كاش'
                 }}
-              </small>
-              <b class="num" style="font-size: 1.4rem" data-svc-cash-delta>
+              </span>
+              <b class="num" data-svc-cash-delta>
                 {{ money(Math.abs(drawerDeltaMinor)) }}
               </b>
             </div>
@@ -904,7 +914,7 @@ async function submitBillOp(): Promise<void> {
       <!-- TAB 2: RECHARGE CARDS -->
       <div v-else-if="tab === 'cards'" data-svc-cards-panel>
         <form @submit.prevent="submitCardOp">
-          <div class="wallets" style="margin-bottom: 12px">
+          <div class="wallets svc-cards" style="margin-bottom: 12px">
             <button
               v-for="op in TELECOM_OPERATORS"
               :key="op.id"
@@ -914,9 +924,8 @@ async function submitBillOp(): Promise<void> {
               :data-svc-card-op="op.id"
               @click="cardOpId = op.id"
             >
-              <span class="wl-dot" :style="{ background: op.color }"></span>
               <span class="t">
-                <b>{{ op.name }}</b>
+                <b><span class="wl-dot" :style="{ background: op.color }"></span>{{ op.name }}</b>
                 <small>كارت شحن</small>
               </span>
             </button>
@@ -952,18 +961,31 @@ async function submitBillOp(): Promise<void> {
             </div>
             <div class="field">
               <label class="lbl" for="card-fee">العمولة / الخدمة ({{ moneyUnitWord() }})</label>
-              <input
-                id="card-fee"
-                ref="cardFeeInput"
-                v-model="cardFeeText"
-                class="in"
-                :class="{ mono: cardFeeText !== '' }"
-                :dir="cardFeeText ? 'ltr' : 'rtl'"
-                inputmode="decimal"
-                :placeholder="isAutoFee ? '0' : 'اكتبها'"
-                data-svc-card-fee
-                @input="cardFeeTouched = true"
+              <span class="fee-wrap">
+                <input
+                  id="card-fee"
+                  ref="cardFeeInput"
+                  v-model="cardFeeText"
+                  class="in"
+                  :class="{ mono: cardFeeText !== '' }"
+                  :dir="cardFeeText ? 'ltr' : 'rtl'"
+                  inputmode="decimal"
+                  :placeholder="isAutoFee ? '0' : 'اكتبها'"
+                  data-svc-card-fee
+                  @input="cardFeeTouched = true"
               />
+                <button
+                  type="button"
+                  class="fee-none"
+                  :class="{ on: cardFeeText === '0' }"
+                  title="من غير رسوم"
+                  aria-label="من غير رسوم"
+                  data-svc-card-fee-none
+                  @click="cardFeeText = '0'; cardFeeTouched = true"
+                >
+                  <Icon name="banknote-x" />
+                </button>
+              </span>
               <small class="hint">لو مفيش عمولة اكتب 0</small>
             </div>
           </div>
@@ -986,7 +1008,7 @@ async function submitBillOp(): Promise<void> {
             data-svc-changed-warning
           >
             <Icon name="triangle-alert" />
-            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+            <span>{{ CHANGED_AFTER_FAILURE_WARNING }}</span>
           </div>
           <div class="due-box" style="margin-top: 12px">
             <small>تحصّل من العميل كاش</small>
@@ -1000,7 +1022,7 @@ async function submitBillOp(): Promise<void> {
       <!-- TAB 3: BILLS -->
       <div v-else-if="tab === 'bills'" data-svc-bills-panel>
         <form @submit.prevent="submitBillOp">
-          <div class="wallets" style="margin-bottom: 12px">
+          <div class="wallets svc-cards" style="margin-bottom: 12px">
             <button
               v-for="bt in BILL_TYPES"
               :key="bt.id"
@@ -1031,18 +1053,31 @@ async function submitBillOp(): Promise<void> {
             </div>
             <div class="field">
               <label class="lbl" for="bill-fee">رسوم الخدمة ({{ moneyUnitWord() }})</label>
-              <input
-                id="bill-fee"
-                ref="billFeeInput"
-                v-model="billFeeText"
-                class="in lg"
-                :class="{ mono: billFeeText !== '' }"
-                :dir="billFeeText ? 'ltr' : 'rtl'"
-                inputmode="decimal"
-                :placeholder="isAutoFee ? String(billFeeDefaultEgp) : 'اكتبها'"
-                data-svc-bill-fee
-                @input="billFeeTouched = true"
+              <span class="fee-wrap">
+                <input
+                  id="bill-fee"
+                  ref="billFeeInput"
+                  v-model="billFeeText"
+                  class="in lg"
+                  :class="{ mono: billFeeText !== '' }"
+                  :dir="billFeeText ? 'ltr' : 'rtl'"
+                  inputmode="decimal"
+                  :placeholder="isAutoFee ? String(billFeeDefaultEgp) : 'اكتبها'"
+                  data-svc-bill-fee
+                  @input="billFeeTouched = true"
               />
+                <button
+                  type="button"
+                  class="fee-none"
+                  :class="{ on: billFeeText === '0' }"
+                  title="من غير رسوم"
+                  aria-label="من غير رسوم"
+                  data-svc-bill-fee-none
+                  @click="billFeeText = '0'; billFeeTouched = true"
+                >
+                  <Icon name="banknote-x" />
+                </button>
+              </span>
               <small class="hint">
                 {{
                   isAutoFee
@@ -1074,7 +1109,7 @@ async function submitBillOp(): Promise<void> {
             data-svc-changed-warning
           >
             <Icon name="triangle-alert" />
-            <span>{ CHANGED_AFTER_FAILURE_WARNING }</span>
+            <span>{{ CHANGED_AFTER_FAILURE_WARNING }}</span>
           </div>
           <div class="due-box" style="margin-top: 12px">
             <small>تحصّل من العميل</small>
@@ -1146,3 +1181,43 @@ async function submitBillOp(): Promise<void> {
     </template>
   </Modal>
 </template>
+
+<style scoped>
+/* الموك أب المعتمد لخدمات المحافظ: اتجاه كبير واضح، كروت محافظ في النص،
+   علامة «من غير رسوم» جوه خانة العمولة، ورقم العميل/الملاحظة مطويين. */
+.svc-dir .btn { min-height: 52px; font-size: 1rem; font-weight: 700; justify-content: center; }
+.svc-cards { grid-template-columns: repeat(auto-fit, minmax(128px, 1fr)); }
+.svc-cards .wallet {
+  flex-direction: column; align-items: center; justify-content: center;
+  text-align: center; gap: 3px; padding: 12px 8px; min-height: 74px;
+}
+.svc-cards .wallet .t { display: grid; justify-items: center; gap: 2px; }
+.svc-cards .wallet b { display: inline-flex; align-items: center; gap: 6px; font-size: .95rem; }
+.svc-cards .wallet small { font-size: .85rem; }
+.fee-wrap { position: relative; display: block; }
+.fee-wrap .in { width: 100%; padding-left: 52px; }
+.fee-none {
+  position: absolute; left: 6px; top: 50%; transform: translateY(-50%);
+  width: 38px; height: 38px; display: grid; place-items: center;
+  border: 1px solid var(--border); border-radius: var(--r-s);
+  background: var(--surface); color: var(--muted); cursor: pointer;
+}
+.fee-none:hover { color: var(--danger); border-color: var(--danger); }
+.fee-none.on { color: var(--danger); border-color: var(--danger); background: color-mix(in srgb, var(--danger) 8%, var(--surface)); }
+.svc-more { display: flex; gap: 8px; margin-top: 12px; }
+.svc-more-chip {
+  border: 1px dashed var(--border-strong); background: transparent; color: var(--text-2);
+  font: inherit; font-weight: 600; padding: 7px 16px; border-radius: 999px; cursor: pointer;
+  align-self: end; min-height: 38px;
+}
+.svc-more-chip:hover { border-color: var(--accent-text); color: var(--accent-text); }
+.svc-summary { gap: 4px; padding: 14px 16px; }
+.svc-summary-line {
+  display: flex; align-items: baseline; gap: 12px; font-weight: 600;
+}
+.svc-summary-line b { font-size: 1.35rem; }
+@media (max-width: 760px) {
+  .svc-dir { grid-template-columns: 1fr; }
+  .svc-cards { grid-template-columns: repeat(auto-fit, minmax(104px, 1fr)); }
+}
+</style>

@@ -78,6 +78,7 @@ use uuid::Uuid;
 use crate::data::repositories::companion as companion_repo;
 use crate::data::repositories::identity::audit;
 use crate::data::repositories::identity::session as session_repo;
+use crate::data::repositories::identity::user as user_repo;
 use crate::data::repositories::inventory::unit as unit_repo;
 use crate::data::repositories::settings::app_settings as repo;
 use crate::domain::catalog::{Disposition, ProductId};
@@ -85,7 +86,7 @@ use crate::domain::companion::{
     draft_kind, format_pair_payload, parse_invoice_ocr_lines, parse_wallet_sms, format_remote_payload, is_online, validate_intake_draft,
     ApprovalRequestOpened, ApprovalRequestStatus, CompanionIntakeDraft, CompanionLinkError,
     CompanionProbe, CompanionScanItem, CompanionStatus, DraftKind, PairedDevice,
-    PendingApprovalForPhone, COMPANION_BLOCKED_KEY, COMPANION_DEVICE_ID_KEY,
+    ApproverStatusForPhone, PendingApprovalForPhone, COMPANION_BLOCKED_KEY, COMPANION_DEVICE_ID_KEY,
     COMPANION_DEVICE_SECRET_KEY, COMPANION_DEVICES_KEY, COMPANION_HOST_CODE_KEY,
     COMPANION_HOST_KEY, COMPANION_INTAKES_KEY, COMPANION_LAST_LINK_KEY, COMPANION_OUTBOX_KEY,
     COMPANION_PAIR_CODE_EXPIRES_KEY, COMPANION_PAIR_CODE_KEY,
@@ -793,6 +794,9 @@ pub async fn handle_lan_request_at(
         ("POST", "/api/companion/approval/register-key") => {
             lan_approval_register_key_route(pool, req, now_ms).await
         }
+        ("POST", "/api/companion/approval/status") => {
+            lan_approval_status_route(pool, req, now_ms).await
+        }
         ("POST", "/api/companion/approval/poll") => {
             lan_approval_poll_route(pool, req, now_ms).await
         }
@@ -806,6 +810,15 @@ pub async fn handle_lan_request_at(
             cors_origin: None,
         },
     }
+}
+
+/// Pending-link guard (`0076`): a handset that only scanned the QR may
+/// ask its status and nothing else until the owner approves it on the PC.
+fn require_link_approved(device: &companion_repo::DeviceRow) -> Result<(), LanResponse> {
+    if device.link_approved_at.is_none() {
+        return Err(lan_error(403, "pending owner approval"));
+    }
+    Ok(())
 }
 
 async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
@@ -921,6 +934,7 @@ async fn lan_hello_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> La
         approver_name: None,
         approver_public_key: None,
         approver_key_registered_at: None,
+        link_approved_at: None,
     };
     if let Err(error) = companion_repo::insert_device_if_absent(&mut tx, &device).await {
         return lan_storage_error(error);
@@ -987,6 +1001,10 @@ async fn lan_approval_register_key_route(
             return response;
         }
     };
+    if let Err(response) = require_link_approved(&device) {
+        let _ = tx.commit().await;
+        return response;
+    }
     let designation_cleared = device.approval_enabled
         && device
             .approver_public_key
@@ -1017,6 +1035,55 @@ async fn lan_approval_register_key_route(
     )
 }
 
+/// A paired phone asks about its own link: which shop/account it answers
+/// for and whether the owner approved it for biometric approval yet.
+/// Envelope-authenticated like every companion route; the answer names
+/// only this device's own state.
+async fn lan_approval_status_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> LanResponse {
+    if rate_limited(&req.peer_ip, now_ms) {
+        return lan_error(429, "too many attempts — wait a few minutes");
+    }
+    if req.device_id.trim().is_empty() {
+        note_auth_failure(&req.peer_ip, now_ms);
+        return lan_error(401, "bad device credential");
+    }
+    let Ok(mut tx) = pool.begin_with("BEGIN IMMEDIATE").await else {
+        return lan_error(503, "storage unavailable");
+    };
+    let device = match authenticate_device(&mut tx, req, now_ms).await {
+        Ok(device) => device,
+        Err(response) => {
+            note_auth_failure(&req.peer_ip, now_ms);
+            return response;
+        }
+    };
+    let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
+    let shop_name = repo::load_appearance(&mut tx)
+        .await
+        .map(|appearance| appearance.shop_name)
+        .unwrap_or_default();
+    if tx.commit().await.is_err() {
+        return lan_error(503, "storage unavailable");
+    }
+    note_auth_success(&req.peer_ip);
+    LanResponse::json(
+        200,
+        serde_json::json!({
+            "ok": true,
+            "status": {
+                "shopName": shop_name,
+                "deviceName": device.name,
+                "approvalEnabled": device.approval_enabled,
+                "approverName": device.approver_name,
+                "keyRegistered": device.approver_public_key.is_some(),
+                "keyFingerprint": device.approver_public_key.as_deref().and_then(approver_key_fingerprint),
+                "linkApproved": device.link_approved_at.is_some(),
+            }
+        })
+        .to_string(),
+    )
+}
+
 /// A designated phone asks whether an approval request is waiting (`0070`).
 /// Signed like every companion route. A phone that is not a designated
 /// approver — a seller's handset included — is answered `request: null`:
@@ -1042,6 +1109,10 @@ async fn lan_approval_poll_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
             return response;
         }
     };
+    if let Err(response) = require_link_approved(&device) {
+        let _ = tx.commit().await;
+        return response;
+    }
     let _ = companion_repo::touch_device(&mut tx, &device.id, "", "", now_ms).await;
     let _ = companion_repo::expire_stale_approval_requests(&mut tx, now_ms).await;
     // Designated, holding a registered approver key (`0072`), *and* still
@@ -1149,6 +1220,10 @@ async fn lan_approval_decide_route(pool: &SqlitePool, req: &LanRequest, now_ms: 
             return response;
         }
     };
+    if let Err(response) = require_link_approved(&device) {
+        let _ = tx.commit().await;
+        return response;
+    }
     // From here the envelope nonce is spent whatever the answer: commit it
     // with the outcome so this exact signed decision cannot be replayed
     // against a refusal either.
@@ -1409,6 +1484,10 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
             return response;
         }
     };
+    if let Err(response) = require_link_approved(&device) {
+        let _ = tx.commit().await;
+        return response;
+    }
     if is_wallet_sms {
         // Plaintext wallet fields never travel the LAN: only the
         // authenticated-encryption envelope is accepted, decrypted here
@@ -1699,6 +1778,7 @@ async fn migrate_legacy_companion_state(
                     approver_name: None,
         approver_public_key: None,
         approver_key_registered_at: None,
+                    link_approved_at: None,
                 },
             )
             .await
@@ -1877,6 +1957,7 @@ async fn build_status(
             } else {
                 None
             },
+            link_approved: device.link_approved_at.is_some(),
             id: device.id,
             name: device.name,
             model: device.model,
@@ -2001,12 +2082,36 @@ fn require_companion_admin(session: &Session) -> Result<(), DomainError> {
 }
 
 /// Read the LAN companion overview. Sellers get the codeless DTO.
+/// Phone-side authorization (`0076`): a companion handset has no local
+/// identity — its identity is the shop computer's account, approved
+/// there. When this device holds no claimed account, phone-side actions
+/// need no local session (the device credential + PC link approval are
+/// the gate). A device WITH claimed accounts keeps the session rule.
+async fn authorize_companion_phone(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+) -> Result<(String, bool), DomainError> {
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let claimed = user_repo::count_claimed(&mut conn)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    drop(conn);
+    if claimed == 0 {
+        return Ok(("companion".to_string(), false));
+    }
+    let session = identity_session::resolve(pool, tokens).await?;
+    session.authorize(Permission::Sell)?;
+    Ok((session.user_id().as_str().to_string(), is_manager(&session)))
+}
+
 pub async fn overview(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
 ) -> Result<CompanionStatus, DomainError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -2014,8 +2119,8 @@ pub async fn overview(
         .map_err(|_| DomainError::StorageUnavailable)?;
     build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await
@@ -2063,6 +2168,7 @@ pub async fn pair_device(
             approver_name: None,
         approver_public_key: None,
         approver_key_registered_at: None,
+            link_approved_at: None,
         },
     )
     .await
@@ -2091,6 +2197,66 @@ pub async fn unpair_device(
     build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
 }
 
+/// Approve a pending handset link (`0076`): manager + fresh PIN approval
+/// bound to this device, consumed atomically with the approval stamp.
+/// Until this runs, the handset's signed requests are refused except
+/// status — scanning the QR alone granted nothing.
+pub async fn approve_device_link(
+    pool: &SqlitePool,
+    tokens: &dyn SecureTokenStore,
+    device_id: &str,
+) -> Result<CompanionStatus, DomainError> {
+    let session = identity_session::resolve(pool, tokens).await?;
+    require_companion_admin(&session)?;
+    let now_ms = Timestamp::now().as_millis();
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    migrate_legacy_companion_state(&mut conn, now_ms).await?;
+    let device = companion_repo::get_device(&mut conn, device_id.trim())
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?
+        .filter(|d| d.revoked_at.is_none() && d.secret_hash.is_some())
+        .ok_or(DomainError::PermissionDenied)?;
+    if device.link_approved_at.is_some() {
+        return build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await;
+    }
+    let operation = ApprovalOperation::new(approval_kind::DEVICE_LINK_APPROVE)
+        .with_target(device.id.clone());
+    let approval = session
+        .require_sensitivity_for(&operation, Timestamp::from_millis(now_ms))?
+        .ok_or(DomainError::OwnerApprovalRequired)?;
+    if approval.method() != ApprovalMethod::Pin {
+        return Err(DomainError::OwnerApprovalRequired);
+    }
+    drop(conn);
+    let mut tx = pool
+        .begin_with("BEGIN IMMEDIATE")
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let spent = session_repo::consume_owner_approval(&mut tx, session.user_id(), &approval)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    if !spent {
+        return Err(DomainError::OwnerApprovalRequired);
+    }
+    let changed = companion_repo::approve_device_link(&mut tx, &device.id, now_ms)
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    if !changed {
+        return Err(DomainError::PermissionDenied);
+    }
+    tx.commit()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let mut conn = pool
+        .acquire()
+        .await
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    build_status(&mut conn, &session.user_id().as_str(), true, now_ms).await
+}
+
 /// Push a barcode or 15-digit IMEI scanned on the companion phone to the desktop queue.
 pub async fn push_scan(
     pool: &SqlitePool,
@@ -2101,8 +2267,7 @@ pub async fn push_scan(
     product_name: Option<String>,
     device_name: &str,
 ) -> Result<CompanionStatus, DomainError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -2110,8 +2275,8 @@ pub async fn push_scan(
         .map_err(|_| DomainError::StorageUnavailable)?;
     let current = build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await?;
@@ -2138,15 +2303,15 @@ pub async fn push_scan(
         &mut conn,
         COMPANION_SCANS_KEY,
         &json,
-        &session.user_id().as_str(),
+        &actor_id,
         now_ms,
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
     build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await
@@ -2158,8 +2323,7 @@ pub async fn consume_scans(
     tokens: &dyn SecureTokenStore,
     target: &str,
 ) -> Result<Vec<CompanionScanItem>, DomainError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -2167,8 +2331,8 @@ pub async fn consume_scans(
         .map_err(|_| DomainError::StorageUnavailable)?;
     let current = build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await?;
@@ -2186,7 +2350,7 @@ pub async fn consume_scans(
         &mut conn,
         COMPANION_SCANS_KEY,
         &json,
-        &session.user_id().as_str(),
+        &actor_id,
         now_ms,
     )
     .await
@@ -2838,13 +3002,12 @@ pub async fn approval_phone_target(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
 ) -> Result<Option<ApprovalPhoneTarget>, CompanionLinkError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (_actor_id, _actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let mut conn = pool
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let Some((host, port, device_id, device_secret)) = host_target(&mut conn).await? else {
+    let Some((host, port, device_id, device_secret)) = host_target(&mut conn, tokens).await? else {
         return Ok(None);
     };
     if device_id.is_empty() || device_secret.is_empty() {
@@ -2856,6 +3019,36 @@ pub async fn approval_phone_target(
         device_id,
         device_secret,
     }))
+}
+
+/// Ask the computer about this phone's own link (shop/account read back,
+/// owner approval state, key state) — the first-run wizard's polling.
+pub fn lan_approver_status(
+    target: &ApprovalPhoneTarget,
+) -> Result<ApproverStatusForPhone, String> {
+    let body = "{}".to_string();
+    let headers = signed_headers(
+        &target.device_id,
+        &target.device_secret,
+        "POST",
+        "/api/companion/approval/status",
+        &body,
+    );
+    let (status, response) = lan_http(
+        &target.host,
+        target.port,
+        "POST",
+        "/api/companion/approval/status",
+        Some(&body),
+        &headers,
+    )?;
+    if !(200..300).contains(&status) {
+        return Err(lan_refusal_text(status, &response));
+    }
+    let value: serde_json::Value =
+        serde_json::from_str(&response).map_err(|_| "رد الكمبيوتر مش مفهوم".to_string())?;
+    serde_json::from_value(value["status"].clone())
+        .map_err(|_| "رد الكمبيوتر مش مفهوم".to_string())
 }
 
 /// Ask the computer whether an approval request is waiting for this phone.
@@ -2993,6 +3186,7 @@ pub struct PendingPush {
 /// never scanned a pairing QR (`0067`).
 async fn host_target(
     conn: &mut sqlx::SqliteConnection,
+    tokens: &dyn SecureTokenStore,
 ) -> Result<Option<(String, u16, String, String)>, DomainError> {
     let Some(raw_host) = repo::get(conn, COMPANION_HOST_KEY)
         .await
@@ -3004,10 +3198,26 @@ async fn host_target(
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
         .unwrap_or_default();
-    let device_secret = repo::get(conn, COMPANION_DEVICE_SECRET_KEY)
-        .await
+    // Device secret lives in the OS keystore (`0076`), never SQLite. A
+    // legacy plaintext row is migrated once and deleted.
+    let mut device_secret = tokens
+        .get_secret(COMPANION_DEVICE_SECRET_KEY)
         .map_err(|_| DomainError::StorageUnavailable)?
         .unwrap_or_default();
+    if device_secret.is_empty() {
+        if let Some(legacy) = repo::get(conn, COMPANION_DEVICE_SECRET_KEY)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+        {
+            if !legacy.trim().is_empty() {
+                tokens
+                    .put_secret(COMPANION_DEVICE_SECRET_KEY, legacy.trim())
+                    .map_err(|_| DomainError::StorageUnavailable)?;
+                device_secret = legacy.trim().to_string();
+            }
+            let _ = repo::delete(conn, COMPANION_DEVICE_SECRET_KEY).await;
+        }
+    }
     let Some((host, port)) = split_host_address(&raw_host) else {
         return Ok(None);
     };
@@ -3021,8 +3231,7 @@ pub async fn save_host(
     tokens: &dyn SecureTokenStore,
     host: &str,
 ) -> Result<CompanionStatus, CompanionLinkError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -3035,7 +3244,7 @@ pub async fn save_host(
         &mut conn,
         COMPANION_HOST_KEY,
         host.trim(),
-        &session.user_id().as_str(),
+        &actor_id,
         now_ms,
     )
     .await
@@ -3043,8 +3252,8 @@ pub async fn save_host(
     let _ = repo::delete(&mut conn, COMPANION_HOST_CODE_KEY).await;
     build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await
@@ -3058,8 +3267,7 @@ pub async fn save_device_credential(
     device_id: &str,
     device_secret: &str,
 ) -> Result<(), CompanionLinkError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, _actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -3072,20 +3280,15 @@ pub async fn save_device_credential(
         &mut conn,
         COMPANION_DEVICE_ID_KEY,
         device_id.trim(),
-        &session.user_id().as_str(),
+        &actor_id,
         now_ms,
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
-    repo::set(
-        &mut conn,
-        COMPANION_DEVICE_SECRET_KEY,
-        device_secret.trim(),
-        &session.user_id().as_str(),
-        now_ms,
-    )
-    .await
-    .map_err(|_| DomainError::StorageUnavailable)?;
+    tokens
+        .put_secret(COMPANION_DEVICE_SECRET_KEY, device_secret.trim())
+        .map_err(|_| DomainError::StorageUnavailable)?;
+    let _ = repo::delete(&mut conn, COMPANION_DEVICE_SECRET_KEY).await;
     let _ = repo::delete(&mut conn, COMPANION_HOST_CODE_KEY).await;
     Ok(())
 }
@@ -3095,8 +3298,7 @@ pub async fn authorize_probe(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
 ) -> Result<(), DomainError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)
+    authorize_companion_phone(pool, tokens).await.map(|_| ())
 }
 
 /// Every capture this phone made that the desktop has not taken yet.
@@ -3104,13 +3306,12 @@ pub async fn outbox_pending(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
 ) -> Result<Option<PendingPush>, CompanionLinkError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (_actor_id, _actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let mut conn = pool
         .acquire()
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
-    let Some((host, port, device_id, device_secret)) = host_target(&mut conn).await? else {
+    let Some((host, port, device_id, device_secret)) = host_target(&mut conn, tokens).await? else {
         return Err(CompanionLinkError::NoHostConfigured);
     };
     if device_id.is_empty() || device_secret.is_empty() {
@@ -3162,8 +3363,7 @@ pub async fn record_push_results(
     tokens: &dyn SecureTokenStore,
     results: Vec<(String, Result<(), String>)>,
 ) -> Result<CompanionStatus, CompanionLinkError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -3198,7 +3398,7 @@ pub async fn record_push_results(
         &mut conn,
         COMPANION_OUTBOX_KEY,
         &json,
-        &session.user_id().as_str(),
+        &actor_id,
         now_ms,
     )
     .await
@@ -3208,7 +3408,7 @@ pub async fn record_push_results(
             &mut conn,
             COMPANION_LAST_LINK_KEY,
             &now_ms.to_string(),
-            &session.user_id().as_str(),
+            &actor_id,
             now_ms,
         )
         .await
@@ -3216,8 +3416,8 @@ pub async fn record_push_results(
     }
     build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await
@@ -3230,8 +3430,7 @@ pub async fn save_capture(
     tokens: &dyn SecureTokenStore,
     draft: &CompanionIntakeDraft,
 ) -> Result<CompanionStatus, CompanionLinkError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -3279,15 +3478,15 @@ pub async fn save_capture(
         &mut conn,
         COMPANION_OUTBOX_KEY,
         &json,
-        &session.user_id().as_str(),
+        &actor_id,
         now_ms,
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
     build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await
@@ -3299,8 +3498,7 @@ pub async fn clear_outbox(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
 ) -> Result<CompanionStatus, CompanionLinkError> {
-    let session = identity_session::resolve(pool, tokens).await?;
-    session.authorize(Permission::Sell)?;
+    let (actor_id, actor_is_manager) = authorize_companion_phone(pool, tokens).await?;
     let now_ms = Timestamp::now().as_millis();
     let mut conn = pool
         .acquire()
@@ -3320,15 +3518,15 @@ pub async fn clear_outbox(
         &mut conn,
         COMPANION_OUTBOX_KEY,
         &json,
-        &session.user_id().as_str(),
+        &actor_id,
         now_ms,
     )
     .await
     .map_err(|_| DomainError::StorageUnavailable)?;
     build_status(
         &mut conn,
-        &session.user_id().as_str(),
-        is_manager(&session),
+        &actor_id,
+        actor_is_manager,
         now_ms,
     )
     .await
@@ -3738,6 +3936,10 @@ async fn lan_intake_status_route(pool: &SqlitePool, req: &LanRequest, now_ms: i6
         Ok(d) => d,
         Err(r) => return r,
     };
+    if let Err(response) = require_link_approved(&device) {
+        let _ = tx.commit().await;
+        return response;
+    }
     let row = match companion_repo::get_intake(&mut tx, &body.intake_id).await {
         Ok(Some(row)) if row.device_id.as_deref() == Some(device.id.as_str()) => row,
         Ok(_) => return lan_error(404, "draft not found"),

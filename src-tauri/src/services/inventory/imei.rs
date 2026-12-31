@@ -14,7 +14,10 @@ use sqlx::SqlitePool;
 
 use crate::data::repositories::inventory::unit as repo;
 use crate::data::repositories::identity::audit;
-use crate::domain::identity::{DomainError, Permission, Timestamp};
+use crate::domain::identity::{
+    approval_kind, ApprovalOperation, DomainError, Permission, Timestamp,
+};
+use crate::services::identity::approval as approval_service;
 use crate::domain::unit::{
     validate_battery_health_pct, validate_national_id, validate_optional_bounded, ConditionGrade,
     Imei, UnitError, UNIT_ACCESSORIES_MAX_CHARS, UNIT_COLOR_MAX_CHARS,
@@ -79,10 +82,15 @@ pub struct UnitDetailsInput {
     pub seller_phone: Option<String>,
     pub seller_national_id: Option<String>,
     pub intake_note: Option<String>,
+    /// New acquisition cost. Absent/same = descriptive edit only; a change
+    /// needs owner approval + reason and moves the shelf total by the delta.
+    pub unit_cost_minor: Option<i64>,
+    pub reason: Option<String>,
 }
 
-/// Save all descriptive details of an in-stock unit. Acquisition cost is
-/// deliberately excluded: changing it must happen through a stock movement.
+/// Save all details of an in-stock unit. A cost change is owner-approved
+/// with a reason, audited old/new, and the shelf total moves by the delta —
+/// quantity and history never move.
 pub async fn update_unit_details(
     pool: &SqlitePool,
     tokens: &dyn SecureTokenStore,
@@ -143,6 +151,9 @@ pub async fn update_unit_details(
     )
     .map_err(SetImeiError::DetailsInvalid)?;
 
+    if input.unit_cost_minor.is_some_and(|cost| cost < 0) {
+        return Err(SetImeiError::Storage);
+    }
     let mut tx = pool.begin().await.map_err(|_| SetImeiError::Storage)?;
     let current = repo::find_by_id(&mut tx, unit_id)
         .await
@@ -162,6 +173,30 @@ pub async fn update_unit_details(
                 return Err(SetImeiError::AlreadyRegistered);
             }
         }
+    }
+
+    // Cost change: owner approval bound to this product + reason, spent in
+    // this transaction. Descriptive-only edits stay routine.
+    let cost_delta = input
+        .unit_cost_minor
+        .map(|cost| cost - current.unit_cost_minor)
+        .filter(|delta| *delta != 0);
+    let mut approved_by = None;
+    if cost_delta.is_some() {
+        let reason = input.reason.as_deref().map(str::trim).unwrap_or("");
+        if reason.is_empty() {
+            return Err(SetImeiError::Storage);
+        }
+        let approval = session
+            .require_sensitivity_for(
+                &ApprovalOperation::new(approval_kind::STOCK_OWNER_EDIT)
+                    .with_target(&current.product_id),
+                Timestamp::now(),
+            )
+            .map_err(SetImeiError::from_domain)?;
+        approved_by = approval_service::consume_in_tx(&mut tx, &session, approval)
+            .await
+            .map_err(SetImeiError::from_domain)?;
     }
 
     let changed = repo::update_details(
@@ -189,6 +224,22 @@ pub async fn update_unit_details(
     if changed == 0 {
         return Err(SetImeiError::NotAvailable);
     }
+    if let (Some(new_cost), Some(delta)) = (input.unit_cost_minor, cost_delta) {
+        sqlx::query("UPDATE units SET unit_cost_minor = ? WHERE id = ? AND status = 'in_stock'")
+            .bind(new_cost)
+            .bind(unit_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| SetImeiError::Storage)?;
+        sqlx::query(
+            "UPDATE stock_levels SET total_cost_minor = COALESCE(total_cost_minor, 0) + ?              WHERE product_id = ?",
+        )
+        .bind(delta)
+        .bind(&current.product_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(|_| SetImeiError::Storage)?;
+    }
 
     let now = Timestamp::now();
     audit::append(
@@ -200,7 +251,11 @@ pub async fn update_unit_details(
             "unit_id": unit_id,
             "product_id": current.product_id,
             "fields": ["imei", "imei2", "color", "condition_grade", "battery_health_pct", "accessories", "seller_details", "intake_note"],
-            "cost_changed": false
+            "cost_changed": cost_delta.is_some(),
+            "old_unit_cost_minor": current.unit_cost_minor,
+            "new_unit_cost_minor": input.unit_cost_minor,
+            "reason": input.reason,
+            "approved_by": approved_by.map(|id| id.as_str().to_owned())
         }).to_string()),
     )
     .await

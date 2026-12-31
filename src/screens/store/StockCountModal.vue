@@ -18,10 +18,11 @@ import { posCatalog, type PosBrand, type PosCategory } from '../../api/pos';
 import { whoami } from '../../api/identity';
 import { shortagesOverview } from '../../api/shortages';
 import { withOwnerApproval } from '../../shell/approval';
+import { isPhoneProduct } from '../../ui/phone-product';
 import { fmtDate, fmtTime, money, moneyUnitWord, num, parseMoney, toLatinDigits } from '../../ui/format';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import Icon from '../../ui/Icon.vue';
-import Modal from '../../ui/Modal.vue';
+import CountShell from './CountShell.vue';
 import type { ScanReading } from '../../ui/scan';
 import { toast } from '../../ui/toast';
 import {
@@ -40,7 +41,7 @@ import {
   serializeStockCountDraft,
   setRowCountedQty,
   sortShortagesFirst,
-  STOCK_COUNT_DRAFT_KEY,
+  stockCountDraftKey,
   STOCK_COUNT_REASONS,
   toggleUnitScanned,
   type StockCountDraft,
@@ -50,6 +51,8 @@ import {
   type StockCountScopeKind,
 } from './stock-count';
 
+const props = defineProps<{ inline?: boolean; context?: 'store' | 'phones' }>();
+const draftKey = stockCountDraftKey(props.context ?? 'store');
 const emit = defineEmits<{
   close: [];
   reconciled: [];
@@ -102,7 +105,7 @@ const changedDuringCount = ref<string[]>([]);
 
 // ---- scope choice (setup) -------------------------------------------------
 
-const scopeKind = ref<StockCountScopeKind>('all');
+const scopeKind = ref<StockCountScopeKind>(props.context === 'phones' ? 'phones' : 'all');
 const chosenCategoryId = ref<string | null>(null);
 const chosenBrandId = ref<string | null>(null);
 const selectedSearch = ref('');
@@ -114,6 +117,7 @@ const SCOPE_KINDS: readonly { kind: StockCountScopeKind; label: string }[] = [
   { kind: 'brand', label: 'شركة' },
   { kind: 'selected', label: 'أصناف محددة' },
   { kind: 'imei', label: 'أجهزة IMEI' },
+  { kind: 'phones', label: 'الهواتف' },
   { kind: 'items', label: 'بالعدد' },
   { kind: 'shortages', label: 'النواقص أولًا' },
 ];
@@ -249,7 +253,7 @@ function startCount(): void {
 
 function readStoredDraft(): void {
   try {
-    draft.value = parseStockCountDraft(window.localStorage.getItem(STOCK_COUNT_DRAFT_KEY));
+    draft.value = parseStockCountDraft(window.localStorage.getItem(draftKey));
   } catch {
     draft.value = null;
   }
@@ -273,7 +277,7 @@ function saveDraft(): void {
     surplusCostInputs: surplusCostInputs.value,
   };
   try {
-    window.localStorage.setItem(STOCK_COUNT_DRAFT_KEY, serializeStockCountDraft(value));
+    window.localStorage.setItem(draftKey, serializeStockCountDraft(value));
     draft.value = value;
     draftSaveError.value = '';
   } catch {
@@ -284,7 +288,7 @@ function saveDraft(): void {
 
 function clearDraft(): void {
   try {
-    window.localStorage.removeItem(STOCK_COUNT_DRAFT_KEY);
+    window.localStorage.removeItem(draftKey);
   } catch {
     // Nothing to clear if storage is unavailable.
   }
@@ -343,7 +347,7 @@ async function loadData(): Promise<void> {
         .map((i) => i.productId as string),
     ]);
     allRows.value = createStockCountRows(
-      catalog.products.map((p) => ({
+      catalog.products.filter((p) => p.disposition !== 'one_off').map((p) => ({
         id: p.id,
         name: p.name,
         categoryId: p.categoryId,
@@ -354,11 +358,8 @@ async function loadData(): Promise<void> {
         barcode: p.barcode,
         // Brand alone does not make a product IMEI-tracked: a branded
         // accessory belongs to the by-count scope, not the IMEI scope.
-        isSerialized:
-          p.disposition === 'serialized' ||
-          p.disposition === 'one_off' ||
-          p.tracking === 'serial_optional' ||
-          p.tracking === 'serial_required',
+        isSerialized: isPhoneProduct(p),
+        isPhone: isPhoneProduct(p),
         onHand: p.onHand,
         movementCount: p.movementCount,
       })),
@@ -714,8 +715,8 @@ const startedLabel = computed(() =>
 </script>
 
 <template>
-  <Modal
-    size="wide"
+  <CountShell
+    :inline="props.inline"
     title="الجرد بالمسح وكشف الـ IMEI الناقص"
     sub="اختار نطاق الجرد الأول، وبعدين عدّ أو امسح — الفروق بتتراجع بالعدد والقيمة قبل الاعتماد برقم المالك"
     @close="emit('close')"
@@ -785,39 +786,29 @@ const startedLabel = computed(() =>
       </div>
 
       <div v-if="scopeKind === 'category'" class="sc-scope-pick" data-sc-category-pick>
-        <span class="fl">اختار التصنيف</span>
-        <div class="sc-chip-row">
-          <button
-            v-for="choice in categoryChoices"
-            :key="choice.id"
-            type="button"
-            class="chip"
-            :class="{ on: chosenCategoryId === choice.id }"
-            :data-sc-category="choice.id"
-            @click="chosenCategoryId = choice.id"
-          >
-            {{ choice.label }} ({{ num(choice.items) }})
-          </button>
-          <span v-if="categoryChoices.length === 0" class="muted">مفيش تصنيفات فيها أصناف.</span>
-        </div>
+        <label class="field">
+          <span class="fl">اختار التصنيف</span>
+          <select v-model="chosenCategoryId" data-sc-category-select>
+            <option value="">— اختار —</option>
+            <option v-for="choice in categoryChoices" :key="choice.id" :value="choice.id">
+              {{ choice.label }} ({{ num(choice.items) }})
+            </option>
+          </select>
+        </label>
+        <span v-if="categoryChoices.length === 0" class="muted">مفيش تصنيفات فيها أصناف.</span>
       </div>
 
       <div v-if="scopeKind === 'brand'" class="sc-scope-pick" data-sc-brand-pick>
-        <span class="fl">اختار الشركة</span>
-        <div class="sc-chip-row">
-          <button
-            v-for="choice in brandChoices"
-            :key="choice.id"
-            type="button"
-            class="chip"
-            :class="{ on: chosenBrandId === choice.id }"
-            :data-sc-brand="choice.id"
-            @click="chosenBrandId = choice.id"
-          >
-            {{ choice.label }} ({{ num(choice.items) }})
-          </button>
-          <span v-if="brandChoices.length === 0" class="muted">مفيش شركات ليها أصناف.</span>
-        </div>
+        <label class="field">
+          <span class="fl">اختار الشركة</span>
+          <select v-model="chosenBrandId" data-sc-brand-select>
+            <option value="">— اختار —</option>
+            <option v-for="choice in brandChoices" :key="choice.id" :value="choice.id">
+              {{ choice.label }} ({{ num(choice.items) }})
+            </option>
+          </select>
+        </label>
+        <span v-if="brandChoices.length === 0" class="muted">مفيش شركات ليها أصناف.</span>
       </div>
 
       <div v-if="scopeKind === 'selected'" class="sc-scope-pick" data-sc-selected-pick>
@@ -1385,7 +1376,7 @@ const startedLabel = computed(() =>
           <template v-if="summary.untouchedRows > 0">
             · لسه ما اتعدّش: <b>{{ num(summary.untouchedRows) }}</b>
           </template>
-          · إغلاق النافذة بيحفظ المسودة
+          · إغلاق الجرد بيحفظ المسودة
         </span>
         <span class="sp"></span>
         <button type="button" class="btn ghost" @click="emit('close')">
@@ -1419,7 +1410,7 @@ const startedLabel = computed(() =>
         </button>
       </template>
     </template>
-  </Modal>
+  </CountShell>
 </template>
 
 <style scoped>

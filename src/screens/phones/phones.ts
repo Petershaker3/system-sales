@@ -11,6 +11,9 @@
 // screen.
 
 import { normalize } from '../../ui/arabic.ts';
+import { isPhoneProduct } from '../../ui/phone-product.ts';
+
+export { isPhoneProduct };
 import { toLatinDigits } from '../../ui/format.ts';
 
 /** The part of a registered device this section needs (`api/inventory.ts`). */
@@ -47,6 +50,7 @@ export interface PhoneProductLike {
   readonly tracking?: string;
   /** `keypad` («زراير») or `touch` («سمارت») from the phone's own record. */
   readonly deviceType?: 'touch' | 'keypad' | null;
+  readonly brand?: string;
 }
 
 /** One model of phone, with what the shop has of it. */
@@ -80,6 +84,7 @@ export interface PhoneModelRow {
   readonly categoryId: string | null;
   /** `keypad` («زراير») or `touch` («سمارت»); `null` when never typed. */
   readonly deviceType: 'touch' | 'keypad' | null;
+  readonly brand: string;
 }
 
 /**
@@ -95,26 +100,6 @@ export function isUsedUnit(unit: PhoneUnitLike): boolean {
     return true;
   }
   return unit.batteryHealthPct !== null && unit.batteryHealthPct !== undefined;
-}
-
-/**
- * Which catalogue products are phones.
- *
- * Three ways a handset can be filed, and all three are the same thing to a shop:
- *   * `serialized` — the disposition that owns IMEIs;
- *   * `one_off` — the single-handset product a small shop makes when it buys one
- *     trade-in;
- *   * `serial_optional` / `serial_required` tracking — a phone that was registered
- *     as a tracked product and keeps a counter of its own.
- *
- * Reading tracking as well as disposition matters: a phone registered before the
- * dispositions split is still a phone. An archived product is not — nobody sells
- * it, so there is nothing to count.
- */
-export function isPhoneProduct(product: PhoneProductLike): boolean {
-  if (product.status === 'archived') return false;
-  if (product.disposition === 'serialized' || product.disposition === 'one_off') return true;
-  return product.tracking === 'serial_optional' || product.tracking === 'serial_required';
 }
 
 /** Group handsets under their models, biggest shelf value first. */
@@ -145,6 +130,7 @@ export function buildPhoneModels(
       categoryId: product.categoryId ?? null,
       registered: 0,
       deviceType: product.deviceType ?? null,
+      brand: product.brand ?? '',
     });
   }
 
@@ -169,6 +155,7 @@ export function buildPhoneModels(
       categoryId: product?.categoryId ?? null,
       registered: 0,
       deviceType: product?.deviceType ?? null,
+      brand: product?.brand ?? '',
     };
     const used = isUsedUnit(unit);
     const cost = unit.unitCostMinor ?? 0;
@@ -287,7 +274,7 @@ export function daysInStock(createdAt: number, nowMs: number): number {
 // of one kind only, and there is no function that returns their sum.
 
 /** Which shelf a handset sits on. */
-export type PhoneKind = 'new' | 'used';
+export type PhoneKind = 'new' | 'used' | 'unknown';
 
 /** One registered handset, as this section shows it. */
 export interface PhoneHandset {
@@ -309,14 +296,13 @@ export interface PhoneHandset {
 }
 
 /**
- * Which shelf a *model* belongs to when its stock counter holds phones nobody
- * registered an IMEI for.
- *
- * A model that holds only used handsets is a used model; the moment it also holds
- * a new one it is a new-shelf model, and its unregistered stock is counted there.
+ * Registered handsets decide new vs used. Quantity with no IMEI row decides
+ * nothing: it sits on its own «unknown» shelf, never assumed new (or used).
  */
 export function modelKind(row: PhoneModelRow): PhoneKind {
-  return row.usedCount > 0 && row.newCount === 0 ? 'used' : 'new';
+  if (row.usedCount > 0 && row.newCount === 0) return 'used';
+  if (row.newCount > 0) return 'new';
+  return 'unknown';
 }
 
 /** One model, with the handsets of a single kind under it. */
@@ -361,10 +347,10 @@ export function buildShelfCards(
   const out: PhoneShelfCard[] = [];
 
   for (const model of models) {
-    const mine = handsets
+    const mine = kind === 'unknown' ? [] : handsets
       .filter((h) => h.productId === model.productId && h.used === used)
       .sort((a, b) => b.createdAt - a.createdAt);
-    const unregistered = modelKind(model) === kind ? model.unregistered : 0;
+    const unregistered = kind === 'unknown' ? model.unregistered : 0;
 
     // A used-only model has no shelf here, and a new-only model has none on the
     // used screen — the two lists are never the same list with a filter on it.
@@ -376,10 +362,10 @@ export function buildShelfCards(
     // shelf that holds the unregistered stock, so new+used still sum to
     // the model's purchase value exactly once.
     const remainder =
-      modelKind(model) === kind ? model.costMinor - model.registeredCostMinor : 0;
+      kind === 'unknown' ? model.costMinor - model.registeredCostMinor : 0;
     const costMinor = registeredKindCost + remainder;
     const brand =
-      mine[0]?.brand ?? handsets.find((h) => h.productId === model.productId)?.brand ?? '';
+      model.brand || mine[0]?.brand || handsets.find((h) => h.productId === model.productId)?.brand || '';
 
     out.push({
       productId: model.productId,

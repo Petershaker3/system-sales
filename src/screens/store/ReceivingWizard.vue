@@ -26,10 +26,11 @@ import {
 import { posCatalog, type PosProduct } from '../../api/pos';
 import { withOwnerApproval } from '../../shell/approval';
 import Icon from '../../ui/Icon.vue';
+import InfoTip from '../../components/InfoTip.vue';
 import Modal from '../../ui/Modal.vue';
 import { money, moneyInputValue, moneyUnitWord, num, parseCount, parseMoney } from '../../ui/format';
 import { toast } from '../../ui/toast';
-import { isDeviceProduct } from './count-sheet';
+import { isPhoneProduct } from '../../ui/phone-product';
 import { purchaseDateProblem, referenceProblem } from './receiving';
 import {
   addInvoiceLine,
@@ -182,7 +183,7 @@ const brandChoices = computed(() => brands.value.filter((brand) => !brand.hidden
 const addIsPhone = computed(() =>
   addSource.value === 'new'
     ? newKind.value === 'phone'
-    : picked.value !== null && isDeviceProduct(picked.value)
+    : picked.value !== null && isPhoneProduct(picked.value)
 );
 
 function pickProduct(product: PosProduct): void {
@@ -867,18 +868,19 @@ onMounted(async () => {
         </ol>
 
         <template v-if="draft.mode === 'supplier'">
-          <div class="wiz-block">
-            <span class="wiz-label">
-              التاجر
-              <small title="اختار التاجر اللي جاب البضاعة، أو ضيفه لو جديد. ممكن تسيبها من غير تاجر.">ⓘ</small>
-            </span>
-            <SupplierPicker
-              :model-value="draft.supplierId"
-              @update:model-value="draft = { ...draft, supplierId: $event }"
-              @change="chosenSupplier = $event"
-            />
-          </div>
           <div class="wiz-paper">
+            <div class="field grow wiz-merchant">
+              <span class="label">
+                التاجر
+                <small title="اختار التاجر اللي جاب البضاعة، أو ضيفه لو جديد. ممكن تسيبها من غير تاجر.">ⓘ</small>
+              </span>
+              <SupplierPicker
+                variant="dropdown"
+                :model-value="draft.supplierId"
+                @update:model-value="draft = { ...draft, supplierId: $event }"
+                @change="chosenSupplier = $event"
+              />
+            </div>
             <label class="field">
               <span class="label">رقم فاتورة التاجر (اختياري)</span>
               <input
@@ -1068,10 +1070,8 @@ onMounted(async () => {
             <Icon name="camera" /> فاتورة ورقية مصورة
           </button>
           <template v-if="ocrOpen">
-            <p class="muted">
-              صوّر الفاتورة أو اختارها من الصور أو ملف PDF، والبرنامج هيقراها عربي وإنجليزي وأرقام عربي ولاتيني على الجهاز نفسه من غير نت.
-              كل سطر لازم تراجعه وتعلّم عليه بنفسك قبل ما يدخل الفاتورة، حتى لو القراءة واثقة. خط اليد قراءته محاولة بس ودقتها أقل بكتير من المطبوع.
-            </p>
+            <p class="muted">صوّر الفاتورة أو اختارها من الصور أو ملف PDF.
+              <InfoTip below label="عن قراءة الفاتورة المصورة">البرنامج هيقراها عربي وإنجليزي وأرقام عربي ولاتيني على الجهاز نفسه من غير نت. كل سطر لازم تراجعه وتعلّم عليه بنفسك قبل ما يدخل الفاتورة، حتى لو القراءة واثقة. خط اليد قراءته محاولة بس ودقتها أقل بكتير من المطبوع.</InfoTip></p>
             <div v-if="ocrProgress" class="wiz-ocr-progress" data-wiz-ocr-progress>
               <span>{{ OCR_STATUS_AR[ocrProgress.status] ?? 'بيقرأ الفاتورة' }}
                 — صفحة {{ ocrProgress.page }} من {{ ocrProgress.pages }}
@@ -1426,16 +1426,6 @@ onMounted(async () => {
 .opening-link {
   margin-top: 10px;
 }
-.wiz-block {
-  display: grid;
-  gap: 6px;
-  margin-bottom: 12px;
-}
-.wiz-label {
-  font-size: 0.82rem;
-  font-weight: 700;
-  color: var(--text-2);
-}
 .wiz-paper {
   display: flex;
   flex-wrap: wrap;
@@ -1445,6 +1435,9 @@ onMounted(async () => {
 .wiz-paper .grow,
 .wiz-grid .grow {
   flex: 1 1 180px;
+}
+.wiz-paper .wiz-merchant {
+  flex: 1.25 1 220px;
 }
 .wiz-add {
   display: grid;

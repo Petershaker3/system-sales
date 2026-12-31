@@ -23,3 +23,14 @@ test('no available source and unknown shift start unchosen', () => {
   assert.equal(defaultQuickExpenseSource(true, null), null);
   assert.equal(defaultQuickExpenseSource(false, null), null);
 });
+
+test('quick expense chips are the shop kept categories, not fixed defaults', async () => {
+  const { quickExpenseCategories } = await import('./quick-expense.ts');
+  assert.deepEqual(
+    quickExpenseCategories('إيجار المحل,نت واتصالات,إيجار المحل, ,مواصلات'),
+    ['إيجار المحل', 'نت واتصالات', 'مواصلات'],
+  );
+  // Nothing kept yet: no invented defaults, free text only.
+  assert.deepEqual(quickExpenseCategories(''), []);
+  assert.deepEqual(quickExpenseCategories(' , '), []);
+});

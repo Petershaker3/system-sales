@@ -68,8 +68,25 @@ async fn pairing_attempt(
     .await
 }
 
-/// Pair a phone and return its `(device_id, device_secret)`.
+/// Pair a phone and return its `(device_id, device_secret)`, with the
+/// owner link approval (`0076`) applied as test setup.
 async fn pair_phone(
+    pool: &SqlitePool,
+    code: &str,
+    name: &str,
+    peer_ip: &str,
+) -> (String, String) {
+    let (device_id, secret) = pair_phone_pending(pool, code, name, peer_ip).await;
+    sqlx::query("UPDATE companion_devices SET link_approved_at = paired_at WHERE id = ?1")
+        .bind(&device_id)
+        .execute(pool)
+        .await
+        .expect("approve link in test setup");
+    (device_id, secret)
+}
+
+/// Pair only: the handset stays pending owner approval.
+async fn pair_phone_pending(
     pool: &SqlitePool,
     code: &str,
     name: &str,
@@ -1329,4 +1346,36 @@ async fn wallet_sms_discrepancy_posts_append_only_adjustment() {
         "SELECT 400000 + COALESCE(SUM(CASE WHEN kind IN ('deposit','unload') THEN -amount_minor          WHEN kind IN ('withdraw','topup','adjust') THEN amount_minor ELSE 0 END),0)          FROM wallet_ops WHERE wallet_id = 'vf' AND voided_at IS NULL",
     ).fetch_one(&pool).await.expect("system balance");
     assert_eq!(system_balance, 539_500);
+}
+
+#[tokio::test]
+async fn pending_handset_can_only_ask_status_until_owner_approves_link() {
+    let (pool, tokens) = signed_in_manager().await;
+    let status = companion::overview(&pool, tokens.as_ref()).await.expect("overview");
+    let (device_id, secret) =
+        pair_phone_pending(&pool, &status.pair_code, "موبايل مستني", "10.0.0.99").await;
+    // Intake refused while pending.
+    let body = serde_json::json!({
+        "id": "pending-1", "kind": "product", "deviceName": "موبايل مستني",
+        "createdAt": 1, "disposition": "serialized", "productName": "آيفون",
+        "barcode": "6221234560011", "quantity": 1, "unitCostMinor": 1000,
+        "imeis": ["356938035643809"], "photos": []
+    }).to_string();
+    let refused = signed_intake(&pool, &device_id, &secret, body, "10.0.0.99", "pending-nonce-1-pad").await;
+    assert_eq!(refused.status, 403, "pending intake: {}", refused.body);
+    assert!(refused.body.contains("pending owner approval"));
+    // Status answers and says pending.
+    let mut request = LanRequest {
+        method: "POST".to_string(),
+        path: "/api/companion/approval/status".to_string(),
+        body: "{}".to_string(),
+        peer_ip: "10.0.0.99".to_string(),
+        device_id: device_id.clone(),
+        ..Default::default()
+    };
+    companion::sign_lan_request(&secret, &mut request, now_ms(), "pending-status-1-pad");
+    let answered = companion::handle_lan_request(&pool, &request).await;
+    assert_eq!(answered.status, 200, "status: {}", answered.body);
+    let value: serde_json::Value = serde_json::from_str(&answered.body).expect("json");
+    assert_eq!(value["status"]["linkApproved"], false);
 }

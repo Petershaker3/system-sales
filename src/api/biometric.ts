@@ -27,16 +27,17 @@ export interface ApproverKey {
 
 export type EnsureApproverKeyOutcome =
   | { readonly status: 'ready'; readonly key: ApproverKey }
-  | { readonly status: 'unavailable' | 'failed' };
+  | { readonly status: 'unavailable' | 'no-enrolled' | 'failed' };
 
 export type SignChallengeOutcome =
   | { readonly status: 'signed'; readonly signature: string }
-  | { readonly status: 'cancelled' | 'unavailable' | 'failed' | 'key-invalidated' };
+  | { readonly status: 'cancelled' | 'unavailable' | 'no-enrolled' | 'failed' | 'key-invalidated' };
 
-function outcomeOf(err: unknown): 'cancelled' | 'unavailable' | 'failed' | 'key-invalidated' {
+function outcomeOf(err: unknown): 'cancelled' | 'unavailable' | 'no-enrolled' | 'failed' | 'key-invalidated' {
   const text = typeof err === 'string' ? err : JSON.stringify(err ?? '');
   if (text.includes('BIOMETRIC_CANCELLED')) return 'cancelled';
   if (text.includes('BIOMETRIC_KEY_INVALIDATED')) return 'key-invalidated';
+  if (text.includes('BIOMETRIC_NO_ENROLLED')) return 'no-enrolled';
   if (text.includes('BIOMETRIC_UNAVAILABLE')) return 'unavailable';
   return 'failed';
 }
@@ -51,7 +52,8 @@ export async function ensureApproverKey(): Promise<EnsureApproverKeyOutcome> {
     const key = await invoke<ApproverKey>('plugin:biometric-approval|ensure_approver_key');
     return { status: 'ready', key };
   } catch (err) {
-    return { status: outcomeOf(err) === 'unavailable' ? 'unavailable' : 'failed' };
+    const outcome = outcomeOf(err);
+    return { status: outcome === 'unavailable' || outcome === 'no-enrolled' ? outcome : 'failed' };
   }
 }
 

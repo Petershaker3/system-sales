@@ -114,7 +114,8 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .lk-rail { grid-row: 1 / 3; grid-column: 3; }
 .lk-pay { grid-column: 1 / 3; grid-row: 2; }
 .lk-plate { background: color-mix(in srgb, var(--accent) 6%, #eceef0); border-radius: 6px; }
-.lk-plate .lk-rail, .lk-plate .lk-pay { background: var(--accent-fill); border-radius: 4px; outline: 1px solid color-mix(in srgb, var(--on-accent) 65%, transparent); outline-offset: -3px; }
+.lk-plate .lk-rail { background: var(--accent-fill); border-radius: 4px; }
+.lk-plate .lk-pay { background: var(--accent-fill); border-radius: 4px; outline: 1px solid color-mix(in srgb, var(--on-accent) 65%, transparent); outline-offset: -3px; }
 .lk-plate .lk-a, .lk-plate .lk-b { background: #ffffff; border: 1px solid #d3d8de; border-radius: 4px; }
 .lk-box { background: #ffffff; border: 1px solid #c9cbcf; border-top: 4px solid var(--accent-fill); border-radius: 3px; }
 .lk-box .lk-rail { background: #ffffff; border-inline-start: 1px solid #c9cbcf; }

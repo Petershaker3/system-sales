@@ -55,6 +55,7 @@ import { dismissOwnerBanner, openModeHint, openMode, ownerBannerDismissed } from
 import ShiftModal from './ShiftModal.vue';
 import WindowControls from './WindowControls.vue';
 import { isPhone } from './device';
+import { companionShopName, isCompanionMode } from './companion-mode';
 import {
   avatarColour,
   navSectionsFor,
@@ -76,6 +77,8 @@ const props = defineProps<{ session: Session; busy: boolean; users: readonly Use
  * with. What an open shop may *do* is decided in Rust, not here.
  */
 const open = computed(() => openMode.value.active);
+/** This phone assists the shop computer; it is not a system of its own. */
+const companion = computed(() => isCompanionMode());
 const openHint = computed(() => openModeHint());
 /** Hidden for this session only; the next start warns again (open-mode.ts). */
 const ownerBannerHidden = ref(ownerBannerDismissed());
@@ -100,6 +103,8 @@ const emit = defineEmits<{
   switched: [session: Session];
   setPin: [];
   openLockFor: [userId: string];
+  /** Re-read the people list: a seller added in الإعدادات this session must appear. */
+  refreshUsers: [];
 }>();
 
 const demo = import.meta.env.VITE_DEMO === '1';
@@ -113,12 +118,12 @@ const initialScreen = (): ScreenId => {
     ).__MSHOP_INITIAL_SCREEN__;
     if (requested) return requested;
   }
-  // The till is the first screen on every device, and on a phone that is a decision
-  // and not a default: this build used to open a handset on «الموبايل» — the desktop
-  // screen that previews the four helper screens inside phone frames (`ADR-037`) — so
-  // the owner's phone showed them a shrunken desktop page *about* their phone instead
-  // of the shop. The preview belongs on the computer that serves it.
-  return 'pos';
+  // A companion phone opens on its job — capture for the computer — not on
+  // a till of its own. A standalone phone opens on the till: this build
+  // used to open a handset on «الموبايل», the desktop preview of the helper
+  // screens (`ADR-037`), so the owner's phone showed a shrunken page
+  // *about* their phone instead of the shop.
+  return isCompanionMode() ? 'capture' : 'pos';
 };
 const screen = ref<ScreenId>(initialScreen());
 const salesFocusTarget = ref<
@@ -142,7 +147,7 @@ function openSalesMonthFromReports(key: string): void {
  */
 const items = computed(() =>
   orderSections(
-    navSectionsFor(props.session.role, isPhone()),
+    navSectionsFor(props.session.role, isPhone(), companion.value),
     parseNavOrder(appearance.navOrder),
   ),
 );
@@ -190,6 +195,10 @@ function onOpenPosRequest(): void {
   screen.value = 'pos';
 }
 
+function onOpenPhonesRequest(): void {
+  screen.value = 'phones';
+}
+
 async function onOpenSettingsRequest(event: Event): Promise<void> {
   const detail = (event as CustomEvent<{ tab?: string }>).detail;
   await loadSettingsScreen();
@@ -222,6 +231,17 @@ const swUser = ref<UserSummary | null>(null);
 const swError = ref('');
 const swBusy = ref(false);
 const swPad = ref<InstanceType<typeof PinPad> | null>(null);
+
+function toggleMenu(): void {
+  if (menuOpen.value) {
+    closeMenu();
+    return;
+  }
+  menuOpen.value = true;
+  // The list was read at sign-in; a seller created since then (الإعدادات ←
+  // المستخدمين) would otherwise be missing from «بدّل لـ» until a restart.
+  emit('refreshUsers');
+}
 
 function closeMenu(): void {
   menuOpen.value = false;
@@ -347,6 +367,7 @@ onMounted(() => {
   window.addEventListener('mshop:open-settings', onOpenSettingsRequest);
   window.addEventListener('mshop:open-receive', onOpenReceiveRequest);
   window.addEventListener('mshop:open-pos', onOpenPosRequest);
+  window.addEventListener('mshop:open-phones', onOpenPhonesRequest);
 });
 onBeforeUnmount(() => {
   window.clearInterval(tick);
@@ -356,6 +377,7 @@ onBeforeUnmount(() => {
   window.removeEventListener('mshop:open-settings', onOpenSettingsRequest);
   window.removeEventListener('mshop:open-receive', onOpenReceiveRequest);
   window.removeEventListener('mshop:open-pos', onOpenPosRequest);
+  window.removeEventListener('mshop:open-phones', onOpenPhonesRequest);
 });
 
 
@@ -372,6 +394,11 @@ async function restartNow(): Promise<void> {
 <template>
   <div class="shell">
     <nav class="rail" aria-label="الأقسام">
+      <!-- الأقسام متوسّطة عموديًا (طلب بيتر 2026-12-31): مساحة مرنة فوق
+           الكل وزيها تحت الكل، وأبواب البرنامج (الترس والقفل) نازلين تحت
+           الأقسام شوية وباهتين عنها، مش بنفس حضورها.
+           على الموبايل المساحات بتختفي والشريط بيبقى تحت الإبهام زي ما هو. -->
+      <div class="sp" />
       <button
         v-for="item in items"
         :key="item.id"
@@ -385,14 +412,13 @@ async function restartNow(): Promise<void> {
         <Icon :name="item.icon" />
         <span>{{ item.label }}</span>
       </button>
-      <div class="sp" />
       <!-- The foot of the rail: the app's own doors, apart from the shop's sections.
            The guide and light/dark live in الإعدادات ← الشريط الجانبي now: they are
            settings, not places in the shop, and a rail that mixed the two made
            «الإعدادات» look like one more page among nine. -->
       <div class="rail-foot" data-rail-foot>
         <button
-          v-if="settingsItem && props.session.role === 'manager'"
+          v-if="settingsItem && props.session.role === 'manager' && !companion"
           type="button"
           class="nav-btn nav-icon"
           :class="{ active: screen === 'settings' }"
@@ -418,6 +444,7 @@ async function restartNow(): Promise<void> {
           <Icon name="lock-keyhole" />
         </button>
       </div>
+      <div class="sp" />
     </nav>
 
     <main class="main">
@@ -505,13 +532,13 @@ async function restartNow(): Promise<void> {
           <Icon name="wallet" />
           <span>{{ shiftState.openShift ? 'تقفيل الوردية' : 'فتح وردية' }}</span>
         </button>
-        <div class="user-switch" :class="{ open: menuOpen }">
+        <div class="user-switch" :class="{ open: menuOpen }" data-user-switch>
           <button
             type="button"
             class="user-chip"
             aria-haspopup="true"
             :aria-expanded="menuOpen ? 'true' : 'false'"
-            @click="menuOpen ? closeMenu() : (menuOpen = true)"
+            @click="toggleMenu"
           >
             <span class="avatar" :style="{ background: avatarColour(session.userId) }">{{
               session.displayName.charAt(0)
@@ -521,7 +548,7 @@ async function restartNow(): Promise<void> {
             <Icon name="chevron-down" class="chev" />
           </button>
 
-          <div v-if="menuOpen && swUser === null" class="sw-menu" role="menu" aria-label="تبديل البيّاع">
+          <div v-if="menuOpen && swUser === null" class="sw-menu" role="menu" aria-label="تبديل البيّاع" data-user-switch-menu>
             <div class="sw-cur">
               <span class="avatar" :style="{ background: avatarColour(session.userId) }">{{
                 session.displayName.charAt(0)
@@ -536,6 +563,7 @@ async function restartNow(): Promise<void> {
                 type="button"
                 class="sw-item"
                 role="menuitem"
+                :data-user-switch-item="user.id"
                 @click="swPick(user)"
               >
                 <span class="avatar" :style="{ background: avatarColour(user.id) }">{{ user.displayName.charAt(0) }}</span>
@@ -543,6 +571,9 @@ async function restartNow(): Promise<void> {
                 <Icon name="chevron-left" />
               </button>
             </template>
+            <div v-else-if="!open" class="sw-h" data-user-switch-empty>
+              مفيش بيّاعين تانيين لسه — ضيفهم من الإعدادات ← المستخدمين والصلاحيات.
+            </div>
             <!-- While the shop is open the daily secret has nothing to protect
                  (`ADR-039`): no lock, no sign-out, no PIN — and no second account to
                  switch to either. The chip stays, because it is who the audit names. -->
@@ -608,7 +639,16 @@ async function restartNow(): Promise<void> {
       </div>
 
       <!-- The shop is open: one line, one button, and the till carries on. -->
-      <div v-if="open && !ownerBannerHidden" class="open-note" role="alert" data-open-mode-note>
+      <!-- A companion phone has no owner account to make: the account is
+           on the computer it assists, so the banner never nags it. -->
+      <div v-if="companion" class="open-note" role="status" data-companion-mode-note>
+        <Icon name="smartphone" />
+        <span class="t">
+          الموبايل ده مساعد{{ companionShopName ? ` لمحل «${companionShopName}»` : ' للمحل' }} —
+          الأصل والحسابات على كمبيوتر المحل.
+        </span>
+      </div>
+      <div v-else-if="open && !ownerBannerHidden" class="open-note" role="alert" data-open-mode-note>
         <Icon name="info" />
         <span class="t">{{ openHint }}</span>
         <button type="button" class="btn sm primary" data-open-account-btn @click="openOwnerAccountForm">

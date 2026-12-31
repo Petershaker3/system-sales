@@ -3060,7 +3060,8 @@ check(
   );
   await shot('61-smart-alerts-whatsapp');
 
-  await page.$eval('[data-reports-open-month]', (el) => { el.closest('details')?.setAttribute('open', ''); });
+  await page.click('[data-reports-category="details"]');
+  await page.click('[data-reports-menu="recent"]');
   await page.click('[data-reports-open-month]');
   await page.waitForSelector('[data-reports-evaluation]', { timeout: 3000 });
   await sleep(250);
@@ -3886,15 +3887,15 @@ check(
 );
 await shot('80-phones-new-shelf');
 
-await page.click('[data-count-mode="money"]');
+await page.select('[data-phone-count-mode]', 'money');
 await sleep(250);
 check(
   '«بالفلوس» reads the same two shelves as money, and «بالعدد» as pieces',
-  (await newShelf()).includes('قيمة البيع المتوقعة') && (await count('[data-count-mode="money"]')) === 1
+  (await newShelf()).includes('قيمة البيع المتوقعة') && (await count('[data-phone-count-mode]')) === 1
 );
 await shot('81-phones-used-shelf');
 
-await page.click('[data-count-mode="number"]');
+await page.select('[data-phone-count-mode]', 'number');
 await sleep(200);
 await page.type('[data-phone-search]', USED_IMEI);
 await sleep(300);
