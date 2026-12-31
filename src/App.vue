@@ -41,6 +41,8 @@ import { openMode, readOpenMode } from './shell/open-mode';
 import PinSetup from './shell/PinSetup.vue';
 import Toasts from './ui/Toasts.vue';
 import { clearToasts, toast } from './ui/toast';
+import { resetSharedCart } from './screens/pos/cart';
+import { resetPendingTradeIns } from './screens/pos/pendingTradeIn';
 
 type View = 'loading' | 'login' | 'forced-change' | 'shell';
 
@@ -200,6 +202,10 @@ async function signOut(): Promise<void> {
   error.value = '';
   try {
     await api.logout();
+    // Held invoices/trade-in belong to the signed-in operator's session;
+    // sign-out (unlike lock/switch) must not hand them to the next user.
+    resetSharedCart();
+    resetPendingTradeIns();
     session.value = null;
     mustChangePassword.value = false;
     locked.value = false;

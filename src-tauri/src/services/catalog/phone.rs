@@ -34,7 +34,8 @@ use crate::domain::shift::{
     SELLER_CASH_OUT_CAP_MINOR,
 };
 use crate::domain::unit::{
-    luhn_check_digit, normalize_imei_digits, used_phone_title, validate_battery_health_pct,
+    is_damaged_retired, luhn_check_digit, normalize_imei_digits, used_phone_title,
+    validate_battery_health_pct,
     validate_national_id, validate_optional_bounded, ConditionGrade, Imei, ReceiptKind,
     TrackingMode, UnitError, UNIT_ACCESSORIES_MAX_CHARS, UNIT_COLOR_MAX_CHARS,
     UNIT_INTAKE_NOTE_MAX_CHARS, UNIT_SELLER_NAME_MAX_CHARS, UNIT_SELLER_PHONE_MAX_CHARS,
@@ -339,12 +340,25 @@ pub async fn create_used_phone(
         input.ram_gb,
     )?;
 
-    if unit_repo::find_by_imei(&mut tx, imei.as_str())
+    if let Some(existing) = unit_repo::find_by_imei(&mut tx, imei.as_str())
         .await
         .map_err(storage)?
-        .is_some_and(|u| u.status == "in_stock")
     {
-        return Err(UnitError::ImeiAlreadyRegistered.into());
+        if existing.status == "in_stock" {
+            return Err(UnitError::ImeiAlreadyRegistered.into());
+        }
+        // The inspection-decision gate (`0075`): a device retired damaged
+        // only becomes sellable through this intake, and only with the
+        // decision recorded — condition grade (already required) plus a
+        // non-empty inspection note saying what was checked/decided.
+        if is_damaged_retired(&existing.status, existing.retired_reason.as_deref())
+            && intake_note
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(|note| note.is_empty())
+        {
+            return Err(UnitError::InspectionRequired.into());
+        }
     }
     if let Some(ref second) = imei2 {
         if unit_repo::find_by_imei(&mut tx, second.as_str())
@@ -504,6 +518,8 @@ pub async fn create_used_phone(
             seller_phone: seller_phone.clone(),
             seller_national_id: seller_national_id.clone(),
             intake_note: intake_note.clone(),
+            cycle_no: 1,
+            previous_unit_id: None,
         },
     )
     .await

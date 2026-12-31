@@ -2044,6 +2044,17 @@ fn civil_date_handles_leap_year_and_month_boundaries() {
     assert_eq!(civil_ymd_from_millis(0), (1970, 1, 1));
     // 2026-01-01 01:00 Cairo = 2025-12-31 23:00 UTC: invoice date is Cairo's.
     assert_eq!(cairo_ymd_from_millis(1767222000000), (2026, 1, 1));
+    // Egypt DST 2026: last Friday of April (24th) 00:00 standard jumps to
+    // 01:00 UTC+3, i.e. 2026-04-23 22:00 UTC is already 24 April in Cairo.
+    assert_eq!(cairo_ymd_from_millis(1776978000000), (2026, 4, 23)); // 21:00 UTC = 23:00 +2
+    assert_eq!(cairo_ymd_from_millis(1776981600000), (2026, 4, 24)); // 22:00 UTC = 01:00 +3
+    // Summer midnight: 2026-07-01 21:30 UTC = 2026-07-02 00:30 Cairo.
+    assert_eq!(cairo_ymd_from_millis(1782941400000), (2026, 7, 2));
+    // DST ends last Thursday of October (29th) at 24:00 daylight:
+    // 20:59 UTC = 23:59 +3, 21:00 UTC = 23:00 +2 (same date), 22:00 = 30th.
+    assert_eq!(cairo_ymd_from_millis(1793307540000), (2026, 10, 29));
+    assert_eq!(cairo_ymd_from_millis(1793307600000), (2026, 10, 29));
+    assert_eq!(cairo_ymd_from_millis(1793311200000), (2026, 10, 30));
 }
 
 #[test]

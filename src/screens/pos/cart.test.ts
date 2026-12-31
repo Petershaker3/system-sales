@@ -30,6 +30,7 @@ import {
   setLineWarranty,
   setQuantity,
   sharedCart,
+  resetSharedCart,
   resetSharedCartForTests,
   switchTo,
   takenImeis,
@@ -342,5 +343,18 @@ test('shared cart survives screen navigation (same state object)', () => {
   const afterNavigation = sharedCart();
   assert.equal(afterNavigation, first);
   assert.equal(afterNavigation.invoices.some((inv) => inv.held && inv.lines.length === 1), true);
+  resetSharedCartForTests();
+});
+
+test('sign-out reset drops held invoices', () => {
+  resetSharedCartForTests();
+  const first = sharedCart();
+  addProduct(first, charger);
+  hold(first);
+  resetSharedCart();
+  const next = sharedCart();
+  assert.notEqual(next, first);
+  assert.equal(next.invoices.length, 1);
+  assert.equal(current(next).lines.length, 0);
   resetSharedCartForTests();
 });

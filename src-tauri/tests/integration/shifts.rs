@@ -631,3 +631,59 @@ async fn drawer_counts_are_separate_immutable_observations_with_idempotent_retri
     assert_eq!(shift_service::record_drawer_physical_count(&pool,tokens.as_ref(),"count-a",10,"count-denied").await.expect_err("denied").code(),"PERMISSION_DENIED");
     auth::login(&pool,tokens.as_ref(),manager,PASSWORD).await.expect("manager");
 }
+
+/// Shift breakdown names every payment method (`0074` expansion + trade-in),
+/// and none of the non-cash slices enter expected drawer cash.
+#[tokio::test]
+async fn shift_breakdown_shows_new_methods_and_tradein_outside_drawer_cash() {
+    let (pool, tokens, _manager_uid, _seller_uid, product_id) = setup_shop().await;
+    shift_service::open_shift(&pool, tokens.as_ref(), 1000_00)
+        .await
+        .expect("open shift");
+    let pay = |method: &str, wallet_id: Option<&str>| SalePaymentInput {
+        method: method.to_owned(),
+        amount_minor: 200_00,
+        reference: None,
+        wallet_id: wallet_id.map(str::to_owned),
+    };
+    sales::record_sale_with_payments(
+        &pool,
+        tokens.as_ref(),
+        &[SaleLineWithUnitInput {
+            product_id,
+            quantity: 6,
+            warranty_start: None,
+            warranty_end: None,
+            imei: None,
+        }],
+        Some(1200_00),
+        Some(&[
+            pay("cash", None),
+            pay("et", Some("et")),
+            pay("orange", Some("or")),
+            pay("we", Some("we")),
+            pay("bank", Some("bank")),
+            pay("tradein", None),
+        ]),
+        None,
+    )
+    .await
+    .expect("split sale across new methods + tradein");
+
+    let summary = shift_service::current_shift_summary(&pool, tokens.as_ref())
+        .await
+        .expect("summary")
+        .open_shift
+        .expect("open shift summary");
+    assert_eq!(summary.totals.cash_sales_minor, 200_00);
+    assert_eq!(summary.totals.et_sales_minor, 200_00);
+    assert_eq!(summary.totals.orange_sales_minor, 200_00);
+    assert_eq!(summary.totals.we_sales_minor, 200_00);
+    assert_eq!(summary.totals.bank_sales_minor, 200_00);
+    assert_eq!(summary.totals.tradein_sales_minor, 200_00);
+    assert_eq!(
+        summary.totals.expected_cash_minor,
+        1200_00,
+        "opening 1000 + cash slice 200 only; wallets/trade-in never drawer cash"
+    );
+}

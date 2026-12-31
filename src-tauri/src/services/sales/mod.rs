@@ -941,6 +941,17 @@ pub async fn cancel_sale(
     let lines = sales_repo::list_lines(&mut *tx, sale_id)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?;
+    // A device on this invoice bought back used since (`0075` ownership
+    // cycle) makes the whole-invoice cancellation unsafe: it would restore
+    // stock the shop already re-bought. Refuse before any write.
+    for line in &lines {
+        if unit_repo::line_has_rebought_unit(&mut *tx, &line.id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+        {
+            return Err(SaleError::ReturnUnitRebought.into());
+        }
+    }
     let (_, original_customer_id) = sales_repo::link_state(&mut *tx, sale_id)
         .await
         .map_err(|_| DomainError::StorageUnavailable)?
@@ -1622,6 +1633,16 @@ async fn execute_return_core_in_tx(
             .find(|l| l.id == req.sale_line_id)
             .ok_or(SaleError::ReturnLineNotFound)?
             .clone();
+
+        // Bought back used after this sale (`0075`): the device in the shop
+        // is the new ownership cycle, so returning the old line would
+        // double-count it. Refuse before any write; other lines still return.
+        if unit_repo::line_has_rebought_unit(&mut *tx, &orig_line.id)
+            .await
+            .map_err(|_| DomainError::StorageUnavailable)?
+        {
+            return Err(SaleError::ReturnUnitRebought.into());
+        }
 
         let prog = progress_by_line
             .get_mut(&orig_line.id)

@@ -181,7 +181,8 @@ export function sharedCart(): CartState {
   if (shared === null) shared = newCart();
   return shared;
 }
-export function resetSharedCartForTests(): void { shared = null; }
+export function resetSharedCart(): void { shared = null; }
+export function resetSharedCartForTests(): void { resetSharedCart(); }
 
 export function current(state: CartState): Invoice {
   const inv = state.invoices[state.active];

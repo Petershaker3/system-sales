@@ -108,6 +108,11 @@ export function formatShiftWhatsAppReport(
   const nonCashParts: string[] = [];
   if (t.vfSalesMinor > 0) nonCashParts.push(`فودافون كاش: ${egp(t.vfSalesMinor)}`);
   if (t.instapaySalesMinor > 0) nonCashParts.push(`إنستاباي: ${egp(t.instapaySalesMinor)}`);
+  if (t.etSalesMinor !== 0) nonCashParts.push(`اتصالات كاش: ${egp(t.etSalesMinor)}`);
+  if (t.orangeSalesMinor !== 0) nonCashParts.push(`أورنج كاش: ${egp(t.orangeSalesMinor)}`);
+  if (t.weSalesMinor !== 0) nonCashParts.push(`وي باي: ${egp(t.weSalesMinor)}`);
+  if (t.bankSalesMinor !== 0) nonCashParts.push(`محفظة بنكية: ${egp(t.bankSalesMinor)}`);
+  if (t.tradeinSalesMinor !== 0) nonCashParts.push(`استبدال مستعمل: ${egp(t.tradeinSalesMinor)}`);
   if (t.cardSalesMinor > 0) nonCashParts.push(`فيزا: ${egp(t.cardSalesMinor)}`);
   if (t.installSalesMinor > 0) nonCashParts.push(`تقسيط: ${egp(t.installSalesMinor)}`);
   if (t.creditSalesMinor > 0) nonCashParts.push(`آجل: ${egp(t.creditSalesMinor)}`);

@@ -29,6 +29,10 @@ pub struct UnitRecord {
     pub seller_phone: Option<String>,
     pub seller_national_id: Option<String>,
     pub intake_note: Option<String>,
+    /// Ownership cycle (`0075`): 1 for the first time the shop held this
+    /// device, +1 per buy-back. `previous_unit_id` chains to the prior cycle.
+    pub cycle_no: i64,
+    pub previous_unit_id: Option<String>,
 }
 
 /// Read `products.tracking` for a product, or `None` if no such product exists.
@@ -65,30 +69,40 @@ pub async fn set_product_tracking(
     Ok(())
 }
 
-/// Insert a new row in `units`. A previously sold/retired IMEI bought back
-/// used revives its row (same device, new cost/product); an in-stock IMEI
-/// is never overwritten (callers refuse it first).
+/// Insert a new ownership cycle in `units` (`0075`). A previously
+/// sold/retired IMEI bought back used gets a NEW row chained to the prior
+/// cycle (`cycle_no + 1`, `previous_unit_id`); the old row — and its
+/// `sale_line_id` link to the old invoice — is never touched. Callers refuse
+/// an in-stock IMEI first; the in-stock partial unique indexes + triggers
+/// are the backstop, and a write that lands zero rows is an error, never a
+/// silent success the caller would stock-count on top of.
 pub async fn insert_unit(
     conn: &mut SqliteConnection,
     unit: &UnitRecord,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query(
+    let prior: Option<(String, i64)> = sqlx::query_as(
+        "SELECT id, cycle_no FROM units
+         WHERE imei = ?1 OR imei2 = ?1
+            OR (?2 IS NOT NULL AND (imei = ?2 OR imei2 = ?2))
+         ORDER BY cycle_no DESC, created_at DESC, id DESC
+         LIMIT 1",
+    )
+    .bind(&unit.imei)
+    .bind(unit.imei2.as_deref())
+    .fetch_optional(&mut *conn)
+    .await?;
+    let (cycle_no, previous_unit_id) = match prior {
+        Some((id, cycle)) => (cycle + 1, Some(id)),
+        None => (1, None),
+    };
+    let done = sqlx::query(
         "INSERT INTO units
              (id, product_id, imei, imei2, color, unit_cost_minor, status,
               received_movement_id, sale_line_id, retired_reason, created_by, created_at,
               condition_grade, battery_health_pct, accessories,
-              seller_name, seller_phone, seller_national_id, intake_note)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
-         ON CONFLICT(imei) DO UPDATE SET
-             product_id=excluded.product_id, imei2=excluded.imei2, color=excluded.color,
-             unit_cost_minor=excluded.unit_cost_minor, status='in_stock',
-             received_movement_id=excluded.received_movement_id, sale_line_id=NULL,
-             retired_reason=NULL, created_by=excluded.created_by, created_at=excluded.created_at,
-             condition_grade=excluded.condition_grade, battery_health_pct=excluded.battery_health_pct,
-             accessories=excluded.accessories, seller_name=excluded.seller_name,
-             seller_phone=excluded.seller_phone, seller_national_id=excluded.seller_national_id,
-             intake_note=excluded.intake_note
-         WHERE units.status != 'in_stock'",
+              seller_name, seller_phone, seller_national_id, intake_note,
+              cycle_no, previous_unit_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )
     .bind(&unit.id)
     .bind(&unit.product_id)
@@ -109,12 +123,46 @@ pub async fn insert_unit(
     .bind(unit.seller_phone.as_deref())
     .bind(unit.seller_national_id.as_deref())
     .bind(unit.intake_note.as_deref())
+    .bind(cycle_no)
+    .bind(previous_unit_id.as_deref())
     .execute(&mut *conn)
     .await?;
+    if done.rows_affected() != 1 {
+        return Err(sqlx::Error::Protocol(format!(
+            "insert_unit wrote {} rows for imei {}",
+            done.rows_affected(),
+            unit.imei
+        )));
+    }
     Ok(())
 }
 
-/// Find a unit by its primary or secondary IMEI (`imei = ?1 OR imei2 = ?1`).
+/// Whether the device sold on `sale_line_id` has since been bought back
+/// (a newer ownership cycle exists). Returning/cancelling that old line
+/// must be refused: the device in the shop now is the new cycle, and
+/// restoring the old one would double-count stock.
+pub async fn line_has_rebought_unit(
+    conn: &mut SqliteConnection,
+    sale_line_id: &str,
+) -> Result<bool, sqlx::Error> {
+    let found: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM units u
+         WHERE (u.sale_line_id = ?1
+                OR u.id = (SELECT unit_id FROM sale_lines WHERE id = ?1))
+           AND EXISTS (
+               SELECT 1 FROM units n
+               WHERE n.previous_unit_id = u.id
+                  OR (n.imei = u.imei AND n.cycle_no > u.cycle_no)
+           )
+         LIMIT 1",
+    )
+    .bind(sale_line_id)
+    .fetch_optional(&mut *conn)
+    .await?;
+    Ok(found.is_some())
+}
+
+/// Find the LATEST ownership cycle by primary or secondary IMEI (`0075`).
 pub async fn find_by_imei(
     conn: &mut SqliteConnection,
     imei: &str,
@@ -123,9 +171,10 @@ pub async fn find_by_imei(
         "SELECT id, product_id, imei, imei2, color, unit_cost_minor, status,
                 received_movement_id, sale_line_id, retired_reason, created_by, created_at,
                 condition_grade, battery_health_pct, accessories,
-                seller_name, seller_phone, seller_national_id, intake_note
+                seller_name, seller_phone, seller_national_id, intake_note, cycle_no, previous_unit_id
          FROM units
          WHERE imei = ?1 OR imei2 = ?1
+         ORDER BY cycle_no DESC, created_at DESC, id DESC
          LIMIT 1",
     )
     .bind(imei)
@@ -144,7 +193,7 @@ pub async fn list_in_stock_for_product(
         "SELECT id, product_id, imei, imei2, color, unit_cost_minor, status,
                 received_movement_id, sale_line_id, retired_reason, created_by, created_at,
                 condition_grade, battery_health_pct, accessories,
-                seller_name, seller_phone, seller_national_id, intake_note
+                seller_name, seller_phone, seller_national_id, intake_note, cycle_no, previous_unit_id
          FROM units
          WHERE product_id = ?1 AND status = 'in_stock'
          ORDER BY created_at ASC, id ASC",
@@ -164,7 +213,7 @@ pub async fn list_all_in_stock_for_active_products(
         "SELECT u.id, u.product_id, u.imei, u.imei2, u.color, u.unit_cost_minor, u.status,
                 u.received_movement_id, u.sale_line_id, u.retired_reason, u.created_by, u.created_at,
                 u.condition_grade, u.battery_health_pct, u.accessories,
-                u.seller_name, u.seller_phone, u.seller_national_id, u.intake_note
+                u.seller_name, u.seller_phone, u.seller_national_id, u.intake_note, u.cycle_no, u.previous_unit_id
          FROM units u
          JOIN products p ON p.id = u.product_id
          WHERE u.status = 'in_stock' AND p.status = 'active'
@@ -243,7 +292,8 @@ pub async fn restore_units_for_sale_line(
     let done = sqlx::query(
         "UPDATE units
          SET status = 'in_stock', sale_line_id = NULL, retired_reason = NULL
-         WHERE sale_line_id = ?1",
+         WHERE sale_line_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM units n WHERE n.previous_unit_id = units.id)",
     )
     .bind(sale_line_id)
     .execute(&mut *conn)
@@ -267,6 +317,7 @@ pub async fn restore_units_for_sale_line_partial(
          WHERE id IN (
              SELECT id FROM units
              WHERE sale_line_id = ?1
+               AND NOT EXISTS (SELECT 1 FROM units n WHERE n.previous_unit_id = units.id)
              ORDER BY CASE WHEN status = 'sold' THEN 0 ELSE 1 END ASC, created_at DESC, id DESC
              LIMIT ?2
          )",
@@ -295,6 +346,7 @@ pub async fn retire_units_for_damaged_return(
          WHERE id IN (
              SELECT id FROM units
              WHERE sale_line_id = ?1 AND status = 'sold'
+               AND NOT EXISTS (SELECT 1 FROM units n WHERE n.previous_unit_id = units.id)
              ORDER BY created_at DESC, id DESC
              LIMIT ?2
          )",
@@ -327,11 +379,12 @@ pub async fn find_unit_with_product_by_imei(
         "SELECT u.id, u.product_id, u.imei, u.imei2, u.color, u.unit_cost_minor, u.status,
                 u.received_movement_id, u.sale_line_id, u.retired_reason, u.created_by, u.created_at,
                 u.condition_grade, u.battery_health_pct, u.accessories,
-                u.seller_name, u.seller_phone, u.seller_national_id, u.intake_note,
+                u.seller_name, u.seller_phone, u.seller_national_id, u.intake_note, u.cycle_no, u.previous_unit_id,
                 p.name AS product_name
          FROM units u
          JOIN products p ON p.id = u.product_id
          WHERE u.imei = ?1 OR u.imei2 = ?1
+         ORDER BY u.cycle_no DESC, u.created_at DESC, u.id DESC
          LIMIT 1",
     )
     .bind(imei)
@@ -405,6 +458,8 @@ fn row_to_unit(row: sqlx::sqlite::SqliteRow) -> UnitRecord {
         seller_phone: row.get("seller_phone"),
         seller_national_id: row.get("seller_national_id"),
         intake_note: row.get("intake_note"),
+        cycle_no: row.get("cycle_no"),
+        previous_unit_id: row.get("previous_unit_id"),
     }
 }
 
@@ -417,7 +472,7 @@ pub async fn find_by_id(
         "SELECT id, product_id, imei, imei2, color, unit_cost_minor, status,
                 received_movement_id, sale_line_id, retired_reason, created_by, created_at,
                 condition_grade, battery_health_pct, accessories,
-                seller_name, seller_phone, seller_national_id, intake_note
+                seller_name, seller_phone, seller_national_id, intake_note, cycle_no, previous_unit_id
          FROM units
          WHERE id = ?1
          LIMIT 1",

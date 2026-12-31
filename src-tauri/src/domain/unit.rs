@@ -61,6 +61,10 @@ pub enum UnitError {
     /// Money is leaving the drawer for a used phone and the person selling
     /// it is not named (name plus phone or national id).
     SellerIdentityRequired,
+    /// A device retired as damaged may only become sellable again through
+    /// used-phone intake with a recorded inspection decision (grade + note);
+    /// ordinary receiving/registration must not revive it automatically.
+    InspectionRequired,
 }
 
 impl UnitError {
@@ -86,8 +90,16 @@ impl UnitError {
             UnitError::NationalIdInvalid => "UNIT_NATIONAL_ID_INVALID",
             UnitError::NoteTooLong => "UNIT_NOTE_TOO_LONG",
             UnitError::SellerIdentityRequired => "USED_PHONE_SELLER_IDENTITY_REQUIRED",
+            UnitError::InspectionRequired => "IMEI_INSPECTION_REQUIRED",
         }
     }
+}
+
+/// Whether a unit row is a damaged retirement (returned damaged, `ADR-026`):
+/// the only retired kind that needs an inspection decision before resale.
+pub fn is_damaged_retired(status: &str, retired_reason: Option<&str>) -> bool {
+    status == "retired"
+        && retired_reason.is_some_and(|reason| reason.starts_with("مرتجع تالف"))
 }
 
 impl fmt::Display for UnitError {

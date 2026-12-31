@@ -2017,6 +2017,11 @@ function buildDemoShiftSummary(shift: DemoShift) {
   let cardSalesMinor = 0;
   let installSalesMinor = 0;
   let creditSalesMinor = 0;
+  let etSalesMinor = 0;
+  let orangeSalesMinor = 0;
+  let weSalesMinor = 0;
+  let bankSalesMinor = 0;
+  let tradeinSalesMinor = 0;
   let salesTotalMinor = 0;
   let salesCostMinor = 0;
   for (const s of shiftSales) {
@@ -2030,6 +2035,11 @@ function buildDemoShiftSummary(shift: DemoShift) {
       else if (p.method === 'card') cardSalesMinor += sign * p.amountMinor;
       else if (p.method === 'install') installSalesMinor += sign * p.amountMinor;
       else if (p.method === 'credit') creditSalesMinor += sign * p.amountMinor;
+      else if (p.method === 'et') etSalesMinor += sign * p.amountMinor;
+      else if (p.method === 'orange') orangeSalesMinor += sign * p.amountMinor;
+      else if (p.method === 'we') weSalesMinor += sign * p.amountMinor;
+      else if (p.method === 'bank') bankSalesMinor += sign * p.amountMinor;
+      else if (p.method === 'tradein') tradeinSalesMinor += sign * p.amountMinor;
     }
   }
   const customerCashInMinor = customerLedger
@@ -2105,6 +2115,11 @@ function buildDemoShiftSummary(shift: DemoShift) {
       cardSalesMinor,
       installSalesMinor,
       creditSalesMinor,
+      etSalesMinor,
+      orangeSalesMinor,
+      weSalesMinor,
+      bankSalesMinor,
+      tradeinSalesMinor,
       salesTotalMinor,
       salesCostMinor,
       salesCount: shiftSales.length,

@@ -340,7 +340,12 @@ pub async fn compute_shift_totals(
             COALESCE(SUM(CASE WHEN sp.method = 'instapay' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS instapay_minor,
             COALESCE(SUM(CASE WHEN sp.method = 'card' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS card_minor,
             COALESCE(SUM(CASE WHEN sp.method = 'install' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS install_minor,
-            COALESCE(SUM(CASE WHEN sp.method = 'credit' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS credit_minor
+            COALESCE(SUM(CASE WHEN sp.method = 'credit' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS credit_minor,
+            COALESCE(SUM(CASE WHEN sp.method = 'et' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS et_minor,
+            COALESCE(SUM(CASE WHEN sp.method = 'orange' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS orange_minor,
+            COALESCE(SUM(CASE WHEN sp.method = 'we' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS we_minor,
+            COALESCE(SUM(CASE WHEN sp.method = 'bank' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS bank_minor,
+            COALESCE(SUM(CASE WHEN sp.method = 'tradein' THEN (CASE WHEN s.kind = 'sale' THEN sp.amount_minor ELSE -sp.amount_minor END) ELSE 0 END), 0) AS tradein_minor
          FROM sale_payments sp
          INNER JOIN sales s ON s.id = sp.sale_id
          LEFT JOIN cash_source_postings p ON p.source_kind='sale_payment' AND p.source_id=sp.id
@@ -359,6 +364,11 @@ pub async fn compute_shift_totals(
     let card_sales_minor: i64 = pay_row.try_get("card_minor")?;
     let install_sales_minor: i64 = pay_row.try_get("install_minor")?;
     let credit_sales_minor: i64 = pay_row.try_get("credit_minor")?;
+    let et_sales_minor: i64 = pay_row.try_get("et_minor")?;
+    let orange_sales_minor: i64 = pay_row.try_get("orange_minor")?;
+    let we_sales_minor: i64 = pay_row.try_get("we_minor")?;
+    let bank_sales_minor: i64 = pay_row.try_get("bank_minor")?;
+    let tradein_sales_minor: i64 = pay_row.try_get("tradein_minor")?;
 
     let sales_row = sqlx::query(
         "SELECT
@@ -521,6 +531,11 @@ pub async fn compute_shift_totals(
         owner_draw_minor,
         expenses_minor,
     );
+    totals.et_sales_minor = et_sales_minor;
+    totals.orange_sales_minor = orange_sales_minor;
+    totals.we_sales_minor = we_sales_minor;
+    totals.bank_sales_minor = bank_sales_minor;
+    totals.tradein_sales_minor = tradein_sales_minor;
     totals.drawer_transfer_net_minor = transfer_net;
     totals.expected_cash_minor = totals.expected_cash_minor.checked_add(transfer_net).ok_or(sqlx::Error::Protocol("shift transfer total overflow".into()))?;
     Ok(totals)
