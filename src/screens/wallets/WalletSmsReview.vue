@@ -9,7 +9,7 @@ import {
 import { describeError } from '../../api/errors';
 import type { WalletSummary } from '../../api/wallet';
 import { money, parseMoney } from '../../ui/format';
-import { walletSmsAccountDisplay } from '../mobile/wallet-sms.ts';
+import { walletSmsAccountDisplay, walletSmsPairWarning } from '../mobile/wallet-sms.ts';
 import { toast } from '../../ui/toast';
 
 const props = defineProps<{
@@ -31,6 +31,13 @@ const choices = reactive<Record<string, Choice>>({});
 
 function sms(draft: CompanionIntakeDraft): WalletSmsDraft | null {
   try { return JSON.parse(draft.walletSmsJson) as WalletSmsDraft; } catch { return null; }
+}
+function pairWarning(draft: CompanionIntakeDraft): boolean {
+  const mine = sms(draft);
+  if (!mine) return false;
+  const others = props.drafts.filter((d) => d.id !== draft.id)
+    .map((d) => sms(d)).filter((x) => x !== null);
+  return walletSmsPairWarning(mine, others);
 }
 function choice(draft: CompanionIntakeDraft): Choice {
   let c = choices[draft.id];
@@ -92,6 +99,9 @@ async function reject(draft: CompanionIntakeDraft): Promise<void> {
             · الرصيد بعدها {{ money(sms(draft)!.balanceAfterMinor!) }}
           </template>
           <template v-if="sms(draft)!.counterpartyName"> · {{ sms(draft)!.counterpartyName }}</template>
+        </small>
+        <small v-if="pairWarning(draft)" class="muted" data-wallet-sms-pair>
+          تنبيه: في عملية عكسها بنفس المبلغ على حساب تاني في نفس الوقت — ممكن تكون نفس التحويلة وارد وصادر. سجّل واحدة بس وعلّم التانية «مسجلة قبل كده» عشان العمولة والدرج ما يتحسبوش مرتين.
         </small>
         <small v-if="draft.walletSmsDiscrepancyMinor" class="muted" data-wallet-sms-discrepancy>
           فرق رصيد مكتشف: {{ money(draft.walletSmsDiscrepancyMinor) }} — التسوية بتتحسب وقت الموافقة قصاد رصيد السيستم المتوقع، عملية لوحدها والتاريخ ما بيتكتبش من جديد

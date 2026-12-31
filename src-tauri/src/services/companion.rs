@@ -1444,7 +1444,7 @@ async fn lan_intake_route(pool: &SqlitePool, req: &LanRequest, now_ms: i64) -> L
         if let Ok(sms) = parse_wallet_sms(&draft) {
             if let Some(balance) = sms.balance_after_minor {
                 if let Ok(Some(prev)) = companion_repo::wallet_sms_previous_balance(&mut tx, &device.id, &sms.account_key, sms.occurred_at).await {
-                    let signed = if sms.direction == "in" { sms.amount_minor } else { -sms.amount_minor - sms.fee_minor };
+                    let signed = if sms.direction == "in" { sms.amount_minor - sms.fee_minor } else { -sms.amount_minor - sms.fee_minor };
                     draft.wallet_sms_discrepancy_minor = Some(balance - (prev + signed));
                 }
             }

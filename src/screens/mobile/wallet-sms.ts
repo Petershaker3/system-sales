@@ -119,16 +119,29 @@ const OUT_VERBS = /تم تحويل|حوّلت|حولت|تم سحب|تم خصم|�
 
 function parseWallet(text: string, sender: string, smsDateMs: number): ParsedWalletSms | null {
   const isIn = IN_VERBS.test(text);
-  const isOut = OUT_VERBS.test(text);
+  // «تم خصم رسوم» inside a receive message is the provider fee leaving,
+  // not the transfer direction: خصم alone only means out when nothing
+  // was received. A genuine send names its own verb (تحويل/سحب/دفع).
+  const outStrong = /تم تحويل|حوّلت|حولت|تم سحب|دفعت|تم دفع/.test(text);
+  const isOut = outStrong || (!isIn && OUT_VERBS.test(text));
   if (isIn === isOut) return null;
-  const amountMinor = firstMoney(text, [
-    new RegExp(String.raw`(?:بمبلغ|مبلغ)\s*${NUM}\s*(?:جنيه|ج\.م|EGP)?`),
-    new RegExp(String.raw`${NUM}\s*(?:جنيه|ج\.م|EGP)`),
-  ]);
+  // Amount: the مبلغ figure, never the fee figure («رسوم بمبلغ ٥»).
+  let amountMinor: number | null = null;
+  for (const match of text.matchAll(new RegExp(String.raw`(?:بمبلغ|مبلغ)\s*${NUM}`, 'g'))) {
+    const before = text.slice(Math.max(0, (match.index ?? 0) - 12), match.index ?? 0);
+    if (/رسوم|مصاريف/.test(before)) continue;
+    amountMinor = moneyMinor(match[1] ?? '');
+    if (amountMinor !== null) break;
+  }
+  if (amountMinor === null) {
+    amountMinor = firstMoney(text, [
+      new RegExp(String.raw`${NUM}\s*(?:جنيه|ج\.م|EGP)`),
+    ]);
+  }
   if (amountMinor === null) return null;
   const feeMinor =
     firstMoney(text, [
-      new RegExp(String.raw`(?:رسوم|مصاريف|رسوم الخدمة)\s*(?:بقيمة)?\s*${NUM}`),
+      new RegExp(String.raw`(?:رسوم|مصاريف|رسوم الخدمة)\s*(?:بقيمة|بمبلغ)?\s*${NUM}`),
     ]) ?? 0;
   // Main balance only: the cashback balance is a different pot and the
   // promo tail's numbers are never anchored to a balance phrase.
@@ -219,4 +232,45 @@ export function walletSmsAccountDisplay(sms: {
   if (label) return label;
   const sim = sms.accountKey.match(/:sim(\d+)$/);
   return sim ? `${sms.sender} · شريحة ${Number(sim[1]) + 1}` : sms.sender;
+}
+
+/** Signed wallet effect of one SMS: provider fee always leaves the wallet. */
+export function walletSmsSignedMinor(sms: Pick<ParsedWalletSms, 'direction' | 'amountMinor' | 'feeMinor'>): number {
+  return sms.direction === 'in'
+    ? sms.amountMinor - sms.feeMinor
+    : -sms.amountMinor - sms.feeMinor;
+}
+
+/**
+ * Balance-chain gaps over a mixed in/out sequence (occurred order):
+ * each balanceAfter must equal previous balance + signed effect.
+ * Null balance breaks the chain (next anchored message starts fresh).
+ */
+export function walletSmsChainGaps(
+  sequence: readonly Pick<ParsedWalletSms, 'direction' | 'amountMinor' | 'feeMinor' | 'balanceAfterMinor'>[],
+): (number | null)[] {
+  let prev: number | null = null;
+  return sequence.map((sms) => {
+    if (sms.balanceAfterMinor === null) { prev = null; return null; }
+    const gap = prev === null ? null : sms.balanceAfterMinor - (prev + walletSmsSignedMinor(sms));
+    prev = sms.balanceAfterMinor;
+    return gap;
+  });
+}
+
+/**
+ * Same transfer seen from both sides: an out SMS on one shop account and
+ * an in SMS of the same amount on another, minutes apart. Approving both
+ * as customer service would double-count commission and drawer cash, so
+ * the review screen warns and the owner marks one «مسجلة قبل كده».
+ */
+export function walletSmsPairWarning(
+  sms: { direction: string; amountMinor: number; occurredAt: number; accountKey: string },
+  others: readonly { direction: string; amountMinor: number; occurredAt: number; accountKey: string }[],
+): boolean {
+  return others.some((o) =>
+    o.accountKey !== sms.accountKey &&
+    o.direction !== sms.direction &&
+    o.amountMinor === sms.amountMinor &&
+    Math.abs(o.occurredAt - sms.occurredAt) <= 15 * 60_000);
 }
