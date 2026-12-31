@@ -315,6 +315,11 @@ pub enum PaymentMethod {
     Card,
     Install,
     Credit,
+    Et,
+    Orange,
+    We,
+    Bank,
+    Tradein,
 }
 
 impl PaymentMethod {
@@ -326,6 +331,11 @@ impl PaymentMethod {
             PaymentMethod::Card => "card",
             PaymentMethod::Install => "install",
             PaymentMethod::Credit => "credit",
+            PaymentMethod::Et => "et",
+            PaymentMethod::Orange => "orange",
+            PaymentMethod::We => "we",
+            PaymentMethod::Bank => "bank",
+            PaymentMethod::Tradein => "tradein",
         }
     }
 
@@ -337,6 +347,11 @@ impl PaymentMethod {
             "card" => Ok(PaymentMethod::Card),
             "install" => Ok(PaymentMethod::Install),
             "credit" => Ok(PaymentMethod::Credit),
+            "et" => Ok(PaymentMethod::Et),
+            "orange" => Ok(PaymentMethod::Orange),
+            "we" => Ok(PaymentMethod::We),
+            "bank" => Ok(PaymentMethod::Bank),
+            "tradein" => Ok(PaymentMethod::Tradein),
             _ => Err(SaleError::PaymentMethodInvalid),
         }
     }
@@ -384,7 +399,7 @@ pub fn validate_sale_payments(
 
     for raw in raw_payments {
         let method = PaymentMethod::parse(&raw.method)?;
-        let is_enabled = method == PaymentMethod::Cash
+        let is_enabled = method == PaymentMethod::Cash || method == PaymentMethod::Tradein
             || enabled_pay_methods
                 .split(',')
                 .any(|m| m.trim() == method.as_str());

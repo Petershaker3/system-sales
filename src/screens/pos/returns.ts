@@ -315,7 +315,7 @@ export function buildExchangeMovements(input: {
   readonly cartTotalMinor: number;
 }): ExchangeMovements {
   const electronic = (method: string): boolean =>
-    method === 'vf' || method === 'instapay';
+    ['vf','instapay','et','orange','we','bank'].includes(method);
   const customRefund: SalePaymentInput[] = [
     {
       method: input.refundMode,

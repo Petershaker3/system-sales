@@ -135,6 +135,10 @@ pub fn validate_wallet_number(raw: &str) -> Result<String, WalletError> {
 pub enum WalletPayMethod {
     Vf,
     Instapay,
+    Et,
+    Orange,
+    We,
+    Bank,
 }
 
 impl WalletPayMethod {
@@ -142,6 +146,10 @@ impl WalletPayMethod {
         match self {
             WalletPayMethod::Vf => "vf",
             WalletPayMethod::Instapay => "instapay",
+            WalletPayMethod::Et => "et",
+            WalletPayMethod::Orange => "orange",
+            WalletPayMethod::We => "we",
+            WalletPayMethod::Bank => "bank",
         }
     }
 
@@ -153,6 +161,10 @@ impl WalletPayMethod {
             "" => Ok(None),
             "vf" => Ok(Some(WalletPayMethod::Vf)),
             "instapay" => Ok(Some(WalletPayMethod::Instapay)),
+            "et" => Ok(Some(WalletPayMethod::Et)),
+            "orange" => Ok(Some(WalletPayMethod::Orange)),
+            "we" => Ok(Some(WalletPayMethod::We)),
+            "bank" => Ok(Some(WalletPayMethod::Bank)),
             _ => Err(WalletError::WalletPayMethodInvalid),
         }
     }

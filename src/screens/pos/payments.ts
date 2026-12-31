@@ -8,6 +8,10 @@ export type PayMethodId =
   | 'cash'
   | 'vf'
   | 'instapay'
+  | 'et'
+  | 'orange'
+  | 'we'
+  | 'bank'
   | 'card'
   | 'install'
   | 'credit';
@@ -31,7 +35,7 @@ export const PAY_METHODS: readonly PayMethodMeta[] = [
   {
     id: 'vf',
     name: 'فودافون كاش',
-    hint: 'تحويل محفظة (فودافون / اتصالات / أورانج / وي)',
+    hint: 'تحويل على محفظة فودافون المحل',
     icon: 'wallet',
   },
   {
@@ -40,6 +44,10 @@ export const PAY_METHODS: readonly PayMethodMeta[] = [
     hint: 'تحويل فوري على حساب المحل',
     icon: 'zap',
   },
+  { id: 'et', name: 'اتصالات كاش', hint: 'تحويل على محفظة اتصالات المحل', icon: 'wallet' },
+  { id: 'orange', name: 'أورنج كاش', hint: 'تحويل على محفظة أورنج المحل', icon: 'wallet' },
+  { id: 'we', name: 'وي باي', hint: 'تحويل على محفظة وي المحل', icon: 'wallet' },
+  { id: 'bank', name: 'محفظة بنكية', hint: 'تحويل بنكي / محفظة بنكية للمحل', icon: 'landmark' },
   {
     id: 'card',
     name: 'فيزا / ميزة',
@@ -68,10 +76,10 @@ export const INSTALLMENT_PROVIDERS: readonly string[] = [
   'كونتكت',
 ];
 
-export const DEFAULT_PAY_METHODS = 'cash,vf,instapay,card,install,credit';
+export const DEFAULT_PAY_METHODS = 'cash,vf,instapay,et,orange,we,bank,card,install,credit';
 
 export function normalizePayMethods(raw: string | undefined): string {
-  if (!raw) return DEFAULT_PAY_METHODS;
+  if (!raw || raw === 'cash,vf,instapay,card,install,credit') return DEFAULT_PAY_METHODS;
   const validIds = new Set<string>(PAY_METHODS.map((m) => m.id));
   const picked = new Set<string>();
   for (const token of raw.split(',')) {

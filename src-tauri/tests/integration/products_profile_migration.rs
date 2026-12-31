@@ -160,8 +160,8 @@ async fn all_migrations_apply_in_order_on_a_fresh_database() {
 
     assert_eq!(
         versions,
-        (1..=73).collect::<Vec<i64>>(),
-        "every migration must be recorded in order, with 0073 (wallet SMS link) last"
+        (1..=74).collect::<Vec<i64>>(),
+        "every migration must be recorded in order, with 0074 (payment methods) last"
     );
 }
 

@@ -937,7 +937,7 @@ pub async fn resolve_payment_wallet_id(
 ) -> Result<Option<String>, PaymentWalletFailure> {
     let chosen = chosen_raw.map(str::trim).filter(|s| !s.is_empty());
     let method = match method_raw.trim() {
-        "vf" | "instapay" => WalletPayMethod::parse_optional(Some(method_raw))
+        "vf" | "instapay" | "et" | "orange" | "we" | "bank" => WalletPayMethod::parse_optional(Some(method_raw))
             .map_err(PaymentWalletFailure::NotEligible)?,
         _ => None,
     };

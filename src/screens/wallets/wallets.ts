@@ -30,6 +30,10 @@ export const WALLET_PAY_OPTIONS: ReadonlyArray<{
   { id: '', name: 'لأ' },
   { id: 'vf', name: 'فودافون كاش' },
   { id: 'instapay', name: 'إنستاباي' },
+  { id: 'et', name: 'اتصالات كاش' },
+  { id: 'orange', name: 'أورنج كاش' },
+  { id: 'we', name: 'وي باي' },
+  { id: 'bank', name: 'محفظة بنكية' },
 ];
 
 export const TELECOM_OPERATORS = [

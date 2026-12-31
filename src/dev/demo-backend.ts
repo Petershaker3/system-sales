@@ -347,7 +347,7 @@ const appearance = {
   moneyUnit: 'egp',
   images: 'on',
   imeiMode: 'optional',
-  payMethods: 'cash,vf,instapay,card,install,credit',
+  payMethods: 'cash,vf,instapay,et,orange,we,bank,card,install,credit',
   discountLimitPct: '5',
   shopName: 'محل النور للموبايلات',
   shopPhone: '01012345678',
@@ -3268,7 +3268,7 @@ const handlers: Record<string, (args: Args) => unknown> = {
     }[] = [];
     for (const p of rawPayments) {
       const m = (p.method ?? '').trim();
-      if (!['cash', 'vf', 'instapay', 'card', 'install', 'credit'].includes(m)) {
+      if (!['cash', 'vf', 'instapay', 'et', 'orange', 'we', 'bank', 'card', 'install', 'credit', 'tradein'].includes(m)) {
         fail('SALE_PAYMENT_METHOD_INVALID');
       }
       if (!enabledSet.has(m)) fail('SALE_PAYMENT_METHOD_DISABLED');

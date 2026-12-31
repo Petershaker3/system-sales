@@ -18,7 +18,7 @@ let request = 0;
 
 /** A method only a shop wallet can hold, and therefore a method worth asking about. */
 function pickable(method: string | null): boolean {
-  return method === 'vf' || method === 'instapay';
+  return ['vf','instapay','et','orange','we','bank'].includes(method ?? '');
 }
 
 async function load(method: string | null): Promise<void> {
