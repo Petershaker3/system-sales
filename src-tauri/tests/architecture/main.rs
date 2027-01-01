@@ -3371,9 +3371,9 @@ fn used_phones_and_labels_slices_preserve_layer_and_schema_invariants() {
     }
 
     for marker in [
-        "الجرد بالمسح وكشف الـ IMEI الناقص",
-        "IMEI ناقص",
-        "اعتمد تسوية الجرد",
+        "هتعدّ إيه النهاردة؟",
+        "لسه ما اتمسحش",
+        "خلصت العدّ — راجع الفرق",
     ] {
         assert!(
             STOCK_COUNT_MODAL_VUE.contains(marker),
@@ -4189,8 +4189,8 @@ fn money_unit_is_a_persisted_setting_and_storage_stays_in_piastres() {
         "a stored amount seeding a money field must follow the chosen unit (`ADR-044`)"
     );
     assert!(
-        FORMAT_TS.contains("return `${num(minor)} قرش`;")
-            && FORMAT_TS.contains("return `${num(minor / 100)} ج.م`;"),
+        FORMAT_TS.contains("return `قرش ${num(minor)}`;")
+            && FORMAT_TS.contains("return `ج.م ${num(minor / 100)}`;"),
         "both units print from the same stored piastres (`ADR-010`, `ADR-044`)"
     );
     for required in ["data-money-unit=\"egp\"", "data-money-unit=\"piastre\"", "moneyUnitWord()"] {

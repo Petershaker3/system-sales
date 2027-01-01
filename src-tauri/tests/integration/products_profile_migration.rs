@@ -160,8 +160,8 @@ async fn all_migrations_apply_in_order_on_a_fresh_database() {
 
     assert_eq!(
         versions,
-        (1..=76).collect::<Vec<i64>>(),
-        "every migration must be recorded in order, with 0076 (companion link approval) last"
+        (1..=77).collect::<Vec<i64>>(),
+        "every migration must be recorded in order, with 0077 (repair part merchant return) last"
     );
 }
 
