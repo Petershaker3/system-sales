@@ -232,6 +232,7 @@ pub struct RepairPartProductDto {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepairDamagedStockEntryDto {
+    pub disposition: String,
     pub disposition_id: String,
     pub repair_id: String,
     pub ticket_no: String,
@@ -239,6 +240,7 @@ pub struct RepairDamagedStockEntryDto {
     pub product_name: String,
     pub quantity: i64,
     pub unit_cost_minor: i64,
+    pub refund_minor: Option<i64>,
     pub evidence: String,
     pub recorded_by_name: String,
     pub recorded_at: i64,
@@ -247,6 +249,8 @@ pub struct RepairDamagedStockEntryDto {
 impl From<crate::data::repositories::repair::RepairDamagedStockEntry> for RepairDamagedStockEntryDto {
     fn from(entry: crate::data::repositories::repair::RepairDamagedStockEntry) -> Self {
         Self {
+            disposition: entry.disposition,
+            refund_minor: entry.refund_minor,
             disposition_id: entry.disposition_id,
             repair_id: entry.repair_id,
             ticket_no: entry.ticket_no,
@@ -544,15 +548,17 @@ pub async fn record_repair_part_disposition(
     issue_id: String,
     disposition: String,
     evidence: String,
+    refund_minor: Option<i64>,
 ) -> Result<Vec<RepairPartIssueDto>, RepairCommandError> {
     let disposition = match disposition.as_str() {
         "sellable_return" => RepairPartDisposition::SellableReturn,
         "damaged" => RepairPartDisposition::Damaged,
         "consumed" => RepairPartDisposition::Consumed,
+        "merchant_return" => RepairPartDisposition::MerchantReturn,
         _ => return Err(RepairCommandError { code: "REPAIR_AMOUNT_INVALID" }),
     };
     Ok(use_cases::record_repair_part_disposition(
-        &ctx.pool, ctx.tokens.as_ref(), &issue_id, disposition, &evidence,
+        &ctx.pool, ctx.tokens.as_ref(), &issue_id, disposition, &evidence, refund_minor,
     ).await?.into_iter().map(RepairPartIssueDto::from).collect())
 }
 

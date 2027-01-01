@@ -66,6 +66,7 @@ pub struct RepairPartProduct {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepairDamagedStockEntry {
+    pub disposition: String,
     pub disposition_id: String,
     pub repair_id: String,
     pub ticket_no: String,
@@ -73,6 +74,7 @@ pub struct RepairDamagedStockEntry {
     pub product_name: String,
     pub quantity: i64,
     pub unit_cost_minor: i64,
+    pub refund_minor: Option<i64>,
     pub evidence: String,
     pub recorded_by: String,
     pub recorded_by_name: String,
@@ -83,20 +85,20 @@ pub async fn list_repair_damaged_stock(
     conn: &mut SqliteConnection,
 ) -> Result<Vec<RepairDamagedStockEntry>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT d.disposition_id,i.repair_id,r.ticket_no,d.product_id,p.name AS product_name,
-                d.quantity,d.unit_cost_minor,d.evidence,d.recorded_by,
-                COALESCE(u.display_name,d.recorded_by) AS recorded_by_name,d.recorded_at
-           FROM repair_damaged_stock d
-           JOIN repair_part_dispositions pd ON pd.id=d.disposition_id
+        "SELECT pd.disposition,pd.id AS disposition_id,i.repair_id,r.ticket_no,i.product_id,p.name AS product_name,
+                1 AS quantity,pd.unit_cost_minor,pd.refund_minor,pd.evidence,pd.actor_id AS recorded_by,
+                COALESCE(u.display_name,pd.actor_id) AS recorded_by_name,pd.occurred_at AS recorded_at
+           FROM repair_part_dispositions pd
            JOIN repair_part_issues i ON i.id=pd.issue_id
            JOIN repairs r ON r.id=i.repair_id
-           JOIN products p ON p.id=d.product_id
-           JOIN users u ON u.id=d.recorded_by
-          ORDER BY d.recorded_at DESC,d.disposition_id DESC",
+           JOIN products p ON p.id=i.product_id
+           LEFT JOIN users u ON u.id=pd.actor_id
+          ORDER BY pd.occurred_at DESC,pd.id DESC",
     )
     .fetch_all(&mut *conn)
     .await?;
     Ok(rows.into_iter().map(|row| RepairDamagedStockEntry {
+        disposition: row.get("disposition"),
         disposition_id: row.get("disposition_id"),
         repair_id: row.get("repair_id"),
         ticket_no: row.get("ticket_no"),
@@ -104,6 +106,7 @@ pub async fn list_repair_damaged_stock(
         product_name: row.get("product_name"),
         quantity: row.get("quantity"),
         unit_cost_minor: row.get("unit_cost_minor"),
+        refund_minor: row.get("refund_minor"),
         evidence: row.get("evidence"),
         recorded_by: row.get("recorded_by"),
         recorded_by_name: row.get("recorded_by_name"),
@@ -179,6 +182,7 @@ pub async fn find_repair_part_issue_by_request_key(
             product_name: row.get("product_name"),
             stock_movement_id: row.get("stock_movement_id"),
             unit_cost_minor: row.get("unit_cost_minor"),
+        refund_minor: row.get("refund_minor"),
             issued_by: row.get("issued_by"),
             issued_at: row.get("issued_at"),
             disposition: row.get("disposition"),
@@ -254,7 +258,8 @@ pub async fn list_repair_part_issues(
     Ok(rows.into_iter().map(|row| RepairPartIssue {
         id: row.get("id"), repair_id: row.get("repair_id"), product_id: row.get("product_id"),
         product_name: row.get("product_name"), stock_movement_id: row.get("stock_movement_id"),
-        unit_cost_minor: row.get("unit_cost_minor"), issued_by: row.get("issued_by"),
+        unit_cost_minor: row.get("unit_cost_minor"),
+        refund_minor: row.get("refund_minor"), issued_by: row.get("issued_by"),
         issued_at: row.get("issued_at"), disposition: row.get("disposition"), evidence: row.get("evidence"),
     }).collect())
 }
@@ -274,7 +279,8 @@ pub async fn find_repair_part_issue(
     Ok(row.map(|row| RepairPartIssue {
         id: row.get("id"), repair_id: row.get("repair_id"), product_id: row.get("product_id"),
         product_name: row.get("product_name"), stock_movement_id: row.get("stock_movement_id"),
-        unit_cost_minor: row.get("unit_cost_minor"), issued_by: row.get("issued_by"),
+        unit_cost_minor: row.get("unit_cost_minor"),
+        refund_minor: row.get("refund_minor"), issued_by: row.get("issued_by"),
         issued_at: row.get("issued_at"), disposition: row.get("disposition"), evidence: row.get("evidence"),
     }))
 }
@@ -287,12 +293,13 @@ pub async fn insert_repair_part_disposition(
     evidence: &str,
     unit_cost_minor: i64,
     stock_movement_id: Option<&str>,
+    refund_minor: Option<i64>,
     actor_id: &str,
     occurred_at: i64,
 ) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT INTO repair_part_dispositions(id,issue_id,disposition,evidence,unit_cost_minor,stock_movement_id,actor_id,occurred_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)")
+    sqlx::query("INSERT INTO repair_part_dispositions(id,issue_id,disposition,evidence,unit_cost_minor,stock_movement_id,refund_minor,actor_id,occurred_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)")
         .bind(id).bind(issue_id).bind(disposition).bind(evidence).bind(unit_cost_minor)
-        .bind(stock_movement_id).bind(actor_id).bind(occurred_at)
+        .bind(stock_movement_id).bind(refund_minor).bind(actor_id).bind(occurred_at)
         .execute(&mut *conn).await?;
     Ok(())
 }
@@ -348,8 +355,8 @@ pub async fn settle_cancelled_repair_parts_if_complete(
     let (issued, pending, consumed_or_damaged, cost): (i64, i64, i64, i64) = sqlx::query_as(
         "SELECT COUNT(i.id),
                 SUM(CASE WHEN d.id IS NULL THEN 1 ELSE 0 END),
-                SUM(CASE WHEN d.disposition IN ('damaged','consumed') THEN 1 ELSE 0 END),
-                COALESCE(SUM(CASE WHEN d.disposition IN ('damaged','consumed') THEN i.unit_cost_minor ELSE 0 END),0)
+                SUM(CASE WHEN d.disposition IN ('damaged','consumed') OR (d.disposition='merchant_return' AND d.refund_minor < i.unit_cost_minor) THEN 1 ELSE 0 END),
+                COALESCE(SUM(CASE WHEN d.disposition IN ('damaged','consumed') THEN i.unit_cost_minor WHEN d.disposition='merchant_return' THEN i.unit_cost_minor - d.refund_minor ELSE 0 END),0)
            FROM repair_part_issues i
            LEFT JOIN repair_part_dispositions d ON d.issue_id=i.id
           WHERE i.repair_id=?1",

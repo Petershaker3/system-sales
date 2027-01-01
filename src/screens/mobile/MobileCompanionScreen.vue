@@ -804,7 +804,7 @@ onUnmounted(() => {
                   class="r"
                   data-mobile-sales-profit
                 >
-                  <span class="muted">الربح (للمالك بس)</span>
+                  <span class="muted">مكسب البضاعة (للمالك بس)</span>
                   <b class="num">{{ money(salesSnapshot.profitMinor) }}</b>
                 </div>
               </div>
@@ -908,7 +908,7 @@ onUnmounted(() => {
           {{
             isOwner
               ? 'أي بيعة بتتسجّل على الكمبيوتر بتظهر هنا في نفس اللحظة. المالك يشوف كل المبيعات ومين باع كام'
-              : 'البيّاع يشوف مبيعاته هو بس، وإجمالي المحل والربح للمالك'
+              : 'البيّاع يشوف مبيعاته هو بس، وإجمالي المحل ومكسب البضاعة للمالك'
           }}
         </div>
       </div>

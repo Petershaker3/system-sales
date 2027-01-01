@@ -296,8 +296,9 @@ export interface PhoneHandset {
 }
 
 /**
- * Registered handsets decide new vs used. Quantity with no IMEI row decides
- * nothing: it sits on its own «unknown» shelf, never assumed new (or used).
+ * Registered handsets decide new vs used. Quantity with no IMEI row sits on
+ * the new shelf (owner decision, 2027-01-01: «يندمج تحت الجديد»), still
+ * named as unregistered on its model row.
  */
 export function modelKind(row: PhoneModelRow): PhoneKind {
   if (row.usedCount > 0 && row.newCount === 0) return 'used';
@@ -350,7 +351,7 @@ export function buildShelfCards(
     const mine = kind === 'unknown' ? [] : handsets
       .filter((h) => h.productId === model.productId && h.used === used)
       .sort((a, b) => b.createdAt - a.createdAt);
-    const unregistered = kind === 'unknown' ? model.unregistered : 0;
+    const unregistered = kind === 'new' ? model.unregistered : 0;
 
     // A used-only model has no shelf here, and a new-only model has none on the
     // used screen — the two lists are never the same list with a filter on it.
@@ -362,7 +363,7 @@ export function buildShelfCards(
     // shelf that holds the unregistered stock, so new+used still sum to
     // the model's purchase value exactly once.
     const remainder =
-      kind === 'unknown' ? model.costMinor - model.registeredCostMinor : 0;
+      kind === 'new' ? model.costMinor - model.registeredCostMinor : 0;
     const costMinor = registeredKindCost + remainder;
     const brand =
       model.brand || mine[0]?.brand || handsets.find((h) => h.productId === model.productId)?.brand || '';

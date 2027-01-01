@@ -20,11 +20,11 @@ import {
 
 test('money shows pounds from piastres, with at most two decimals', () => {
   setDigits('latin');
-  assert.equal(money(15000), '150 ج.م');
-  assert.equal(money(15050), '150.5 ج.م');
-  assert.equal(money(1999), '19.99 ج.م');
-  assert.equal(money(125000), '1,250 ج.م');
-  assert.equal(money(0), '0 ج.م');
+  assert.equal(money(15000), 'ج.م 150');
+  assert.equal(money(15050), 'ج.م 150.5');
+  assert.equal(money(1999), 'ج.م 19.99');
+  assert.equal(money(125000), 'ج.م 1,250');
+  assert.equal(money(0), 'ج.م 0');
 });
 
 test('Arabic-Indic digits when the owner chooses them', () => {
@@ -72,12 +72,12 @@ test('a count and its word are written once, never «100 100 قطعة»', () => 
 
 test('the owner can read money in piastres instead of pounds', () => {
   setMoneyUnit('piastre');
-  assert.equal(money(15000), '15,000 قرش');
-  assert.equal(money(150), '150 قرش');
-  assert.equal(money(0), '0 قرش');
+  assert.equal(money(15000), 'قرش 15,000');
+  assert.equal(money(150), 'قرش 150');
+  assert.equal(money(0), 'قرش 0');
   assert.equal(moneyUnitWord(), 'قرش');
   setMoneyUnit('egp');
-  assert.equal(money(15000), '150 ج.م');
+  assert.equal(money(15000), 'ج.م 150');
   assert.equal(moneyUnitWord(), 'جنيه');
 });
 

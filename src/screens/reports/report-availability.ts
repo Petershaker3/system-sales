@@ -53,6 +53,9 @@ export interface RepairProfitBucket {
 }
 
 export interface PeriodNetProfit {
+  /** المكسب الكلي: مكسب كل الأقسام قبل المصاريف. */
+  readonly totalProfitMinor: number;
+  /** صافي المكسب: المكسب الكلي ناقص كل المصاريف المسجلة. */
   readonly netMinor: number;
   readonly goodsProfitMinor: number;
   readonly hardwareProfitMinor: number;
@@ -86,15 +89,17 @@ export function periodNetProfit(input: {
   const hardware = input.hardware?.netProfitMinor ?? input.hardware?.recordedProfitMinor;
   const software = input.software?.netProfitMinor ?? input.software?.recordedProfitMinor;
   if (input.expensesMinor == null) return null;
-  const netMinor = recordedDayNet([
+  const totalProfitMinor = recordedDayNet([
     input.goodsProfitMinor,
     hardware,
     software,
     input.walletFeesMinor,
-    -input.expensesMinor,
   ]);
+  if (totalProfitMinor === null) return null;
+  const netMinor = recordedDayNet([totalProfitMinor, -input.expensesMinor]);
   if (netMinor === null) return null;
   return {
+    totalProfitMinor,
     netMinor,
     goodsProfitMinor: input.goodsProfitMinor as number,
     hardwareProfitMinor: hardware as number,

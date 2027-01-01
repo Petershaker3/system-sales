@@ -67,13 +67,13 @@ export function moneyUnitWord(): string {
 }
 
 /**
- * Piastres → «150 ج.م» / «150.5 ج.م», or «150,000 قرش» in piastre mode. The
+ * Piastres → «ج.م 150» / «ج.م 150.5», or «قرش 150,000» in piastre mode. The currency word is first in logical order so it sits on the right of the number in RTL, while the number itself still reads left-to-right. The
  * division is for display only: the formatter rounds to two decimals, and the
  * result is never computed with.
  */
 export function money(minor: number): string {
-  if (moneyUnit.value === 'piastre') return `${num(minor)} قرش`;
-  return `${num(minor / 100)} ج.م`;
+  if (moneyUnit.value === 'piastre') return `قرش ${num(minor)}`;
+  return `ج.م ${num(minor / 100)}`;
 }
 
 /** A stored amount → the text a money field should be seeded with, in the current unit. */

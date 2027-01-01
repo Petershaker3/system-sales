@@ -225,6 +225,11 @@ describe('Smart Alerts & Daily WhatsApp Summary (Plan 3.1 / ADR-036)', () => {
       hardwareRevenueMinor: 270_000,
       softwareRevenueMinor: 30_000,
       walletFeesMinor: 1_500,
+      hardwareProfitMinor: 20_000,
+      softwareProfitMinor: 5_000,
+      totalProfitMinor: 456_120,
+      expensesMinor: 30_000,
+      netProfitMinor: 426_120,
       expectedDrawerCashMinor: 2_101_400,
       alerts: bundle,
     });
@@ -233,9 +238,12 @@ describe('Smart Alerts & Daily WhatsApp Summary (Plan 3.1 / ADR-036)', () => {
     assert.ok(msg.includes('تقديرية غير مُطابَقة'));
     assert.ok(msg.includes('رصيد الدرج غير متاح'));
     assert.ok(!msg.includes('المفروض في الدرج'));
-    assert.ok(msg.includes('فلوس الصيانة لوحدها: 2,700 ج.م'));
-    assert.ok(msg.includes('فلوس السوفت وير لوحدها: 300 ج.م'));
+    assert.ok(msg.includes('فلوس الصيانة لوحدها: ج.م 2,700'));
+    assert.ok(msg.includes('فلوس السوفت وير لوحدها: ج.م 300'));
     assert.ok(msg.includes('R-1092'));
     assert.ok(msg.includes('عميل منتظر'));
+    assert.ok(msg.includes('المكسب الكلي: ج.م 4,561.2'));
+    assert.ok(msg.includes('المصاريف الكلية: ج.م 300'));
+    assert.ok(msg.includes('صافي المكسب: ج.م 4,261.2'));
   });
 });

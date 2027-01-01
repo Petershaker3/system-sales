@@ -567,24 +567,21 @@ onMounted(async () => {
 
       <h3 class="correction-step-title">١ اليوم والفاتورة</h3>
       <div class="row" style="gap: 8px; margin-bottom: 10px; flex-wrap: wrap">
-        <div class="chips" data-correction-day-chips>
+        <div class="seg period-seg" role="group" aria-label="يوم الفاتورة" data-correction-day-chips>
           <button
             type="button"
-            class="chip"
             :class="{ on: dayFilter === 'today' }"
             data-correction-day="today"
             @click="pickDay('today')"
           >النهارده</button>
           <button
             type="button"
-            class="chip"
             :class="{ on: dayFilter === 'yesterday' }"
             data-correction-day="yesterday"
             @click="pickDay('yesterday')"
           >امبارح</button>
           <button
             type="button"
-            class="chip"
             :class="{ on: dayFilter === 'all' }"
             data-correction-day="all"
             @click="pickDay('all')"
@@ -951,8 +948,7 @@ onMounted(async () => {
                 v-for="preset in RETURN_REASON_PRESETS"
                 :key="preset"
                 type="button"
-                class="chip"
-                :class="{ on: reasonText === preset }"
+                    :class="{ on: reasonText === preset }"
                 :data-return-reason-chip="preset"
                 @click="reasonText = preset"
               >{{ preset }}</button>
@@ -976,8 +972,7 @@ onMounted(async () => {
             <div class="chips" style="margin-bottom: 6px">
               <button
                 type="button"
-                class="chip"
-                :class="{ on: refundMode === 'default' }"
+                    :class="{ on: refundMode === 'default' }"
                 data-return-method="default"
                 @click="refundMode = 'default'"
               >
@@ -985,8 +980,7 @@ onMounted(async () => {
               </button>
               <button
                 type="button"
-                class="chip"
-                :class="{ on: refundMode === 'cash' }"
+                    :class="{ on: refundMode === 'cash' }"
                 data-return-method="cash"
                 @click="refundMode = 'cash'"
               >
@@ -994,8 +988,7 @@ onMounted(async () => {
               </button>
               <button
                 type="button"
-                class="chip"
-                :class="{ on: refundMode === 'vf' }"
+                    :class="{ on: refundMode === 'vf' }"
                 data-return-method="vf"
                 @click="refundMode = 'vf'"
               >
@@ -1003,8 +996,7 @@ onMounted(async () => {
               </button>
               <button
                 type="button"
-                class="chip"
-                :class="{ on: refundMode === 'instapay' }"
+                    :class="{ on: refundMode === 'instapay' }"
                 data-return-method="instapay"
                 @click="refundMode = 'instapay'"
               >
@@ -1013,8 +1005,7 @@ onMounted(async () => {
               <button
                 v-if="inspection.customerId"
                 type="button"
-                class="chip"
-                :class="{ on: refundMode === 'credit' }"
+                    :class="{ on: refundMode === 'credit' }"
                 data-return-method="credit"
                 @click="refundMode = 'credit'"
               >

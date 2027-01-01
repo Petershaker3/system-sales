@@ -135,7 +135,7 @@ test('buildRepairWhatsAppUrl generates intake, ready, and delivered WhatsApp lin
   assert.ok(readyUrl && readyUrl.startsWith('https://wa.me/201012345678?text='));
   const decoded = decodeURIComponent(readyUrl!.split('text=')[1] ?? '');
   assert.ok(decoded.includes('جاهز للاستلام'));
-  assert.ok(decoded.includes('2,700 ج.م'));
+  assert.ok(decoded.includes('ج.م 2,700'));
 
   const swDelivered = sampleTicket({
     serviceKind: 'software',
@@ -148,7 +148,7 @@ test('buildRepairWhatsAppUrl generates intake, ready, and delivered WhatsApp lin
   assert.ok(delivUrl);
   const delivDecoded = decodeURIComponent(delivUrl!.split('text=')[1] ?? '');
   assert.ok(delivDecoded.includes('السوفت وير'));
-  assert.ok(delivDecoded.includes('250 ج.م'));
+  assert.ok(delivDecoded.includes('ج.م 250'));
 });
 
 test('repairPeriodRange returns null bounds for all and valid millisecond windows for today/week/month', () => {

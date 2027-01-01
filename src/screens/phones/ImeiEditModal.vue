@@ -15,7 +15,9 @@ import { toast } from '../../ui/toast';
 import { normalizeImeiDigits, validateImeiInput } from '../pos/imei';
 
 const props = defineProps<{
-  unitId: string;
+  unitId?: string;
+  /** Register mode: give one quantity-only piece its IMEI (`register_stock_unit`). */
+  productId?: string;
   deviceName: string;
   costMinor: number;
 }>();
@@ -45,8 +47,10 @@ async function save(): Promise<void> {
   }
   busy.value = true;
   try {
-    const { setUnitImei } = await import('../../api/inventory');
-    const stored = await setUnitImei(props.unitId, validation.value.imei);
+    const { registerStockUnit, setUnitImei } = await import('../../api/inventory');
+    const stored = props.productId
+      ? (await registerStockUnit(props.productId, validation.value.imei)).imei
+      : await setUnitImei(props.unitId!, validation.value.imei);
     toast(`اتسجل الـ IMEI ${stored} على «${props.deviceName}»`, 'ok');
     emit('saved');
     emit('close');
@@ -69,7 +73,7 @@ async function save(): Promise<void> {
     <form class="stack" @submit.prevent="save" @keydown.enter.prevent="save">
       <p class="note">
         <Icon name="info" />
-        الجهاز ده مسجل «بدون IMEI» برقم داخلي مؤقت. اكتب الرقم الحقيقي اللي على العلبة
+        اكتب الرقم الحقيقي اللي على العلبة
         (أو اطلب <bdi dir="ltr">*#06#</bdi>) وهيتسجل مكانه.
       </p>
       <div class="field">

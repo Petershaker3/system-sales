@@ -65,7 +65,7 @@ test('formatWhatsAppMessage and buildWhatsAppUrl substitute placeholders and bui
   );
   assert.equal(
     msg,
-    'أهلاً أحمد سمير، دي فاتورتك رقم 20261018-0005 من سنتر بيتر بمبلغ 9,250 ج.م. الضمان لحد 18 أكتوبر 2027.'
+    'أهلاً أحمد سمير، دي فاتورتك رقم 20261018-0005 من سنتر بيتر بمبلغ ج.م 9,250. الضمان لحد 18 أكتوبر 2027.'
   );
 
   const msgWithClause = formatWhatsAppMessage(
@@ -80,7 +80,7 @@ test('formatWhatsAppMessage and buildWhatsAppUrl substitute placeholders and bui
   );
   assert.equal(
     msgWithClause,
-    'أهلاً عميلنا العزيز، فاتورة 20261018-0006 من سنتر بيتر بمبلغ 80 ج.م. الضمان: 2027/10/18.'
+    'أهلاً عميلنا العزيز، فاتورة 20261018-0006 من سنتر بيتر بمبلغ ج.م 80. الضمان: 2027/10/18.'
   );
 
   const url = buildWhatsAppUrl('01099887766', msg);

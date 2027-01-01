@@ -29,15 +29,12 @@ import {
   opWalletDeltaMinor,
   RECONCILE_REASONS,
   resolveWalletMonthBounds,
-  resolveWalletPeriodBounds,
   TELECOM_OPERATORS,
-  WALLET_PERIODS,
   walletOpSnapshot,
   walletOpSnapshotsEqual,
   walletStateBadge,
   type FrozenOpRequest,
   type WalletOpSnapshot,
-  type WalletPeriodKey,
 } from './wallets';
 import {
   countWord,
@@ -49,6 +46,9 @@ import {
   parseMoney,
 } from '../../ui/format';
 import Icon from '../../ui/Icon.vue';
+import PeriodBar from '../../components/PeriodBar.vue';
+import { periodBounds, periodShortLabel, type PeriodSelection } from '../../ui/period';
+import { dayStart } from '../sales/analytics';
 import type { IconName } from '../../ui/icons';
 import Modal from '../../ui/Modal.vue';
 import { toast } from '../../ui/toast';
@@ -75,12 +75,9 @@ const wallets = ref<readonly WalletSummary[]>([]);
 const monthUsedMinor = ref<ReadonlyMap<string, number>>(new Map());
 const ops = ref<readonly WalletOp[]>([]);
 const pendingSms = ref<readonly CompanionIntakeDraft[]>([]);
-const period = ref<WalletPeriodKey>('today');
+const period = ref<PeriodSelection>({ kind: 'today' });
 const opsLimit = ref(100);
 const logQuery = ref('');
-const todayIso = new Date().toISOString().slice(0, 10);
-const customFrom = ref(todayIso);
-const customTo = ref(todayIso);
 // Idempotency keys bound to frozen payload snapshots (see wallets.ts): an
 // unchanged retry reuses key + payload; a change after failure mints a fresh
 // key with a duplicate warning instead of reusing the old key on new data.
@@ -134,10 +131,7 @@ const alertWalletsCount = computed<number>(() =>
   visibleWallets.value.filter((w) => w.state !== 'ok').length
 );
 
-const currentPeriodLabel = computed<string>(() => {
-  if (period.value === 'custom') return `من ${customFrom.value} لـ ${customTo.value}`;
-  return WALLET_PERIODS.find((p) => p.k === period.value)?.label ?? 'النهارده';
-});
+const currentPeriodLabel = computed<string>(() => periodShortLabel(period.value));
 
 const filteredOps = computed<readonly WalletOp[]>(() =>
   filterWalletOps(ops.value, logQuery.value)
@@ -153,10 +147,12 @@ let feeStatsSeq = 0;
 async function refresh(): Promise<void> {
   loading.value = true;
   try {
-    const bounds = resolveWalletPeriodBounds(period.value, new Date(), {
-      fromIso: customFrom.value,
-      toIso: customTo.value,
-    });
+    const pb = periodBounds(period.value);
+    const bounds = {
+      todayFromMs: dayStart(new Date()).getTime(),
+      periodFromMs: pb.fromMs ?? 0,
+      periodToMs: pb.toMs ?? Date.now(),
+    };
     const wid =
       selectedWalletId.value === 'all' ? null : selectedWalletId.value;
     const overview = await walletsOverview(
@@ -204,12 +200,6 @@ watch([period, selectedWalletId], () => {
   void refresh();
 });
 
-watch([customFrom, customTo], () => {
-  if (period.value === 'custom') {
-    opsLimit.value = 100;
-    void refresh();
-  }
-});
 
 function showOlder(): void {
   opsLimit.value += 100;
@@ -606,16 +596,16 @@ onBeforeUnmount(() => {
 <template>
   <div class="page" data-wallets-screen>
     <details class="note warn" data-wallet-balances-unverified>
-      <summary>الأرصدة دي تقديرية وغير مُطابَقة — دوس للتفاصيل</summary>
+      <summary>الأرصدة دي حسب العمليات المسجلة في السيستم، وممكن تختلف عن رصيد المحفظة الفعلي — دوس للتفاصيل</summary>
       <p style="margin: 6px 0 0">
-        أرصدة المحافظ المحسوبة تقديرية وغير مُطابَقة؛ بعض مصادر الدفعات القديمة غير مثبتة. المساواة أو التعديل اليدوي لا يثبت صحة المصادر.
+        السيستم بيحسب رصيد كل محفظة من الرصيد الافتتاحي والعمليات المسجلة. لو عملية ما اتسجلتش، أو اتسجلت غلط، أو مصدر دفعة قديمة مش مؤكد، الرقم هيختلف عن تطبيق المحفظة أو البنك. المطابقة معناها تقارن رقم السيستم بالرصيد الفعلي، ولو فيه فرق تسجله بسبب واضح.
       </p>
     </details>
     <div class="page-h" style="justify-content: space-between; flex-wrap: wrap; gap: 10px">
       <div style="display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap">
         <h2>المحافظ</h2>
         <span v-if="isOwner" class="sub">
-          إجمالي الأرصدة التقديري غير المُطابَق:
+          مجموع أرصدة المحافظ حسب السيستم:
           <b class="num" data-wallets-total-balance>{{
             money(totalBalanceMinor)
           }}</b>
@@ -662,29 +652,32 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div v-if="isOwner && topCommissions.length > 0" class="sub" data-wallets-top-commissions>
-      أكتر عمولات استخدامًا ({{ currentPeriodLabel }}):
-      <template v-for="(c, i) in topCommissions" :key="c.feeMinor">
-        <b class="num">{{ money(c.feeMinor) }}</b> ×{{ num(c.count) }}<template v-if="i < topCommissions.length - 1"> · </template>
-      </template>
-      <details style="display: inline-block; margin-inline-start: 8px">
-        <summary>التفاصيل</summary>
-        <ul style="margin: 6px 0 0; padding-inline-start: 18px">
-          <li v-for="c in topCommissions" :key="`d-${c.feeMinor}`">
-            عمولة <b class="num">{{ money(c.feeMinor) }}</b>: {{ num(c.count) }} مرة ·
-            إجماليها <b class="num">{{ money(c.totalFeeMinor) }}</b> ·
-            نسبتها الفعلية <b class="num">{{ num(Math.round(c.effectivePct * 100) / 100) }}٪</b>
-            من مبالغ <b class="num">{{ money(c.totalAmountMinor) }}</b>
-          </li>
-        </ul>
-      </details>
-    </div>
-
     <section v-if="isOwner && pendingSms.length > 0" class="card" data-wallet-sms-pending>
       <div class="card-h"><h3>رسايل محافظ مستنية موافقتك</h3></div>
       <p class="muted">من الموبايل المربوط — مفيش حاجة نزلت في المحافظ لحد ما توافق وتصنّفها.</p>
       <WalletSmsReview :drafts="pendingSms" :wallets="wallets" @changed="refresh(); emit('changed')" />
     </section>
+    <!-- Period filter -->
+    <div class="wl-period-row">
+      <PeriodBar :selection="period" data-prefix="wallets" @select="period = $event" />
+      <div v-if="selectedWalletId !== 'all'" class="row" style="gap: 8px">
+        <span class="tag info">
+          بتعرض:
+          <bdi dir="auto">{{
+            walletMap.get(selectedWalletId)?.wallet.name ?? selectedWalletId
+          }}</bdi>
+        </span>
+        <button
+          type="button"
+          class="btn sm ghost"
+          data-wal-clear-filter
+          @click="selectedWalletId = 'all'"
+        >
+          عرض كل المحافظ
+        </button>
+      </div>
+    </div>
+
     <!-- Wallet Cards -->
     <div class="wl-cards" data-wallets-cards>
       <button
@@ -740,87 +733,44 @@ onBeforeUnmount(() => {
           شركة: <bdi dir="auto">{{ ws.wallet.company }}</bdi>
         </div>
 
-        <!-- الحد الشهري: كم استهلك من الشهر لحد دلوقتي -->
-        <div v-if="isOwner && monthUsedPct(ws) !== null" class="wl-month" :data-wal-month="ws.wallet.id">
-          <span>
-            الشهر: <b class="num">{{ money(monthUsedOf(ws)) }}</b> من
-            <b class="num">{{ money(ws.wallet.monthlyLimitMinor) }}</b> ·
-            <b class="num">{{ num(monthUsedPct(ws) ?? 0) }}%</b>
-          </span>
-          <div class="wl-month-bar">
-            <i
-              :class="{ over: (monthUsedPct(ws) ?? 0) >= 100, hot: (monthUsedPct(ws) ?? 0) >= 80 && (monthUsedPct(ws) ?? 0) < 100 }"
-              :style="{ width: `${monthUsedPct(ws) ?? 0}%` }"
-            ></i>
-          </div>
-        </div>
-
         <div v-if="isOwner" class="wl-stats">
-          <span v-if="ws.period.depCount + ws.period.witCount > 0 || ws.period.feesMinor > 0 || ws.period.salesInMinor > 0">
-            {{ currentPeriodLabel }}: إيداع <b class="num">{{ money(ws.period.depMinor) }}</b> ({{ num(ws.period.depCount) }}) ·
-            سحب <b class="num">{{ money(ws.period.witMinor) }}</b> ({{ num(ws.period.witCount) }}) ·
-            عمولة <b class="num">{{ money(ws.period.feesMinor) }}</b> ·
-            بيع <b class="num">{{ money(ws.period.salesInMinor) }}</b>
-          </span>
-          <span v-if="ws.today.opsCount > 0">
-            النهارده: <b class="num">{{ num(ws.today.opsCount) }}</b> عملية ·
-            عمولة <b class="num">{{ money(ws.today.feesMinor) }}</b>
-          </span>
-          <span v-if="ws.wallet.dailyLimitMinor > 0">
-            الحد اليومي: <b class="num">{{ money(ws.today.usedMinor) }}</b> /
-            {{ money(ws.wallet.dailyLimitMinor) }}
-          </span>
+          <div class="wl-stat-head">حركة {{ currentPeriodLabel }}</div>
+          <div class="wl-stat"><span>إيداع</span><b class="num">{{ money(ws.period.depMinor) }} <small>· {{ countWord(ws.period.depCount, 'عملية', 'عمليتين', 'عمليات') }}</small></b></div>
+          <div class="wl-stat"><span>سحب</span><b class="num">{{ money(ws.period.witMinor) }} <small>· {{ countWord(ws.period.witCount, 'عملية', 'عمليتين', 'عمليات') }}</small></b></div>
+          <div class="wl-stat"><span>عمولة</span><b class="num">{{ money(ws.period.feesMinor) }}</b></div>
+          <div class="wl-stat"><span>مبيعات</span><b class="num">{{ money(ws.period.salesInMinor) }}</b></div>
+          <div v-if="period.kind === 'today'" class="wl-stat"><span>عمليات النهارده</span><b class="num">{{ num(ws.today.opsCount) }}</b></div>
+          <template v-else>
+            <div class="wl-stat-head">النهارده</div>
+            <div class="wl-stat"><span>عمليات</span><b class="num">{{ num(ws.today.opsCount) }}</b></div>
+            <div class="wl-stat"><span>عمولة</span><b class="num">{{ money(ws.today.feesMinor) }}</b></div>
+          </template>
+          <div v-if="ws.wallet.dailyLimitMinor > 0 || monthUsedPct(ws) !== null" class="wl-stat-head">الحدود</div>
+          <div v-if="ws.wallet.dailyLimitMinor > 0" class="wl-limit">
+            <div class="wl-stat"><span>اليومي</span><b class="num">استُخدم {{ money(ws.today.usedMinor) }} من {{ money(ws.wallet.dailyLimitMinor) }}</b></div>
+            <div class="wl-month-bar"><i :style="{ width: `${Math.min(100, (ws.today.usedMinor / ws.wallet.dailyLimitMinor) * 100)}%` }"></i></div>
+          </div>
+          <div v-if="monthUsedPct(ws) !== null" class="wl-limit" :data-wal-month="ws.wallet.id">
+            <div class="wl-stat"><span>الشهري · {{ num(monthUsedPct(ws) ?? 0) }}%</span><b class="num">استُخدم {{ money(monthUsedOf(ws)) }} من {{ money(ws.wallet.monthlyLimitMinor) }}</b></div>
+            <div class="wl-month-bar">
+              <i
+                :class="{ over: (monthUsedPct(ws) ?? 0) >= 100, hot: (monthUsedPct(ws) ?? 0) >= 80 && (monthUsedPct(ws) ?? 0) < 100 }"
+                :style="{ width: `${monthUsedPct(ws) ?? 0}%` }"
+              ></i>
+            </div>
+          </div>
         </div>
       </button>
     </div>
 
-    <!-- Period filter -->
-    <div class="row between" style="flex-wrap: wrap; gap: 10px">
-      <div class="chips" data-wallets-periods>
-        <button
-          v-for="p in WALLET_PERIODS"
-          :key="p.k"
-          type="button"
-          class="chip"
-          :class="{ on: period === p.k }"
-          :data-wal-period="p.k"
-          @click="period = p.k"
-        >
-          {{ p.label }}
-        </button>
-      </div>
-      <div v-if="period === 'custom'" class="row" style="gap: 8px; align-items: end" data-wallets-custom-range>
-        <div class="field">
-          <label class="lbl" for="wal-custom-from">من يوم</label>
-          <input id="wal-custom-from" v-model="customFrom" type="date" class="in sm" data-wal-custom-from />
+    <!-- Operations log, with most-used commissions beside it on the left -->
+    <div class="wl-log-layout" :class="{ 'has-commissions': isOwner && topCommissions.length > 0 }">
+    <div class="card wl-log-card" data-wallets-log-card>
+      <div class="wl-log-head">
+        <div class="wl-log-title">
+          <b>سجل الحركات ({{ currentPeriodLabel }})</b>
+          <span class="muted">{{ countWord(filteredOps.length, 'حركة', 'حركتين', 'حركات') }}</span>
         </div>
-        <div class="field">
-          <label class="lbl" for="wal-custom-to">ليوم</label>
-          <input id="wal-custom-to" v-model="customTo" type="date" class="in sm" data-wal-custom-to />
-        </div>
-      </div>
-      <div v-if="selectedWalletId !== 'all'" class="row" style="gap: 8px">
-        <span class="tag info">
-          بتعرض:
-          <bdi dir="auto">{{
-            walletMap.get(selectedWalletId)?.wallet.name ?? selectedWalletId
-          }}</bdi>
-        </span>
-        <button
-          type="button"
-          class="btn sm ghost"
-          data-wal-clear-filter
-          @click="selectedWalletId = 'all'"
-        >
-          عرض كل المحافظ
-        </button>
-      </div>
-    </div>
-
-    <!-- Operations log -->
-    <div class="card" style="padding: 0; overflow: hidden" data-wallets-log-card>
-      <div class="between" style="padding: 12px 16px; flex-wrap: wrap; gap: 10px">
-        <b>سجل الحركات ({{ currentPeriodLabel }})</b>
         <div class="row" style="gap: 8px; align-items: center">
           <input
             v-model="logQuery"
@@ -829,9 +779,6 @@ onBeforeUnmount(() => {
             data-wallets-log-search
             style="min-width: 240px"
           />
-          <span class="muted" style="font-size: 0.82rem">
-            {{ countWord(filteredOps.length, 'حركة', 'حركتين', 'حركات') }}
-          </span>
         </div>
       </div>
       <p v-if="logQuery.trim()" class="muted" style="padding: 0 16px 8px; margin: 0; font-size: 0.82rem">
@@ -874,7 +821,6 @@ onBeforeUnmount(() => {
                   <Icon :name="opMeta(op).icon" />
                   <div>
                     <b>{{ opMeta(op).label }}</b>
-                    <small class="muted">{{ opMeta(op).sub }}</small>
                   </div>
                 </div>
               </td>
@@ -984,6 +930,18 @@ onBeforeUnmount(() => {
           </tbody>
         </table>
       </div>
+    </div>
+
+    <aside v-if="isOwner && topCommissions.length > 0" class="card wl-commissions" data-wallets-top-commissions>
+      <div class="card-h"><h3>أكتر عمولات استخدامًا</h3><span class="muted small">{{ currentPeriodLabel }}</span></div>
+      <div v-for="c in topCommissions" :key="c.feeMinor" class="wl-commission">
+        <div class="wl-stat"><span>العمولة</span><b class="num">{{ money(c.feeMinor) }}</b></div>
+        <div class="wl-stat"><span>عدد المرات</span><b class="num">{{ num(c.count) }}</b></div>
+        <div class="wl-stat"><span>إجمالي العمولة</span><b class="num">{{ money(c.totalFeeMinor) }}</b></div>
+        <div class="wl-stat"><span>النسبة الفعلية</span><b class="num">{{ num(Math.round(c.effectivePct * 100) / 100) }}٪</b></div>
+        <div class="wl-stat"><span>من مبالغ</span><b class="num">{{ money(c.totalAmountMinor) }}</b></div>
+      </div>
+    </aside>
     </div>
 
     <div v-if="ops.length >= opsLimit" class="row" style="justify-content: center">
@@ -1266,7 +1224,7 @@ onBeforeUnmount(() => {
 
         <div class="g2">
           <div class="field">
-            <span class="lbl">تقدير النظام غير المُطابَق</span>
+            <span class="lbl">رصيد المحفظة حسب السيستم</span>
             <div
               class="in lg num"
               style="
@@ -1310,7 +1268,7 @@ onBeforeUnmount(() => {
           >
             {{
               wcDiffMinor === 0
-                ? 'يساوي التقدير غير المُطابَق'
+                ? 'يساوي رصيد السيستم'
                 : wcDiffMinor < 0
                   ? `عجز ${money(Math.abs(wcDiffMinor))}`
                   : `زيادة +${money(wcDiffMinor)}`

@@ -124,7 +124,7 @@ export function formatShiftWhatsAppReport(
   if (t.servicesCount > 0 || t.servicesFeeMinor !== 0) {
     lines.push(`عمولات الخدمات (${t.servicesCount} عملية): ${egp(t.servicesFeeMinor)}`);
   }
-  lines.push(`الربح غير متاح لحين مطابقة المصادر والتكاليف.`);
+  lines.push(`المكسب غير متاح لحين مطابقة المصادر والتكاليف.`);
 
   const cleanNote = closeNote?.trim();
   if (cleanNote) {

@@ -74,6 +74,10 @@ function toggleIssue(word: string): void {
   issueText.value = parts.join(' + ');
 }
 function isIssueOn(word: string): boolean { return issueText.value.split('+').map(p=>p.trim()).includes(word); }
+const issuePick = ref('');
+function pickIssue(): void {
+  if (issuePick.value && issuePick.value !== '__new__') issueText.value = issuePick.value;
+}
 function toggleAcc(acc: string): void { const i=accessories.value.indexOf(acc); if(i>=0) accessories.value.splice(i,1); else accessories.value.push(acc); }
 async function loadLists(): Promise<void> {
   try { brands.value = await listBrands(); } catch { /* seller/demo */ }
@@ -108,7 +112,7 @@ async function submit(): Promise<void> {
   try {
     const created = await createRepair({
       serviceKind: kind.value, customerName: customerName.value.trim(), customerPhone: customerPhone.value.trim(),
-      deviceName, brandId: brandId.value || null, modelName: model,
+      deviceName, brandId: brandId.value && brandId.value !== '__new__' ? brandId.value : null, modelName: model,
       issue: issueText.value.trim(),
       accessories: [...accessories.value, accessoriesOther.value.trim()].filter(Boolean).join(' + ') || null,
       deviceCondition: condition.value.trim() || null,
@@ -120,7 +124,7 @@ async function submit(): Promise<void> {
       partsCostMinor: kind.value==='software' || paidNow.value ? (canSeeCost.value ? partCostMinor : null) : null,
       partName: kind.value==='software' || paidNow.value ? (partName.value.trim() || null) : null,
       partSupplier: kind.value==='hardware' && paidNow.value ? (supplier?.name ?? null) : null,
-      expectedPart: kind.value==='hardware' && !paidNow.value && partName.value.trim() ? { partName: partName.value.trim(), priceMinor: canSeeCost.value ? partCostMinor : 0, supplierId: supplierId.value || null, supplierName: supplier?.name ?? null } : null,
+      expectedPart: kind.value==='hardware' && !paidNow.value && partName.value.trim() ? { partName: partName.value.trim(), priceMinor: canSeeCost.value ? partCostMinor : 0, supplierId: supplierId.value && supplierId.value !== '__new__' ? supplierId.value : null, supplierName: supplier?.name ?? null } : null,
       depositMinor, payMethod: payMethod.value, payWalletId: payWalletId.value,
       technicianName: technician.value.trim() || null,
       warrantyDays: warrantyDays.value, deliverNow: paidNow.value,
@@ -172,31 +176,33 @@ nextTick(()=>deviceInput.value?.focus());
         <button type="button" class="seg-b" :class="{on:kind==='software'}" data-quick-repair-kind="software" @click="switchKind('software')"><Icon name="zap" /> سوفت وير</button>
         <button type="button" class="seg-b" :class="{on:kind==='hardware'}" data-quick-repair-kind="hardware" @click="switchKind('hardware')"><Icon name="wrench" /> صيانة</button>
       </div>
-      <div class="form-grid" :class="{ 'cols-3': !paidNow, 'basics-single': paidNow }" data-quick-repair-basics>
+      <div class="form-grid" :class="{ 'cols-3': !paidNow }" data-quick-repair-basics>
         <label class="field"><span>{{ paidNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span><input v-model="priceText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-price /></label>
+        <label class="field"><span>طريقة الدفع</span><select v-model="payMethod" class="input" data-quick-repair-pay-method><option v-for="m in REPAIR_PAY_METHODS" :key="m.id" :value="m.id">{{ m.label }}</option></select></label>
         <label v-if="!paidNow" class="field"><span>العربون ({{ moneyUnitWord() }})</span><input v-model="depositText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-deposit /></label>
         <div v-if="!paidNow" class="field"><span>الباقي على العميل</span><strong class="readout num" data-quick-repair-remaining>{{ money(remainingMinor) }}</strong></div>
       </div>
       <label v-if="!paidNow && (parseMoney(depositText)??0) > (parseMoney(priceText)??0)" class="qr-check"><input v-model="depositOverConfirm" type="checkbox" data-quick-repair-deposit-over /><span>العربون أكبر من السعر، وده مقصود</span></label>
-      <div v-if="paidNow || (parseMoney(depositText)??0)>0" class="stack" style="gap:8px">
-        <div class="seg" role="group" aria-label="طريقة الدفع">
-          <button v-for="m in REPAIR_PAY_METHODS" :key="m.id" type="button" class="seg-b" :class="{on:payMethod===m.id}" :data-quick-repair-pay="m.id" @click="payMethod=m.id">{{ m.label }}</button>
-        </div>
-        <WalletNumberChips :method="payMethod" v-model="payWalletId" data-quick-repair-pay-wallet />
-      </div>
+      <WalletNumberChips v-if="paidNow || (parseMoney(depositText)??0)>0" :method="payMethod" v-model="payWalletId" data-quick-repair-pay-wallet />
       <div class="form-grid">
         <CustomerPhoneField v-model:phone="customerPhone" v-model:name="customerName" phone-attr="data-quick-repair-phone" picker-attr="data-quick-repair-customer-picker" @picked="otherOpen = true" />
-        <label class="field"><span>الشركة</span><span class="row" style="gap:6px"><select v-model="brandId" class="input" data-quick-repair-brand><option value="">من غير شركة</option><option v-for="b in brands.filter(x=>!x.hidden)" :key="b.id" :value="b.id">{{ b.name }}</option></select><input v-model="newBrandName" class="input" placeholder="+ شركة" @keydown.enter.prevent="addBrand" /><button type="button" class="btn sm" @click="addBrand">ضيف</button></span></label>
+        <label class="field"><span>الشركة</span><select v-model="brandId" class="input" data-quick-repair-brand><option value="">من غير شركة</option><option v-for="b in brands.filter(x=>!x.hidden)" :key="b.id" :value="b.id">{{ b.name }}</option><option value="__new__">+ ضيف شركة جديدة</option></select><span v-if="brandId==='__new__'" class="row" style="gap:6px;margin-top:6px"><input v-model="newBrandName" class="input" placeholder="اسم الشركة الجديدة" data-quick-repair-new-brand @keydown.enter.prevent="addBrand" /><button type="button" class="btn sm" @click="addBrand">ضيف</button></span></label>
         <label class="field"><span>الموديل *</span><input ref="deviceInput" v-model="device" autocomplete="off" list="quick-repair-models" placeholder="مثال: Galaxy A54" data-quick-repair-device /><datalist id="quick-repair-models"><option v-for="m in models" :key="m" :value="m" /></datalist></label>
         <label class="field"><span>حالة الجهاز</span><input v-model="condition" autocomplete="off" placeholder="خدوش / كسر / شغال..." data-quick-repair-condition /></label>
       </div>
-      <div class="qr-issues issue-choices">
-        <button v-for="word in issues" :key="word" type="button" class="btn sm" :class="{primary:isIssueOn(word)}" :data-quick-repair-issue="word" @click="toggleIssue(word)">{{ word }}</button>
-      </div>
-      <label class="field"><span>العيب / بيان إضافي</span><input v-model="issueText" autocomplete="off" placeholder="أو اكتب العطل بنفسك" data-quick-repair-issue-text /></label>
-      <div class="row preset-row" style="gap:8px;flex-wrap:wrap">
-        <input v-model="presetDraft" class="input" style="flex:1;min-width:180px" maxlength="80" placeholder="+ عيب جديد يتحفظ في القائمة" data-quick-repair-preset-draft @keydown.enter.prevent="savePreset" />
-        <button type="button" class="btn sm" data-quick-repair-save-preset @click="savePreset">حفظ العيب</button>
+      <div class="form-grid">
+        <label class="field"><span>{{ kind==='software' ? 'المشكلة / العملية' : 'المشكلة / العيب' }}</span>
+          <select v-model="issuePick" class="input" data-quick-repair-issue-select @change="pickIssue">
+            <option value="">اختار من القائمة</option>
+            <option v-for="word in issues" :key="word" :value="word">{{ word }}</option>
+            <option value="__new__">+ ضيف مشكلة جديدة</option>
+          </select>
+          <span v-if="issuePick==='__new__'" class="row" style="gap:6px;margin-top:6px">
+            <input v-model="presetDraft" class="input" maxlength="80" placeholder="اسم المشكلة الجديدة" data-quick-repair-preset-draft @keydown.enter.prevent="savePreset" />
+            <button type="button" class="btn sm" data-quick-repair-save-preset @click="savePreset">ضيف</button>
+          </span>
+        </label>
+        <label class="field"><span>بيان إضافي</span><input v-model="issueText" autocomplete="off" placeholder="أو اكتب العطل بنفسك" data-quick-repair-issue-text /></label>
       </div>
       <div class="field"><span>الملحقات المستلمة</span><div class="chips"><button v-for="acc in REPAIR_ACCESSORIES" :key="acc" type="button" class="chip" :class="{active:accessories.includes(acc)}" @click="toggleAcc(acc)">{{ acc }}</button><button type="button" class="chip" :class="{active:accessories.includes('مفيش')}" @click="toggleAcc('مفيش')">مفيش</button><input v-model="accessoriesOther" class="input" placeholder="أخرى..." /></div></div>
       <div class="form-grid">
@@ -205,8 +211,8 @@ nextTick(()=>deviceInput.value?.focus());
       </div>
       <div class="form-grid" :class="{ 'cols-3': kind === 'hardware', 'basics-single': kind === 'software' && !canSeeCost }">
         <label class="field"><span>{{ kind==='software' ? 'المصدر/السيرفر (اختياري)' : paidNow ? 'اسم القطعة (اختياري)' : 'القطعة المتوقعة (اختياري)' }}</span><input v-model="partName" autocomplete="off" :placeholder="kind==='software' ? 'اسم السيرفر أو مصدر الكريدت' : 'مثال: شاشة أصلية'" data-quick-repair-part-name /></label>
-        <label v-if="canSeeCost" class="field"><span>{{ kind==='software' ? 'تكلفة كريدت/شير' : 'سعر القطعة' }} ({{ moneyUnitWord() }})</span><input v-model="partCostText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-part-cost /><span class="hint">{{ kind==='software' ? 'اللي اتصرف كريدت/شير — بيتحسب من الربح عند التسليم.' : 'متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.' }}</span></label>
-        <label v-if="kind==='hardware'" class="field"><span>المورد</span><span class="row" style="gap:6px"><select v-model="supplierId" class="input" data-quick-repair-supplier><option value="">من غير مورد</option><option v-for="s in suppliers" :key="s.id" :value="s.id">{{ s.name }}</option></select><input v-model="newSupplierName" class="input" placeholder="+ مورد" @keydown.enter.prevent="addSupplier" /><button type="button" class="btn sm" @click="addSupplier">ضيف</button></span></label>
+        <label v-if="canSeeCost" class="field"><span>{{ kind==='software' ? 'تكلفة كريدت/شير' : 'سعر القطعة' }} ({{ moneyUnitWord() }})</span><input v-model="partCostText" inputmode="decimal" dir="ltr" autocomplete="off" placeholder="0" data-quick-repair-part-cost /><span class="hint">{{ kind==='software' ? 'اللي اتصرف كريدت/شير — بيتحسب من المكسب عند التسليم.' : 'متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.' }}</span></label>
+        <label v-if="kind==='hardware'" class="field"><span>المورد</span><select v-model="supplierId" class="input" data-quick-repair-supplier><option value="">من غير مورد</option><option v-for="s in suppliers" :key="s.id" :value="s.id">{{ s.name }}</option><option value="__new__">+ ضيف مورد جديد</option></select><span v-if="supplierId==='__new__'" class="row" style="gap:6px;margin-top:6px"><input v-model="newSupplierName" class="input" placeholder="اسم المورد الجديد" data-quick-repair-new-supplier @keydown.enter.prevent="addSupplier" /><button type="button" class="btn sm" @click="addSupplier">ضيف</button></span></label>
       </div>
       <button type="button" class="btn ghost" :aria-expanded="otherOpen" data-quick-repair-other @click="otherOpen=!otherOpen">{{ otherOpen ? 'طي «أخرى»' : 'أخرى: الاسم، موعد التسليم، رمز القفل، IMEI' }}</button>
       <div v-if="otherOpen" class="form-grid">

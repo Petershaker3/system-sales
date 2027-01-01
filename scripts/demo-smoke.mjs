@@ -2181,7 +2181,7 @@ await sleep(150);
 check(
   '«الأصناف» view aggregates sold products with quantities, revenue, and profit',
   (await count('[data-sales-prod-row]')) >= 2 &&
-    (await text('[data-sales-table="prod"]')).includes('الربح')
+    (await text('[data-sales-table="prod"]')).includes('مكسب البضاعة')
 );
 
 await page.click('[data-sales-view="cat"]');
