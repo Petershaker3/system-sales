@@ -759,7 +759,7 @@ async fn cancelled_repair_parts_need_evidence_and_settle_stock_and_cost_once() {
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&pool).await.expect("integrity");
     assert_eq!(integrity, "ok");
     assert!(repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &first.id,
-        repair_service::RepairPartDisposition::Damaged, "duplicate", None).await.is_err());
+        repair_service::RepairPartDisposition::Damaged, "duplicate").await.is_err());
 }
 
 #[tokio::test]
@@ -866,7 +866,7 @@ async fn known_cash_collection_does_not_prove_physical_refund_without_confirmati
     let retry=shift_service::review_repair_cash_refund(&pool,tokens.as_ref(),&review.request_id,&ticket.id,shift_id,"review-till",payout_at,"receipt 42").await.expect("retry");
     assert_eq!(review.reviewed_at,retry.reviewed_at);
     assert!(shift_service::review_repair_cash_refund(&pool,tokens.as_ref(),&review.request_id,&ticket.id,shift_id,"review-till",payout_at,"changed evidence").await.is_err());
-    assert!(shift_service::review_repair_cash_refund(&pool,tokens.as_ref(),"review-3",&ticket.id,shift_id,"review-till",payout_at,"duplicate", None).await.is_err());
+    assert!(shift_service::review_repair_cash_refund(&pool,tokens.as_ref(),"review-3",&ticket.id,shift_id,"review-till",payout_at,"duplicate").await.is_err());
     let preview=shift_service::cash_posting_preview(&pool,tokens.as_ref()).await.expect("review preview");
     assert_eq!(preview.uncertain_repair_refund_count,0);
     assert_eq!(preview.repair_cash_refund_reviews[0].evidence,"receipt 42");
