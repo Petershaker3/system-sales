@@ -163,7 +163,7 @@ pub async fn find_repair_part_issue_by_request_key(
     let row = sqlx::query(
         "SELECT q.repair_id AS request_repair_id,q.product_id AS request_product_id,
                 i.id,i.repair_id,i.product_id,p.name AS product_name,i.stock_movement_id,
-                i.unit_cost_minor,i.issued_by,i.issued_at,d.disposition,d.evidence
+                i.unit_cost_minor,i.issued_by,i.issued_at,d.disposition,d.evidence,d.refund_minor
            FROM repair_part_issue_requests q
            JOIN repair_part_issues i ON i.id=q.issue_id
            JOIN products p ON p.id=i.product_id
@@ -249,7 +249,7 @@ pub async fn list_repair_part_issues(
 ) -> Result<Vec<RepairPartIssue>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT i.id,i.repair_id,i.product_id,p.name AS product_name,i.stock_movement_id,
-                i.unit_cost_minor,i.issued_by,i.issued_at,d.disposition,d.evidence
+                i.unit_cost_minor,i.issued_by,i.issued_at,d.disposition,d.evidence,d.refund_minor
            FROM repair_part_issues i
            JOIN products p ON p.id=i.product_id
            LEFT JOIN repair_part_dispositions d ON d.issue_id=i.id
@@ -271,7 +271,7 @@ pub async fn find_repair_part_issue(
 ) -> Result<Option<RepairPartIssue>, sqlx::Error> {
     let row = sqlx::query(
         "SELECT i.id,i.repair_id,i.product_id,p.name AS product_name,i.stock_movement_id,
-                i.unit_cost_minor,i.issued_by,i.issued_at,d.disposition,d.evidence
+                i.unit_cost_minor,i.issued_by,i.issued_at,d.disposition,d.evidence,d.refund_minor
            FROM repair_part_issues i
            JOIN products p ON p.id=i.product_id
            LEFT JOIN repair_part_dispositions d ON d.issue_id=i.id
