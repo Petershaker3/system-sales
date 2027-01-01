@@ -3387,7 +3387,7 @@ fn used_phones_and_labels_slices_preserve_layer_and_schema_invariants() {
     );
 
     for marker in [
-        "الشهر كله ومقارنته وتقييمه",
+        "الفترة المعروضة:",
         "التقييم",
         "فلوس الصيانة لوحدها",
         "فلوس السوفت وير لوحدها",
