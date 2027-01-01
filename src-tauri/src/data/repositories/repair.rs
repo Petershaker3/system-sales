@@ -52,6 +52,7 @@ pub struct RepairPartIssue {
     pub product_name: String,
     pub stock_movement_id: String,
     pub unit_cost_minor: i64,
+    pub refund_minor: Option<i64>,
     pub issued_by: String,
     pub issued_at: i64,
     pub disposition: Option<String>,
