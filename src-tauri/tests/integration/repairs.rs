@@ -759,7 +759,7 @@ async fn cancelled_repair_parts_need_evidence_and_settle_stock_and_cost_once() {
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&pool).await.expect("integrity");
     assert_eq!(integrity, "ok");
     assert!(repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &first.id,
-        repair_service::RepairPartDisposition::Damaged, "duplicate").await.is_err());
+        repair_service::RepairPartDisposition::Damaged, "duplicate", None).await.is_err());
 }
 
 #[tokio::test]
