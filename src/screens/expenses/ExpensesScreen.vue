@@ -25,13 +25,13 @@ import { appearance, setAppearance } from '../../ui/appearance';
 import { dg, money, moneyInputValue, parseMoney } from '../../ui/format';
 import { addFixedExpense, updateFixedExpense, removeFixedExpense, fixedExpenseSourceAvailable, FIXED_EXPENSES_KEY, parseFixedExpenses, type FixedExpense } from './fixed-expenses';
 import Icon from '../../ui/Icon.vue';
+import PeriodBar from '../../components/PeriodBar.vue';
+import { periodBounds, periodLabel, type PeriodSelection } from '../../ui/period';
 import { toast } from '../../ui/toast';
 import {
   categorySharePercent,
   drawerAvailabilityNote,
   effectivePaidFrom,
-  expensePeriodBounds,
-  EXPENSE_PERIODS,
   forgetReason,
   keepReason,
   keptReasons,
@@ -40,7 +40,6 @@ import {
   reasonChoices,
   suggestedCategories,
   topCategory,
-  type ExpensePeriodKey,
 } from './expenses';
 
 const props = defineProps<{
@@ -52,7 +51,7 @@ const emit = defineEmits<{
 }>();
 
 const overview = ref<ExpenseOverview | null>(null);
-const period = ref<ExpensePeriodKey>('today');
+const period = ref<PeriodSelection>({ kind: 'today' });
 const loading = ref(true);
 const saving = ref(false);
 
@@ -96,9 +95,7 @@ const canKeepTyped = computed(
 const paidFrom = computed<PaidFrom>(() =>
   effectivePaidFrom(openShiftId.value, chosenPaidFrom.value)
 );
-const periodLabel = computed<string>(
-  () => EXPENSE_PERIODS.find((p) => p.k === period.value)?.label ?? ''
-);
+const periodLabelText = computed<string>(() => periodLabel(period.value));
 
 function isOwner(): boolean {
   return props.session.role === 'manager';
@@ -107,7 +104,7 @@ function isOwner(): boolean {
 async function load(): Promise<void> {
   loading.value = true;
   try {
-    const bounds = expensePeriodBounds(period.value);
+    const bounds = periodBounds(period.value);
     overview.value = await expensesOverview(bounds.fromMs, bounds.toMs);
   } catch (error) {
     toast(describeError(error), 'err');
@@ -116,8 +113,7 @@ async function load(): Promise<void> {
   }
 }
 
-async function selectPeriod(next: ExpensePeriodKey): Promise<void> {
-  if (period.value === next) return;
+async function selectPeriod(next: PeriodSelection): Promise<void> {
   period.value = next;
   await load();
 }
@@ -274,26 +270,15 @@ onMounted(() => {
       <div>
         <h2>المصاريف</h2>
       </div>
-      <div class="seg" role="tablist" aria-label="فترة المصاريف">
-        <button
-          v-for="p in EXPENSE_PERIODS"
-          :key="p.k"
-          type="button"
-          :class="{ active: period === p.k }"
-          :data-expenses-period="p.k"
-          @click="selectPeriod(p.k)"
-        >
-          {{ p.label }}
-        </button>
-      </div>
+      <PeriodBar :selection="period" data-prefix="expenses" @select="selectPeriod" />
     </div>
 
     <!-- The three numbers the current window adds up to. -->
     <!-- أرقام الفترة المختارة؛ «النهارده» (الافتراضي) بتاخد الإطار الأخضر -->
     <div
       class="cards"
-      :class="{ 'today-frame': period === 'today' }"
-      :data-expenses-today-frame="period === 'today'"
+      :class="{ 'today-frame': period.kind === 'today' }"
+      :data-expenses-today-frame="period.kind === 'today'"
       data-expenses-totals
     >
       <div class="card">
@@ -500,7 +485,7 @@ onMounted(() => {
     <div class="card" style="padding: 0; overflow: hidden">
       <div class="row" style="padding: 12px 16px; justify-content: space-between; align-items: baseline">
         <b>سجل المصاريف</b>
-        <span class="muted" style="font-size: 0.82rem">{{ periodLabel }}</span>
+        <span class="muted" style="font-size: 0.82rem">{{ periodLabelText }}</span>
       </div>
 
       <div v-if="loading" class="muted" style="padding: 16px">بيتحمّل…</div>

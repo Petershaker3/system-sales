@@ -100,6 +100,10 @@ const draftSaveError = ref('');
 const canSeeCost = ref(false);
 const confirmDiscardDraft = ref(false);
 const confirmMarkAll = ref(false);
+/** خطوة المراجعة والاعتماد ما تظهرش أثناء العدّ — تفتح بزر «راجع الفرق». */
+const showReview = ref(false);
+/** زر «مطابق» بيطلب تأكيد الأول: عدّيت فعلًا ولا نسخت الرقم؟ */
+const confirmMatchId = ref('');
 /** Products the backend named as changed during counting, awaiting recount. */
 const changedDuringCount = ref<string[]>([]);
 
@@ -120,6 +124,13 @@ const SCOPE_KINDS: readonly { kind: StockCountScopeKind; label: string }[] = [
   { kind: 'phones', label: 'الهواتف' },
   { kind: 'items', label: 'بالعدد' },
   { kind: 'shortages', label: 'النواقص أولًا' },
+];
+
+/** الكروت متجمعة: هتعدّ إيه، جزء معين، وطريقة وترتيب — مش صف واحد ملخبط. */
+const SCOPE_GROUPS: readonly { title: string; options: typeof SCOPE_KINDS }[] = [
+  { title: 'هتعدّ إيه', options: SCOPE_KINDS.filter((o) => ['all', 'phones', 'imei'].includes(o.kind)) },
+  { title: 'جزء معين من المخزون', options: SCOPE_KINDS.filter((o) => ['category', 'brand', 'selected'].includes(o.kind)) },
+  { title: 'طريقة وترتيب', options: SCOPE_KINDS.filter((o) => ['items', 'shortages'].includes(o.kind)) },
 ];
 
 /** A category plus its sub-categories: picking «موبايلات» counts all of it. */
@@ -617,12 +628,12 @@ async function submitReconciliation(): Promise<void> {
     return;
   }
   if (summary.value.untouchedRows > 0) {
-    error.value = `لسه فيه ${num(summary.value.untouchedRows)} صنف ما اتعدّش — عدّهم أو دوس «اعتبر الباقي مطابق» صراحة.`;
+    error.value = `لسه فيه ${num(summary.value.untouchedRows)} صنف ما اتعدّش — عدّهم أو دوس «سيب اللي ما اتعدّش زي ما هو» صراحة.`;
     return;
   }
   const payload = reconcileItems.value;
   if (payload.length === 0) {
-    error.value = 'مفيش أي فروق أو IMEI ناقص عشان تتسجّل تسوية جرد.';
+    error.value = 'مفيش أي فروق أو لسه ما اتمسحش عشان تتسجّل تسوية جرد.';
     return;
   }
   const missingSurplusCost = rows.value.find(
@@ -656,7 +667,7 @@ async function submitReconciliation(): Promise<void> {
     const res = outcome.value;
     toast(
       `اتسجّلت تسوية الجرد ${res.sessionId ?? sessionId.value}: ${num(res.adjustedProducts)} صنف${
-        res.retiredUnits > 0 ? ` · استبعاد ${num(res.retiredUnits)} جهاز IMEI ناقص` : ''
+        res.retiredUnits > 0 ? ` · استبعاد ${num(res.retiredUnits)} جهاز لسه ما اتمسحش` : ''
       }`,
       'ok'
     );
@@ -717,10 +728,17 @@ const startedLabel = computed(() =>
 <template>
   <CountShell
     :inline="props.inline"
-    title="الجرد بالمسح وكشف الـ IMEI الناقص"
-    sub="اختار نطاق الجرد الأول، وبعدين عدّ أو امسح — الفروق بتتراجع بالعدد والقيمة قبل الاعتماد برقم المالك"
+    title="الجرد"
+    sub="نعدّ اللي موجود فعلًا في المحل ونقارنه بالسيستم — ومفيش حاجة بتتعدّل غير بعد مراجعتك واعتمادك"
     @close="emit('close')"
   >
+    <ol class="sc-steps" aria-label="خطوات الجرد">
+      <li :class="{ on: phase === 'setup' }"><b>١</b> اختار هتعدّ إيه</li>
+      <li :class="{ on: phase !== 'setup' && !showReview }"><b>٢</b> عدّ اللي موجود</li>
+      <li :class="{ on: phase !== 'setup' && showReview }"><b>٣</b> راجع الفرق</li>
+      <li><b>٤</b> اعتمد</li>
+    </ol>
+
     <!-- مسودة محفوظة: كمّلها أو امسحها صراحة، مفيش بداية جديدة فوقها -->
     <div v-if="phase === 'setup' && draft !== null" class="sc-draft-banner" data-sc-draft-banner>
       <div>
@@ -769,10 +787,12 @@ const startedLabel = computed(() =>
 
     <!-- اختيار النطاق قبل ما العدّ يبدأ -->
     <div v-else-if="phase === 'setup'" class="sc-setup" data-sc-setup>
-      <p class="sc-setup-lead"><b>هتجرد إيه؟</b> <span class="muted">النطاق اللي تختاره هنا هو اللي هيتعدّ ويتسوى بس — اللي برّاه مش هيتلمس.</span></p>
-      <div class="sc-scope-grid" role="radiogroup" aria-label="نطاق الجرد">
+      <p class="sc-setup-lead"><b>هتعدّ إيه النهاردة؟</b> <span class="muted">اللي تختاره هنا بس هو اللي هيتعدّ — اللي برّاه مش هيتلمس خالص.</span></p>
+      <div v-for="group in SCOPE_GROUPS" :key="group.title" class="sc-scope-group">
+        <p class="sc-scope-group-title">{{ group.title }}</p>
+        <div class="sc-scope-grid" role="radiogroup" aria-label="نطاق الجرد">
         <button
-          v-for="option in SCOPE_KINDS"
+          v-for="option in group.options"
           :key="option.kind"
           type="button"
           class="sc-scope-card"
@@ -783,6 +803,7 @@ const startedLabel = computed(() =>
           <b>{{ option.label }}</b>
           <span class="muted">{{ scopeCardHint(option.kind) }}</span>
         </button>
+        </div>
       </div>
 
       <div v-if="scopeKind === 'category'" class="sc-scope-pick" data-sc-category-pick>
@@ -864,7 +885,7 @@ const startedLabel = computed(() =>
       </div>
 
       <p class="sc-scope-size" data-sc-scope-size>
-        النطاق: <b>{{ scopeLabel(chosenScope) }}</b> —
+        هتعدّ: <b>{{ scopeLabel(chosenScope) }}</b> —
         <b>{{ num(chosenSize.items) }} صنف</b> ·
         <b>{{ num(chosenSize.pieces) }} قطعة</b>
         <template v-if="chosenSize.imeiUnits > 0">
@@ -875,7 +896,7 @@ const startedLabel = computed(() =>
       <p v-else-if="chosenSize.items === 0" class="muted">اختار نطاق فيه أصناف عشان تبدأ.</p>
     </div>
 
-    <div v-else class="intake sc-modal" data-stock-count-modal>
+    <div v-else class="intake sc-modal" :class="{ 'sc-counting-only': !showReview }" data-stock-count-modal>
       <!-- Right Column: Scan Input + Filter Tabs + Stock & Missing IMEI List -->
       <div class="sc-col">
         <!-- Scope / session bar: fixed at start, never widened by search -->
@@ -887,6 +908,10 @@ const startedLabel = computed(() =>
               · بدأ {{ startedLabel }} · المسودة بتتحفظ تلقائيًا
             </span>
           </div>
+          <div class="sc-progress" data-sc-progress>
+            <span>اتعدّ <b>{{ num(rows.length - summary.untouchedRows) }}</b> من <b>{{ num(rows.length) }}</b> صنف</span>
+            <span class="sc-progress-bar"><span :style="{ width: `${rows.length === 0 ? 0 : Math.round(((rows.length - summary.untouchedRows) / rows.length) * 100)}%` }"></span></span>
+          </div>
           <label class="sc-toggle">
             <input v-model="shortagesFirst" type="checkbox" data-sc-shortages-first />
             النواقص أولًا
@@ -897,7 +922,15 @@ const startedLabel = computed(() =>
             data-sc-mark-all-matched
             @click="confirmMarkAll = true"
           >
-            <Icon name="check" /> اعتبر الباقي مطابق
+            <Icon name="check" /> سيب اللي ما اتعدّش زي ما هو
+          </button>
+          <button
+            type="button"
+            class="btn sm primary"
+            data-sc-toggle-review
+            @click="showReview = !showReview"
+          >
+            {{ showReview ? 'ارجع للعدّ' : 'خلصت العدّ — راجع الفرق' }}
           </button>
         </div>
 
@@ -909,11 +942,11 @@ const startedLabel = computed(() =>
           <span>
             هيتعلّم <b>{{ num(summary.missingUnits.length) }} جهاز IMEI ما اتمسحش</b>
             و<b>{{ num(summary.untouchedRows) }} صنف ما اتعدّش</b>
-            إنهم موجودين ومطابقين للسيستم، ومش هيتسجّل عليهم أي فرق. متأكد؟
+            إنهم يفضلوا زي ما هما في السيستم من غير أي تعديل — يعني إنت ما عدّتهمش، ومش هنسجّل عليهم فرق. متأكد؟
           </span>
           <span class="sp"></span>
           <button type="button" class="btn primary sm" data-sc-mark-all-yes @click="handleMatchAll">
-            أيوه، اعتبرهم مطابقين
+            أيوه، سيبهم زي ما هما
           </button>
           <button type="button" class="btn ghost sm" @click="confirmMarkAll = false">إلغاء</button>
         </div>
@@ -990,7 +1023,7 @@ const startedLabel = computed(() =>
               data-sc-tab="missing_imeis"
               @click="activeTab = 'missing_imeis'"
             >
-              IMEI ناقص ({{ num(summary.missingUnits.length) }})
+              لسه ما اتمسحش ({{ num(summary.missingUnits.length) }})
             </button>
             <button
               type="button"
@@ -1036,7 +1069,7 @@ const startedLabel = computed(() =>
           >
             <div class="sc-missing-info">
               <div class="sc-row-title">
-                <span class="tag err">IMEI ناقص</span>
+                <span class="tag err">لسه ما اتمسحش</span>
                 <b><bdi dir="rtl">{{ u.productName }}</bdi></b>
                 <span v-if="u.conditionGrade" class="tag info">فئة {{ u.conditionGrade }}</span>
                 <span v-if="u.batteryHealthPct" class="tag">بطارية {{ num(u.batteryHealthPct) }}%</span>
@@ -1062,6 +1095,9 @@ const startedLabel = computed(() =>
 
         <!-- Product Rows View -->
         <div v-else class="sc-list" data-sc-rows-list>
+          <div class="sc-row-head sc-table-head" aria-hidden="true">
+            <span>الصنف</span><span>العدد المسجل</span><span>اللي لقيته</span><span>الفرق</span>
+          </div>
           <div v-if="filteredRows.length === 0" class="sc-empty">
             مفيش أصناف مطابقة للفلتر الحالي.
           </div>
@@ -1089,27 +1125,13 @@ const startedLabel = computed(() =>
                   >
                     مطابق ✓
                   </span>
-                  <span
-                    v-else-if="row.countedQty < row.expectedQty"
-                    class="tag err"
-                    :data-sc-row-diff="row.productId"
-                  >
-                    عجز {{ num(row.expectedQty - row.countedQty) }}
-                  </span>
-                  <span
-                    v-else-if="row.countedQty > row.expectedQty"
-                    class="tag warn"
-                    :data-sc-row-diff="row.productId"
-                  >
-                    زيادة +{{ num(row.countedQty - row.expectedQty) }}
-                  </span>
                 </div>
                 <div class="sc-row-sub">
-                  <span>في السيستم أول الجرد: <b>{{ num(row.expectedQty) }}</b></span>
                   <span v-if="row.barcode" class="mono muted" dir="ltr">· {{ row.barcode }}</span>
                 </div>
               </div>
 
+              <b class="sc-cell-num">{{ num(row.expectedQty) }}</b>
               <div class="sc-qty-ctrl">
                 <button
                   type="button"
@@ -1141,11 +1163,17 @@ const startedLabel = computed(() =>
                   type="button"
                   class="btn sm"
                   :data-sc-row-match="row.productId"
-                  @click="handleQtyChange(row.productId, row.expectedQty)"
+                  @click="confirmMatchId === row.productId ? (handleQtyChange(row.productId, row.expectedQty), confirmMatchId = '') : confirmMatchId = row.productId"
                 >
-                  مطابق
+                  {{ confirmMatchId === row.productId ? 'متأكد؟ عدّيت فعلًا' : 'مطابق' }}
                 </button>
               </div>
+              <span class="sc-cell-diff">
+                <span v-if="!row.touched" class="muted">—</span>
+                <span v-else-if="row.countedQty === row.expectedQty" :class="showReview ? 'tag ok' : 'muted'">{{ showReview ? 'مطابق ✓' : '٠' }}</span>
+                <span v-else-if="row.countedQty < row.expectedQty" :class="showReview ? 'tag err' : 'muted'" :data-sc-row-diff="row.productId">{{ showReview ? `عجز ${num(row.expectedQty - row.countedQty)}` : `−${num(row.expectedQty - row.countedQty)}` }}</span>
+                <span v-else :class="showReview ? 'tag warn' : 'muted'" :data-sc-row-diff="row.productId">{{ showReview ? `زيادة +${num(row.countedQty - row.expectedQty)}` : `+${num(row.countedQty - row.expectedQty)}` }}</span>
+              </span>
             </div>
 
             <label
@@ -1177,7 +1205,7 @@ const startedLabel = computed(() =>
                 :data-sc-unit-chip="u.id"
                 @click="handleToggleUnit(u.id, !u.scanned)"
               >
-                <span class="chip-status">{{ u.scanned ? '✓ موجود' : '! ناقص' }}</span>
+                <span class="chip-status">{{ u.scanned ? '✓ موجود' : 'لسه ما اتمسحش' }}</span>
                 <span class="mono" dir="ltr">{{ u.imei }}</span>
                 <span v-if="u.conditionGrade" class="chip-grade">فئة {{ u.conditionGrade }}</span>
                 <span v-if="u.color" class="chip-color">{{ u.color }}</span>
@@ -1188,7 +1216,7 @@ const startedLabel = computed(() =>
       </div>
 
       <!-- Left Column: difference summary before the PIN + reason -->
-      <div class="sc-col">
+      <div v-if="showReview" class="sc-col">
         <div class="sc-kpi-grid">
           <div class="sc-kpi-card" data-sc-kpi-scanned-units>
             <span class="muted">أجهزة IMEI الممسوحة</span>
@@ -1199,7 +1227,7 @@ const startedLabel = computed(() =>
             :class="summary.missingUnits.length > 0 ? 'err' : 'ok'"
             data-sc-kpi-missing-units
           >
-            <span class="muted">الـ IMEI الناقص</span>
+            <span class="muted">أجهزة لسه ما اتمسحتش</span>
             <b>{{ num(summary.missingUnits.length) }} جهاز</b>
           </div>
           <div
@@ -1233,7 +1261,7 @@ const startedLabel = computed(() =>
         <!-- Difference summary before the owner PIN -->
         <div class="sc-summary-box" data-sc-difference-summary>
           <div class="sc-summary-head">
-            <b>ملخص الفروق قبل الاعتماد</b>
+            <b>مراجعة الفرق قبل أي تعديل</b>
             <span v-if="canSeeCost && summary.valueIncomplete" class="tag warn">فيه قيمة لسه مش معروفة</span>
           </div>
           <ul v-if="summary.conflictItems.length > 0" class="sc-diff-ul" data-sc-conflict-items>
@@ -1301,7 +1329,7 @@ const startedLabel = computed(() =>
               <span v-if="canSeeCost && u.unitCostMinor > 0" class="muted">· {{ money(u.unitCostMinor) }}</span>
             </li>
             <li v-if="summary.missingUnits.length > 6" class="muted">
-              و{{ num(summary.missingUnits.length - 6) }} جهاز تاني في تبويب «IMEI ناقص».
+              و{{ num(summary.missingUnits.length - 6) }} جهاز تاني في تبويب «لسه ما اتمسحش».
             </li>
           </ul>
           <small class="muted">
@@ -1311,7 +1339,7 @@ const startedLabel = computed(() =>
 
         <!-- Reconciliation Reason & Note -->
         <div class="sc-reason-box">
-          <label class="fl">سبب تسوية الجرد (إلزامي مع موافقة PIN المالك)</label>
+          <label class="fl">سبب الفرق (لازم، مع تأكيدك برقمك السري)</label>
           <p class="hint" data-sc-ledger-help>
             كل فرق يتسجل كحركة زيادة أو نقص مربوطة بجلسة الجرد
             <span class="mono" dir="ltr">{{ sessionId }}</span>،
@@ -1786,4 +1814,24 @@ const startedLabel = computed(() =>
   max-height: 150px;
   overflow-y: auto;
 }
+
+.sc-steps { display: flex; gap: 8px; list-style: none; margin: 0 0 14px; padding: 0; flex-wrap: wrap; }
+.sc-steps li { display: inline-flex; align-items: center; gap: 7px; padding: 7px 14px; border: 1px solid var(--border); border-radius: 999px; color: var(--text-2, var(--text)); font-weight: 600; }
+.sc-steps li b { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 50%; background: var(--surface); border: 1px solid var(--border); }
+.sc-steps li.on { background: var(--accent); border-color: var(--accent); color: var(--on-accent); }
+.sc-steps li.on b { background: transparent; border-color: currentColor; }
+.sc-progress { display: flex; align-items: center; gap: 10px; }
+.sc-progress-bar { width: 160px; height: 8px; border-radius: 999px; background: var(--border); overflow: hidden; }
+.sc-progress-bar > span { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+
+.sc-counting-only { grid-template-columns: 1fr !important; }
+
+.sc-row-head { display: grid; grid-template-columns: 1fr 110px 240px 120px; align-items: center; gap: 12px; }
+.sc-table-head { padding: 8px 12px; font-weight: 700; color: var(--text-2, var(--text)); border-bottom: 2px solid var(--border-strong, var(--border)); }
+.sc-cell-num { text-align: center; font-size: 1.05rem; }
+.sc-cell-diff { text-align: center; }
+.sc-qty-ctrl { justify-content: center; }
+
+.sc-scope-group { margin-bottom: 10px; }
+.sc-scope-group-title { margin: 0 0 6px; font-weight: 700; color: var(--text-2, var(--text)); }
 </style>

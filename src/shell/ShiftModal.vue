@@ -453,7 +453,7 @@ async function submitOperationalClose(): Promise<void> {
                 </td>
               </tr>
               <tr v-if="session.role === 'manager'" style="font-weight: 700">
-                <td>ربح تقديري غير مُراجَع</td>
+                <td>مكسب تقديري غير مُراجَع</td>
                 <td class="num" style="text-align: end" data-shift-net-profit>
                   {{ money(shiftState.openShift.totals.netProfitMinor) }}
                 </td>

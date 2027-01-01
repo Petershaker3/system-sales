@@ -1586,7 +1586,7 @@ interface DemoRepairPartIssue {
   productName: string;
   unitCostMinor: number;
   issuedAt: number;
-  disposition: 'sellable_return' | 'damaged' | 'consumed' | null;
+  disposition: 'sellable_return' | 'damaged' | 'consumed' | 'merchant_return' | null;
   evidence: string | null;
 }
 
@@ -7061,7 +7061,9 @@ const handlers: Record<string, (args: Args) => unknown> = {
   },
   repair_damaged_stock: () => {
     requireManager();
-    return demoRepairPartIssues.filter((issue) => issue.disposition === 'damaged').map((issue) => ({
+    return demoRepairPartIssues.filter((issue) => issue.disposition).map((issue) => ({
+      disposition: issue.disposition,
+      refundMinor: issue.disposition === 'merchant_return' ? (issue as { refundMinor?: number }).refundMinor ?? issue.unitCostMinor : null,
       dispositionId: issue.id,
       repairId: issue.repairId,
       ticketNo: demoRepairs.find((repair) => repair.id === issue.repairId)?.ticketNo ?? issue.repairId,
@@ -7115,19 +7117,23 @@ const handlers: Record<string, (args: Args) => unknown> = {
     const issue = demoRepairPartIssues.find((item) => item.id === issueId) ?? fail('REPAIR_NOT_FOUND');
     const repair = demoRepairs.find((item) => item.id === issue.repairId) ?? fail('REPAIR_NOT_FOUND');
     if (repair.status !== 'cancelled' || issue.disposition || !evidence ||
-        !['sellable_return', 'damaged', 'consumed'].includes(disposition ?? '')) {
+        !['sellable_return', 'damaged', 'consumed', 'merchant_return'].includes(disposition ?? '')) {
       fail('REPAIR_AMOUNT_INVALID');
     }
+    const refundMinor = typeof args?.['refundMinor'] === 'number' ? args['refundMinor'] : null;
+    if (disposition === 'merchant_return' && (refundMinor === null || refundMinor < 0 || refundMinor > issue.unitCostMinor)) fail('REPAIR_AMOUNT_INVALID');
     issue.disposition = disposition;
+    (issue as { refundMinor?: number | undefined }).refundMinor = refundMinor ?? undefined;
     issue.evidence = evidence.slice(0, 1000);
     const issues = demoRepairPartIssues.filter((item) => item.repairId === repair.id);
     if (issues.length > 0 && issues.every((item) => item.disposition)) {
-      repair.cancelledPartsStatus = issues.some((item) => item.disposition !== 'sellable_return')
+      repair.cancelledPartsStatus = issues.some((item) => item.disposition === 'damaged' || item.disposition === 'consumed' || (item.disposition === 'merchant_return' && ((item as { refundMinor?: number }).refundMinor ?? item.unitCostMinor) < item.unitCostMinor))
         ? 'used'
         : 'no_parts';
-      repair.partsCostMinor = issues
-        .filter((item) => item.disposition !== 'sellable_return')
-        .reduce((total, item) => total + item.unitCostMinor, 0);
+      repair.partsCostMinor = issues.reduce((total, item) => total +
+        (item.disposition === 'damaged' || item.disposition === 'consumed' ? item.unitCostMinor
+          : item.disposition === 'merchant_return' ? item.unitCostMinor - ((item as { refundMinor?: number }).refundMinor ?? item.unitCostMinor)
+          : 0), 0);
     }
     return issues;
   },

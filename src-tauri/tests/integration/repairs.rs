@@ -729,19 +729,19 @@ async fn cancelled_repair_parts_need_evidence_and_settle_stock_and_cost_once() {
     repair_service::cancel_repair(&pool, tokens.as_ref(), &ticket.id, None)
         .await.expect("cancel synthetic repair");
     assert!(repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &first.id,
-        repair_service::RepairPartDisposition::Damaged, "manager inspected damaged housing").await.is_err(),
+        repair_service::RepairPartDisposition::Damaged, "manager inspected damaged housing", None).await.is_err(),
         "the disposition requires fresh owner approval");
     owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_PART_DISPOSITION).with_target(&first.id)).await;
     repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &first.id,
-        repair_service::RepairPartDisposition::Damaged, "manager inspected damaged housing")
+        repair_service::RepairPartDisposition::Damaged, "manager inspected damaged housing", None)
         .await.expect("document damaged unit");
     owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_PART_DISPOSITION).with_target(&second.id)).await;
     repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &second.id,
-        repair_service::RepairPartDisposition::Consumed, "installed in the repair before cancellation")
+        repair_service::RepairPartDisposition::Consumed, "installed in the repair before cancellation", None)
         .await.expect("document consumed unit");
     owner_approves(&pool, tokens.as_ref(), ApprovalOperation::new(approval_kind::REPAIR_PART_DISPOSITION).with_target(&third.id)).await;
     repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &third.id,
-        repair_service::RepairPartDisposition::SellableReturn, "unopened, inspected and resealed")
+        repair_service::RepairPartDisposition::SellableReturn, "unopened, inspected and resealed", None)
         .await.expect("return intact unit");
 
     let on_hand: i64 = sqlx::query_scalar("SELECT quantity FROM stock_levels WHERE product_id=?1")
@@ -759,7 +759,7 @@ async fn cancelled_repair_parts_need_evidence_and_settle_stock_and_cost_once() {
     let integrity: String = sqlx::query_scalar("PRAGMA integrity_check").fetch_one(&pool).await.expect("integrity");
     assert_eq!(integrity, "ok");
     assert!(repair_service::record_repair_part_disposition(&pool, tokens.as_ref(), &first.id,
-        repair_service::RepairPartDisposition::Damaged, "duplicate").await.is_err());
+        repair_service::RepairPartDisposition::Damaged, "duplicate", None).await.is_err());
 }
 
 #[tokio::test]

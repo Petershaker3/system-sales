@@ -232,8 +232,8 @@ test('receipt is built from the server op, not the current form', () => {
   });
   const receipt = walletReceiptFromServerOp(serverOp, 'اتصالات كاش', 'محل النور');
   assert.equal(receipt?.number, '01001234567');
-  assert.match(receipt?.text ?? '', /سحب محفظة اتصالات كاش: 700 ج\.م/);
-  assert.match(receipt?.text ?? '', /العمولة: 7 ج\.م/);
+  assert.match(receipt?.text ?? '', /سحب محفظة اتصالات كاش: ج\.م 700/);
+  assert.match(receipt?.text ?? '', /العمولة: ج\.م 7/);
   assert.equal(
     walletReceiptFromServerOp(fakeOp({ customerNumber: null }), 'فودافون كاش', 'محل'),
     null

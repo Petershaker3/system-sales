@@ -60,6 +60,11 @@ export interface DailyWhatsAppSummaryInput {
   readonly hardwareRevenueMinor: number;
   readonly softwareRevenueMinor: number;
   readonly walletFeesMinor: number;
+  readonly hardwareProfitMinor?: number | null;
+  readonly softwareProfitMinor?: number | null;
+  readonly totalProfitMinor?: number | null;
+  readonly expensesMinor?: number | null;
+  readonly netProfitMinor?: number | null;
   readonly expectedDrawerCashMinor: number | null;
   readonly alerts: SmartAlertsBundle;
 }
@@ -319,10 +324,15 @@ export function formatDailyWhatsAppSummary(
     `📊 *ملخص يوم ${dateStr} — ${titleShop}*`,
     'تنبيه: الأرقام والتكاليف تقديرية غير مُطابَقة أو معتمدة مالياً.',
     `• المبيعات: ${money(input.salesMinor)} (${num(input.invoicesCount)} فاتورة)`,
-    `• ربح البضاعة التقديري غير المُطابَق: ${money(input.goodsProfitMinor)}`,
+    `• مكسب البضاعة التقديري غير المُطابَق: ${money(input.goodsProfitMinor)}`,
     `• فلوس الصيانة لوحدها: ${money(input.hardwareRevenueMinor)}`,
     `• فلوس السوفت وير لوحدها: ${money(input.softwareRevenueMinor)}`,
     `• عمولات المحافظ والخدمات: ${money(input.walletFeesMinor)}`,
+    ...(input.hardwareProfitMinor == null ? [] : [`• مكسب الصيانة: ${money(input.hardwareProfitMinor)}`]),
+    ...(input.softwareProfitMinor == null ? [] : [`• مكسب السوفت وير: ${money(input.softwareProfitMinor)}`]),
+    ...(input.totalProfitMinor == null ? [] : [`• المكسب الكلي: ${money(input.totalProfitMinor)}`]),
+    ...(input.expensesMinor == null ? [] : [`• المصاريف الكلية: ${money(input.expensesMinor)}`]),
+    ...(input.netProfitMinor == null ? [] : [`• صافي المكسب: ${money(input.netProfitMinor)}`]),
     '• رصيد الدرج غير متاح لحين مطابقة مصادر النقدية',
   ];
 

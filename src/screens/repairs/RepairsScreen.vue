@@ -40,6 +40,8 @@ import WalletNumberChips from '../pos/WalletNumberChips.vue';
 import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 import { copyWhatsAppMessage, openWhatsAppChat } from '../../ui/whatsapp';
 import Icon from '../../ui/Icon.vue';
+import PeriodBar from '../../components/PeriodBar.vue';
+import { periodBounds, type PeriodSelection } from '../../ui/period';
 import CameraScanButton from '../../ui/CameraScanButton.vue';
 import type { ScanReading } from '../../ui/scan';
 import Modal from '../../ui/Modal.vue';
@@ -54,12 +56,9 @@ import {
   REPAIR_KANBAN_STATUSES,
   REPAIR_PAY_METHODS,
   REPAIR_WARRANTY_OPTIONS,
-  repairPeriodRange,
-  repairNamedDayRange,
   replaceRepairTicket,
   serviceKindLabel,
   SOFTWARE_QUICK_ISSUES,
-  type RepairPeriodId,
 } from './repairs';
 import { partsCostForSubmission } from './cost-submission';
 
@@ -95,20 +94,15 @@ const shopName = ref('محل النور للموبايلات');
  * وإنت فاتح الشاشة الصبح. «النهارده» موجود كزرار جنبه لو المالك عايز يقفل يومه.
  * ما تحوّلهاش لـ«النهارده» عشان «تبقى زي الباقي»: ده غلط مقصود، مش سهو.
  */
-const period = ref<RepairPeriodId>('all');
-const selectedRepairDay = ref('');
+const period = ref<PeriodSelection>({ kind: 'all' });
 function selectedRepairRange() {
-  if (selectedRepairDay.value) {
-    const parts = selectedRepairDay.value.split('-').map(Number);
-    const [year, month, day] = parts;
-    if (year && month && day) return repairNamedDayRange(new Date(year, month - 1, day));
-  }
-  return repairPeriodRange(period.value);
+  const b = periodBounds(period.value);
+  return { fromTs: b.fromMs, toTs: b.toMs };
 }
 const kindFilter = ref<'all' | RepairServiceKind>('all');
 const techFilter = ref<string>('all');
 const searchQuery = ref('');
-const moneyOpen = ref(false);
+const partsRegisterOpen = ref(false);
 
 const tickets = ref<readonly RepairTicket[]>([]);
 const emptyBucket = (kind: string): RepairKindFinancialBucket => ({
@@ -160,6 +154,8 @@ const intakeIssueChips = ref<string[]>([]);
 const intakeIssueNote = ref('');
 const savedIssuePresets = ref<Record<RepairServiceKind, string[]>>({ hardware: [], software: [] });
 const savedIssueDraft = ref('');
+const intakeIssuePick = ref('');
+function pickIntakeIssue(): void { if (intakeIssuePick.value && intakeIssuePick.value !== '__new__') intakeIssueChips.value = [intakeIssuePick.value]; }
 const intakeAccessories = ref<string[]>([]);
 const intakeDue = ref<'today' | 'tomorrow' | 'custom'>('today');
 const intakeCustomDueDate = ref('');
@@ -293,6 +289,7 @@ const repairPartProductOptions = ref<RepairPartProduct[]>([]);
 const repairPartProductQuery = ref('');
 const selectedRepairPartProduct = ref<RepairPartProduct | null>(null);
 const repairPartEvidence = ref('');
+const merchantRefundEgp = ref<Record<string, string>>({});
 const repairPartSubmitting = ref(false);
 const legacyPartsUsedConfirmed = ref(false);
 const historicalPartsCostInput = ref('');
@@ -515,8 +512,7 @@ function localDateInput(timestamp: number): string {
 }
 
 async function reviewDamagedStockRepair(entry: RepairDamagedStockEntry): Promise<void> {
-  selectedRepairDay.value = '';
-  period.value = 'all';
+  period.value = { kind: 'all' };
   kindFilter.value = 'all';
   techFilter.value = 'all';
   searchQuery.value = '';
@@ -632,8 +628,7 @@ function applyIntakeLocally(ticket: RepairTicket): void {
   }
 }
 
-async function selectPeriod(next: RepairPeriodId): Promise<void> {
-  selectedRepairDay.value = '';
+async function selectPeriod(next: PeriodSelection): Promise<void> {
   period.value = next;
   await loadOverview();
 }
@@ -799,14 +794,14 @@ async function submitIntake(): Promise<void> {
       partSupplier: intakeKind.value === 'hardware' && intakeDeliverNow.value
         ? (intakePartSupplier.value.trim() || null)
         : null,
-      brandId: intakeBrandId.value || null,
+      brandId: intakeBrandId.value && intakeBrandId.value !== '__new__' ? intakeBrandId.value : null,
       modelName,
       deviceCondition: intakeCondition.value.trim() || null,
       dueAt,
       expectedPart: intakeKind.value === 'hardware' && !intakeDeliverNow.value && intakePartName.value.trim() ? {
         partName: intakePartName.value.trim(),
         priceMinor: canSeeCost.value ? Math.max(0, partsMinor) : 0,
-        supplierId: intakeSupplierId.value || null,
+        supplierId: intakeSupplierId.value && intakeSupplierId.value !== '__new__' ? intakeSupplierId.value : null,
         supplierName: intakePartSupplier.value.trim() || null,
       } : null,
       depositMinor,
@@ -1116,6 +1111,8 @@ function repairPartDispositionLabel(disposition: RepairPartDisposition): string 
       return 'تالفة، سُجلت خسارتها';
     case 'consumed':
       return 'مستهلكة أو مركبة';
+    case 'merchant_return':
+      return 'رجعت للتاجر، وفلوسها رجعت';
   }
 }
 
@@ -1135,7 +1132,7 @@ async function saveRepairPartDisposition(
   detailError.value = '';
   try {
     const outcome = await withOwnerApproval(
-      () => recordRepairPartDisposition(issue.id, disposition, evidence),
+      () => recordRepairPartDisposition(issue.id, disposition, evidence, disposition === 'merchant_return' ? Math.min(issue.unitCostMinor, Math.max(0, merchantRefundEgp.value[issue.id]?.trim() ? toMinorFromEgpInput(merchantRefundEgp.value[issue.id]!) : issue.unitCostMinor)) : null),
       `توثيق مصير قطعة ${issue.productName}`,
       { kind: 'repair_part_disposition', target: issue.id }
     );
@@ -1419,7 +1416,7 @@ onMounted(async () => {
 
 <template>
   <div class="page" data-repairs-screen>
-    <div class="page-h">
+    <div class="page-h repairs-head">
       <div>
         <h2>الصيانة والسوفت وير</h2>
         <p class="sub">
@@ -1428,50 +1425,8 @@ onMounted(async () => {
           حساب الصيانة مفصول بالكامل عن حساب السوفت وير
         </p>
       </div>
-      <div class="row" style="gap: 8px; flex-wrap: wrap">
-        <label class="field"><span class="lbl">اختيار يوم</span><input v-model="selectedRepairDay" type="date" class="input" @change="loadOverview" /></label>
-        <div class="seg" role="tablist" aria-label="فترة الحساب">
-          <button
-            type="button"
-            :class="{ active: !selectedRepairDay && period === 'today' }"
-            data-repairs-period="today"
-            @click="selectPeriod('today')"
-          >
-            النهارده
-          </button>
-          <button
-            type="button"
-            :class="{ active: !selectedRepairDay && period === 'yesterday' }"
-            data-repairs-period="yesterday"
-            @click="selectPeriod('yesterday')"
-          >
-            امبارح
-          </button>
-          <button
-            type="button"
-            :class="{ active: !selectedRepairDay && period === 'week' }"
-            data-repairs-period="week"
-            @click="selectPeriod('week')"
-          >
-            آخر 7 أيام
-          </button>
-          <button
-            type="button"
-            :class="{ active: !selectedRepairDay && period === 'month' }"
-            data-repairs-period="month"
-            @click="selectPeriod('month')"
-          >
-            الشهر ده
-          </button>
-          <button
-            type="button"
-            :class="{ active: !selectedRepairDay && period === 'all' }"
-            data-repairs-period="all"
-            @click="selectPeriod('all')"
-          >
-            الكل
-          </button>
-        </div>
+      <div class="row repairs-top-row">
+        <PeriodBar :selection="period" allow-all data-prefix="repairs" @select="selectPeriod" />
 
         <button
           type="button"
@@ -1535,7 +1490,7 @@ onMounted(async () => {
           v-model="searchQuery"
           type="search"
           class="input"
-          style="max-width: 300px"
+          style="flex: 1; min-width: 260px"
           placeholder="ابحث برقم التذكرة أو التليفون أو العميل أو الموديل أو العطل..."
           data-repairs-search
         />
@@ -1547,7 +1502,7 @@ onMounted(async () => {
             data-repairs-kind="all"
             @click="kindFilter = 'all'"
           >
-            الكل ({{ tickets.filter((t) => t.status !== 'cancelled').length }})
+            كل الصيانة ({{ tickets.filter((t) => t.status !== 'cancelled').length }})
           </button>
           <button
             type="button"
@@ -1571,36 +1526,16 @@ onMounted(async () => {
           </button>
         </div>
 
-        <div v-if="knownTechNames.length > 0" class="chips" style="align-items: center">
-          <span class="muted small">الفني:</span>
-          <button
-            type="button"
-            class="chip"
-            :class="{ active: techFilter === 'all' }"
-            data-repairs-tech-filter="all"
-            @click="techFilter = 'all'"
-          >
-            الكل
-          </button>
-          <button
-            v-for="tech in knownTechNames"
-            :key="tech"
-            type="button"
-            class="chip"
-            :class="{ active: techFilter === tech }"
-            :data-repairs-tech-filter="tech"
-            @click="techFilter = tech"
-          >
-            <bdi dir="auto">{{ tech }}</bdi>
-          </button>
-        </div>
+        <select v-if="knownTechNames.length > 0" v-model="techFilter" class="sv-sel" aria-label="الفني" data-repairs-tech-filter>
+          <option value="all">كل الفنيين</option>
+          <option v-for="tech in knownTechNames" :key="tech" :value="tech">{{ tech }}</option>
+        </select>
+        <button v-if="props.session.role === 'manager'" type="button" class="btn" data-repairs-parts-register @click="partsRegisterOpen = true">
+          سجل القطع التالفة والسليمة<span v-if="damagedStockEntries.length"> ({{ damagedStockEntries.length }})</span>
+        </button>
       </div>
     </div>
-    <div class="card row" style="justify-content: space-between; gap: 10px; flex-wrap: wrap" data-repairs-money-strip>
-      <span class="small">محصّل الصيانة <b class="num">{{ egp(hardwareBucket.totalRevenueMinor) }}</b> · السوفت <b class="num">{{ egp(softwareBucket.totalRevenueMinor) }}</b></span>
-      <button type="button" class="btn sm ghost" :aria-expanded="moneyOpen" @click="moneyOpen = !moneyOpen">{{ moneyOpen ? 'طي تفاصيل الفلوس' : 'تفاصيل الفلوس والفنيين' }}</button>
-    </div>
-    <div v-show="moneyOpen" class="repairs-money-grid">
+    <div class="repairs-money-grid">
       <!-- 1. حساب الصيانة (هاردوير) لوحده -->
       <section class="card repair-bucket-card hw" data-repairs-hw-card>
         <div class="rb-head">
@@ -1631,9 +1566,9 @@ onMounted(async () => {
             <span class="sub muted small">{{ hardwareBucket.openCount }} جهاز مفتوح</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
-            <span class="lbl">{{ hardwareBucket.netProfitMinor != null ? 'صافي فلوس الصيانة' : hardwareBucket.recordedProfitMinor != null ? 'الربح المسجل (مؤقت)' : 'الربح غير متاح' }}</span>
+            <span class="lbl">{{ hardwareBucket.netProfitMinor != null ? 'صافي فلوس الصيانة' : hardwareBucket.recordedProfitMinor != null ? 'المكسب المسجل (مؤقت)' : 'المكسب غير متاح' }}</span>
             <strong class="val num ok-txt" data-hw-profit>{{ hardwareBucket.netProfitMinor !== null ? egp(hardwareBucket.netProfitMinor) : hardwareBucket.recordedProfitMinor != null ? egp(hardwareBucket.recordedProfitMinor) : 'البيانات غير متاحة' }}</strong>
-            <span class="sub muted small">{{ hardwareBucket.netProfitMinor != null ? 'بعد خصم قطع الغيار' : hardwareBucket.recordedProfitMinor != null ? 'حسب الحركات المسجلة فقط؛ يحتاج مراجعة قبل الاعتماد' : 'بيانات الربح المسجل غير متاحة' }}</span>
+            <span class="sub muted small">{{ hardwareBucket.netProfitMinor != null ? 'بعد خصم قطع الغيار' : hardwareBucket.recordedProfitMinor != null ? 'حسب الحركات المسجلة فقط؛ يحتاج مراجعة قبل الاعتماد' : 'بيانات المكسب المسجل غير متاحة' }}</span>
           </div>
         </div>
       </section>
@@ -1667,9 +1602,9 @@ onMounted(async () => {
             <span class="sub muted small">{{ softwareBucket.openCount }} مفتوح حالياً</span>
           </div>
           <div v-if="canSeeCost" class="rb-metric highlight">
-            <span class="lbl">{{ softwareBucket.netProfitMinor != null ? 'صافي فلوس السوفت وير' : softwareBucket.recordedProfitMinor != null ? 'الربح المسجل (مؤقت)' : 'الربح غير متاح' }}</span>
+            <span class="lbl">{{ softwareBucket.netProfitMinor != null ? 'صافي فلوس السوفت وير' : softwareBucket.recordedProfitMinor != null ? 'المكسب المسجل (مؤقت)' : 'المكسب غير متاح' }}</span>
             <strong class="val num ok-txt" data-sw-profit>{{ softwareBucket.netProfitMinor !== null ? egp(softwareBucket.netProfitMinor) : softwareBucket.recordedProfitMinor != null ? egp(softwareBucket.recordedProfitMinor) : 'البيانات غير متاحة' }}</strong>
-            <span class="sub muted small">{{ softwareBucket.netProfitMinor != null ? 'ربح السوفت وير المستقل' : softwareBucket.recordedProfitMinor != null ? 'حسب الحركات المسجلة فقط؛ يحتاج مراجعة قبل الاعتماد' : 'بيانات الربح المسجل غير متاحة' }}</span>
+            <span class="sub muted small">{{ softwareBucket.netProfitMinor != null ? 'مكسب السوفت وير المستقل' : softwareBucket.recordedProfitMinor != null ? 'حسب الحركات المسجلة فقط؛ يحتاج مراجعة قبل الاعتماد' : 'بيانات المكسب المسجل غير متاحة' }}</span>
           </div>
         </div>
       </section>
@@ -1721,22 +1656,25 @@ onMounted(async () => {
     </div>
 
     <!-- شريط الفلترة والبحث -->
-    <section v-if="props.session.role === 'manager'" class="card" data-repair-damaged-stock-register>
-      <h3 class="lbl">سجل القطع التالفة</h3>
-      <p class="sub muted small">القطع هنا مستبعدة من الكمية المتاحة للبيع، وكل سطر مرتبط بتذكرة وسبب موثق.</p>
+    <Modal v-if="partsRegisterOpen" title="سجل القطع التالفة والسليمة" size="wide" @close="partsRegisterOpen = false">
+      <div data-repair-damaged-stock-register>
+      <p class="sub muted small">السليمة رجعت للمخزن وتقدر تختارها في تذكرة صيانة، والتالفة مستبعدة من البيع ومسجلة خسارة، واللي رجعت للتاجر فلوسها رجعت وتكلفتها مش خسارة.</p>
       <div v-if="damagedStockEntries.length" class="list">
         <div v-for="entry in damagedStockEntries" :key="entry.dispositionId" class="list-item" data-damaged-stock-entry>
           <div class="row" style="justify-content: space-between; gap: 8px; flex-wrap: wrap">
             <strong>{{ entry.productName }} · {{ entry.quantity }}</strong>
-            <span v-if="canSeeCost">قيمة الخسارة: {{ egp(entry.unitCostMinor * entry.quantity) }}</span>
+            <span class="badge">{{ repairPartDispositionLabel(entry.disposition) }}</span>
+            <span v-if="canSeeCost && entry.disposition === 'damaged'">قيمة الخسارة: {{ egp(entry.unitCostMinor * entry.quantity) }}</span>
+            <span v-if="canSeeCost && entry.disposition === 'merchant_return'">رجع من التاجر: {{ egp((entry.refundMinor ?? entry.unitCostMinor) * entry.quantity) }}<template v-if="(entry.refundMinor ?? entry.unitCostMinor) < entry.unitCostMinor"> · الفرق خسارة: {{ egp((entry.unitCostMinor - (entry.refundMinor ?? entry.unitCostMinor)) * entry.quantity) }}</template></span>
             <span>تذكرة {{ entry.ticketNo }} · {{ localDateInput(entry.recordedAt) }}</span>
-            <button type="button" class="btn sm" @click="reviewDamagedStockRepair(entry)">مراجعة التذكرة</button>
+            <button type="button" class="btn sm" @click="partsRegisterOpen = false; reviewDamagedStockRepair(entry)">مراجعة التذكرة</button>
           </div>
           <p class="sub small">إثبات المدير: {{ entry.evidence }}</p>
         </div>
       </div>
-      <p v-else class="sub muted small">لا توجد قطع تالفة مسجلة.</p>
-    </section>
+      <p v-else class="sub muted small">لا توجد قطع مرتجعة مسجلة.</p>
+      </div>
+    </Modal>
 
 
     <!-- لوحة الكانبان ذات الـ 5 مراحل -->
@@ -2004,7 +1942,7 @@ onMounted(async () => {
       </div>
 
       <!-- الأساسيات: السعر والعربون فوق خالص -->
-      <div class="form-grid" :class="{ 'cols-3': !intakeDeliverNow, 'basics-single': intakeDeliverNow }" data-intake-basics>
+      <div class="form-grid" :class="{ 'cols-3': !intakeDeliverNow }" data-intake-basics>
         <label class="field">
           <span class="lbl">{{ intakeDeliverNow ? 'السعر النهائي' : 'سعر البيع المتفق عليه' }} ({{ moneyUnitWord() }})</span>
           <input v-model="intakePriceEgp" type="number" min="0" class="input" placeholder="0" data-intake-price data-autofocus />
@@ -2017,6 +1955,12 @@ onMounted(async () => {
           <span class="lbl">الباقي على العميل</span>
           <strong class="readout num" data-intake-remaining>{{ egp(intakeRemainingMinor) }}</strong>
         </div>
+        <label class="field">
+          <span class="lbl">طريقة الدفع</span>
+          <select v-model="intakePayMethod" class="input" data-intake-pay-method>
+            <option v-for="m in REPAIR_PAY_METHODS" :key="m.id" :value="m.id">{{ m.label }}</option>
+          </select>
+        </label>
       </div>
       <label v-if="!intakeDeliverNow && toMinorFromEgpInput(intakeDepositEgp) > toMinorFromEgpInput(intakePriceEgp)" class="row" style="gap: 8px; margin-top: 8px">
         <input v-model="intakeDepositOverConfirm" type="checkbox" data-intake-deposit-over />
@@ -2026,13 +1970,7 @@ onMounted(async () => {
         <input v-model="intakeFreeConfirm" type="checkbox" data-intake-free />
         <span class="small">خدمة مجانية فعلًا (سعر صفر)</span>
       </label>
-      <div v-if="intakeDeliverNow || toMinorFromEgpInput(intakeDepositEgp) > 0" class="form-grid" style="margin-top: 10px">
-        <label class="field">
-          <span class="lbl">طريقة الدفع</span>
-          <select v-model="intakePayMethod" class="input" data-intake-pay-method>
-            <option v-for="m in REPAIR_PAY_METHODS" :key="m.id" :value="m.id">{{ m.label }}</option>
-          </select>
-        </label>
+      <div v-if="intakeDeliverNow || toMinorFromEgpInput(intakeDepositEgp) > 0" style="margin-top: 10px">
         <WalletNumberChips :method="intakePayMethod" v-model="intakePayWalletId" data-intake-pay-wallet />
       </div>
 
@@ -2052,8 +1990,11 @@ onMounted(async () => {
             <select v-model="intakeBrandId" class="input" data-intake-brand>
               <option value="">من غير شركة</option>
               <option v-for="b in brands.filter((x) => !x.hidden)" :key="b.id" :value="b.id">{{ b.name }}</option>
+              <option value="__new__">+ ضيف شركة جديدة</option>
             </select>
-            <input v-model="newBrandName" class="input" placeholder="+ شركة جديدة" data-intake-new-brand @keydown.enter.prevent="addBrand" />
+          </span>
+          <span v-if="intakeBrandId === '__new__'" class="row" style="gap: 6px; margin-top: 6px">
+            <input v-model="newBrandName" class="input" placeholder="اسم الشركة الجديدة" data-intake-new-brand @keydown.enter.prevent="addBrand" />
             <button type="button" class="btn sm" @click="addBrand">ضيف</button>
           </span>
         </label>
@@ -2068,17 +2009,24 @@ onMounted(async () => {
         </label>
       </div>
 
-      <div class="field" style="margin-top: 12px">
-        <span class="lbl">{{ intakeKind === 'software' ? 'عملية السوفت وير (اختار بلمسة)' : 'العيب (اختار بلمسة)' }}</span>
-        <div class="chips issue-choices">
-          <button v-for="iss in quickIssueChipsForIntake" :key="iss" type="button" class="chip" :class="{ active: intakeIssueChips.includes(iss) }" :data-intake-issue-chip="iss" @click="toggleIssueChip(iss)">{{ iss }}</button>
-        </div>
-        <div class="row preset-row" style="gap: 8px; margin-top: 8px; flex-wrap: wrap">
-          <input v-model="savedIssueDraft" type="text" class="input" maxlength="80" placeholder="+ عيب جديد يتحفظ" data-saved-issue-draft @keydown.enter.prevent="saveIssuePreset" />
-          <button type="button" class="btn sm" data-save-issue-preset @click="saveIssuePreset">حفظ العيب</button>
-          <button v-for="iss in quickIssueChipsForIntake.filter((x) => !(intakeKind === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES).includes(x))" :key="'del-'+iss" type="button" class="btn sm ghost" :data-remove-issue-preset="iss" @click="removeIssuePreset(iss)">حذف «{{ iss }}»</button>
-          <input v-model="intakeIssueNote" type="text" class="input issue-note" placeholder="وصف إضافي للعيب..." data-intake-issue />
-        </div>
+      <div class="form-grid" style="margin-top: 12px">
+        <label class="field">
+          <span class="lbl">{{ intakeKind === 'software' ? 'المشكلة / العملية' : 'المشكلة / العيب' }}</span>
+          <select v-model="intakeIssuePick" class="input" data-intake-issue-select @change="pickIntakeIssue">
+            <option value="">اختار من القائمة</option>
+            <option v-for="iss in quickIssueChipsForIntake" :key="iss" :value="iss">{{ iss }}</option>
+            <option value="__new__">+ ضيف مشكلة جديدة</option>
+          </select>
+          <button v-if="intakeIssuePick && intakeIssuePick !== '__new__' && !(intakeKind === 'software' ? SOFTWARE_QUICK_ISSUES : HARDWARE_QUICK_ISSUES).includes(intakeIssuePick)" type="button" class="btn sm ghost" style="margin-top: 6px" :data-remove-issue-preset="intakeIssuePick" @click="removeIssuePreset(intakeIssuePick)">حذف «{{ intakeIssuePick }}» من القائمة</button>
+          <span v-if="intakeIssuePick === '__new__'" class="row" style="gap: 6px; margin-top: 6px">
+            <input v-model="savedIssueDraft" type="text" class="input" maxlength="80" placeholder="اسم المشكلة الجديدة" data-saved-issue-draft @keydown.enter.prevent="saveIssuePreset" />
+            <button type="button" class="btn sm" data-save-issue-preset @click="saveIssuePreset">ضيف</button>
+          </span>
+        </label>
+        <label class="field">
+          <span class="lbl">بيان إضافي</span>
+          <input v-model="intakeIssueNote" type="text" class="input" placeholder="وصف إضافي للعيب..." data-intake-issue />
+        </label>
       </div>
 
       <div class="field" style="margin-top: 12px">
@@ -2113,7 +2061,7 @@ onMounted(async () => {
         <label v-if="canSeeCost" class="field">
           <span class="lbl">{{ intakeKind === 'software' ? 'تكلفة كريدت/شير' : 'سعر القطعة' }} ({{ moneyUnitWord() }})</span>
           <input v-model="intakePartsCostEgp" type="number" min="0" class="input" placeholder="0" data-intake-parts-cost />
-          <span class="hint">{{ intakeKind === 'software' ? 'اللي اتصرف كريدت/شير على العملية — بيتحسب من الربح عند التسليم.' : 'متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.' }}</span>
+          <span class="hint">{{ intakeKind === 'software' ? 'اللي اتصرف كريدت/شير على العملية — بيتحسب من المكسب عند التسليم.' : 'متوقعة بس — مش مصروف غير لما تتأكد إنها اتركبت.' }}</span>
         </label>
         <label v-if="intakeKind === 'hardware'" class="field">
           <span class="lbl">المورد</span>
@@ -2121,8 +2069,11 @@ onMounted(async () => {
             <select v-model="intakeSupplierId" class="input" data-intake-supplier @change="intakePartSupplier = suppliers.find((x) => x.id === intakeSupplierId)?.name ?? ''">
               <option value="">من غير مورد</option>
               <option v-for="sup in suppliers" :key="sup.id" :value="sup.id">{{ sup.name }}</option>
+              <option value="__new__">+ ضيف مورد جديد</option>
             </select>
-            <input v-model="newSupplierName" class="input" placeholder="+ مورد" data-intake-new-supplier @keydown.enter.prevent="addSupplier" />
+          </span>
+          <span v-if="intakeSupplierId === '__new__'" class="row" style="gap: 6px; margin-top: 6px">
+            <input v-model="newSupplierName" class="input" placeholder="اسم المورد الجديد" data-intake-new-supplier @keydown.enter.prevent="addSupplier" />
             <button type="button" class="btn sm" @click="addSupplier">ضيف</button>
           </span>
         </label>
@@ -2249,7 +2200,7 @@ onMounted(async () => {
             style="justify-content: space-between; margin-top: 6px"
           >
             <span class="muted">
-              صافي ربح
+              صافي مكسب
               {{ deliverTarget.serviceKind === 'software' ? 'السوفت وير' : 'الصيانة' }}:
             </span>
             <b class="num ok-txt" data-deliver-net-profit>{{ egp(deliverNetProfitMinor) }}</b>
@@ -2520,7 +2471,7 @@ onMounted(async () => {
               :disabled="detailPartIssues.length > 0"
               data-detail-parts-cost
             />
-            <span v-if="detailTarget.status !== 'delivered'" class="hint">لا تدخل صافي الربح الفعلي إلا بعد التسليم.</span>
+            <span v-if="detailTarget.status !== 'delivered'" class="hint">لا تدخل صافي المكسب الفعلي إلا بعد التسليم.</span>
           </label>
 
           <label class="field">
@@ -2702,6 +2653,8 @@ onMounted(async () => {
               <button type="button" class="btn sm" :disabled="repairPartSubmitting || !repairPartEvidence.trim()" @click="saveRepairPartDisposition(issue, 'sellable_return')">سليمة، إرجاع للمخزون</button>
               <button type="button" class="btn sm" :disabled="repairPartSubmitting || !repairPartEvidence.trim()" @click="saveRepairPartDisposition(issue, 'damaged')">تالفة، تسجيل خسارة</button>
               <button type="button" class="btn sm" :disabled="repairPartSubmitting || !repairPartEvidence.trim()" @click="saveRepairPartDisposition(issue, 'consumed')">مستهلكة أو مركبة</button>
+              <input v-model="merchantRefundEgp[issue.id]" type="text" inputmode="decimal" class="input" style="width: 170px" :placeholder="`رجع من التاجر: ${moneyInputValue(issue.unitCostMinor)}`" aria-label="المبلغ اللي رجع من التاجر" data-merchant-refund />
+              <button type="button" class="btn sm" :disabled="repairPartSubmitting || !repairPartEvidence.trim()" @click="saveRepairPartDisposition(issue, 'merchant_return')">رجعت للتاجر، وفلوسها رجعت</button>
             </div>
           </div>
         </section>

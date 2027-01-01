@@ -1,8 +1,8 @@
-// ملخص الأرباح العام اللي بيظهر أول شاشة التقارير (طلب المالك): مبيعات
-// الفترة، عدد الفواتير، الربح، وصافي الربح — قبل أي قسم تفصيلي طويل.
+// ملخص المكاسب العام اللي بيظهر أول شاشة التقارير (طلب المالك): مبيعات
+// الفترة، عدد الفواتير، المكسب الكلي، المصاريف الكلية، وصافي المكسب — قبل أي قسم تفصيلي طويل.
 //
 // القيم بتيجي من نفس الـ computed اللي الكروت التفصيلية تحت بتقرأها، فالملخص
-// مش مصدر أرقام تاني. الربح والصافي بييجوا حسب المسجل طول ما البيانات
+// مش مصدر أرقام تاني. المكسب والصافي بييجوا حسب المسجل طول ما البيانات
 // اتحمّلت. القيمة اللي مصدرها ما وصلش بتفضل `null` وتتعرض «مصدر ناقص»
 // — ممنوع تتحول لصفر، لأن الصفر رقم والمفقود مش رقم.
 
@@ -11,14 +11,16 @@ export interface ReportsSummaryInput {
   readonly salesMinor: number | null;
   /** عدد فواتير الفترة، أو null لو مصدرها مش جاهز. */
   readonly invoices: number | null;
-  /** ربح البضاعة حسب المسجل بالقرش، أو null لو مصدره ما وصلش. */
-  readonly profitMinor: number | null;
-  /** صافي الربح بعد المصاريف بالقرش، أو null لو مصدر من مصادره ما وصلش. */
+  /** المكسب الكلي لكل الأقسام بالقرش، أو null لو مصدره ما وصلش. */
+  readonly totalProfitMinor: number | null;
+  /** كل المصاريف المسجلة بالقرش، أو null لو مصدرها ما وصلش. */
+  readonly expensesMinor: number | null;
+  /** صافي المكسب بعد المصاريف بالقرش، أو null لو مصدر من مصادره ما وصلش. */
   readonly netProfitMinor: number | null;
 }
 
 export interface ReportsSummaryItem {
-  readonly key: 'sales' | 'invoices' | 'profit' | 'net-profit';
+  readonly key: 'sales' | 'invoices' | 'total-profit' | 'expenses' | 'net-profit';
   readonly label: string;
   /** القيمة كما هي؛ null يعني مصدرها ما وصلش ولا تُعرض صفرًا. */
   readonly value: number | null;
@@ -37,7 +39,8 @@ export function reportsSummaryItems(
       kind: 'money',
     },
     { key: 'invoices', label: 'عدد الفواتير', value: input.invoices, kind: 'count' },
-    { key: 'profit', label: 'الربح', value: input.profitMinor, kind: 'money' },
-    { key: 'net-profit', label: 'صافي الربح', value: input.netProfitMinor, kind: 'money' },
+    { key: 'total-profit', label: 'المكسب الكلي', value: input.totalProfitMinor, kind: 'money' },
+    { key: 'expenses', label: 'المصاريف الكلية', value: input.expensesMinor, kind: 'money' },
+    { key: 'net-profit', label: 'صافي المكسب', value: input.netProfitMinor, kind: 'money' },
   ];
 }

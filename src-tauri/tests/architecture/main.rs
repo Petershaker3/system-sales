@@ -3371,9 +3371,9 @@ fn used_phones_and_labels_slices_preserve_layer_and_schema_invariants() {
     }
 
     for marker in [
-        "الجرد بالمسح وكشف الـ IMEI الناقص",
-        "IMEI ناقص",
-        "اعتمد تسوية الجرد",
+        "هتعدّ إيه النهاردة؟",
+        "لسه ما اتمسحش",
+        "خلصت العدّ — راجع الفرق",
     ] {
         assert!(
             STOCK_COUNT_MODAL_VUE.contains(marker),
@@ -3387,7 +3387,7 @@ fn used_phones_and_labels_slices_preserve_layer_and_schema_invariants() {
     );
 
     for marker in [
-        "الشهر كله ومقارنته وتقييمه",
+        "الفترة المعروضة:",
         "التقييم",
         "فلوس الصيانة لوحدها",
         "فلوس السوفت وير لوحدها",
@@ -4189,8 +4189,8 @@ fn money_unit_is_a_persisted_setting_and_storage_stays_in_piastres() {
         "a stored amount seeding a money field must follow the chosen unit (`ADR-044`)"
     );
     assert!(
-        FORMAT_TS.contains("return `${num(minor)} قرش`;")
-            && FORMAT_TS.contains("return `${num(minor / 100)} ج.م`;"),
+        FORMAT_TS.contains("return `قرش ${num(minor)}`;")
+            && FORMAT_TS.contains("return `ج.م ${num(minor / 100)}`;"),
         "both units print from the same stored piastres (`ADR-010`, `ADR-044`)"
     );
     for required in ["data-money-unit=\"egp\"", "data-money-unit=\"piastre\"", "moneyUnitWord()"] {
@@ -4436,17 +4436,16 @@ fn reports_cover_every_section_and_rate_the_day_in_one_word() {
             "analytics.ts must contain `{required}`: the rating is a tested rule, not a screen's guess (`ADR-047`)"
         );
     }
-    // The default stays ADR-047: the day's net is the sections minus the day's
-    // expenses. The owner's own setting (`ui.expenses_deduct`) may move the
-    // expenses to the month instead, so the subtraction is what is asserted —
-    // not the shape of one line it used to live on.
+    // ADR-047 plus the owner's 2027-01-01 definition: daily net is always
+    // total section profit minus that day's recorded expenses, exactly like
+    // monthly net. A legacy setting must not change that meaning.
     assert!(
         ANALYTICS_TS.contains("grossMinor - input.expensesMinor"),
         "the day's net must be the sections minus the expenses (`ADR-047`)"
     );
     assert!(
-        ANALYTICS_TS.contains("expensesDeductMode === 'month'"),
-        "«تحتسب على الشهر» moves the deduction to the month, before it is subtracted (`ADR-047`)"
+        ANALYTICS_TS.contains("const netMinor = grossMinor - input.expensesMinor"),
+        "daily net must always deduct that day's recorded expenses (`ADR-047`)"
     );
     for required in [
         "data-reports-day-rating",

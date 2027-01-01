@@ -97,7 +97,7 @@ test('formatShiftWhatsAppReport includes drawer math, non-cash sales, and close 
   assert.match(report, /المتوقع في الدرج/);
   assert.match(report, /المعدود الفعلي/);
   assert.match(report, /غير مُراجَع/);
-  assert.match(report, /الربح غير متاح/);
+  assert.match(report, /المكسب غير متاح/);
   assert.match(report, /فودافون كاش/);
   assert.match(report, /إنستاباي/);
   assert.match(report, /اتصالات كاش/);

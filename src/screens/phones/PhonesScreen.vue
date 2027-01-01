@@ -20,7 +20,7 @@
 import { computed, onMounted, ref, watch } from 'vue';
 
 import { describeError } from '../../api/errors';
-import { listAllProductUnits, listReceipts, listStockTotals, type ProductUnit } from '../../api/inventory';
+import { listAllProductUnits, listReceipts, listStockTotals, type ProductUnit, type ReceiptRow } from '../../api/inventory';
 import { readAppearance } from '../../api/appearance';
 import { whoami, type Session } from '../../api/identity';
 import { posCatalog, type PosCatalog, type PosProduct } from '../../api/pos';
@@ -36,16 +36,16 @@ import ImeiEditModal from './ImeiEditModal.vue';
 import UnitEditModal from './UnitEditModal.vue';
 import StockCountModal from '../store/StockCountModal.vue';
 import ReceivingWizard from '../store/ReceivingWizard.vue';
+import CatalogPanel from '../../components/CatalogPanel.vue';
 import Icon from '../../ui/Icon.vue';
+import Modal from '../../ui/Modal.vue';
 import {
   buildPhoneModels,
   buildShelfCards,
   canSeePhoneCost,
   cardsTotals,
-  collapseAllCards,
   companyCounts,
   daysInStock,
-  expandAllCards,
   isCardExpanded,
   isImeiQuery,
   isPhoneProduct,
@@ -58,7 +58,6 @@ import {
   searchShelfCard,
   shelfAgeDays,
   sortShelfCards,
-  toggleCardExpansion,
   warrantyText,
   PHONE_SORT_LABELS,
   type PhoneExpansion,
@@ -102,6 +101,7 @@ const categories = ref<PosCatalog['categories']>([]);
 const units = ref<readonly ProductUnit[]>([]);
 /** Last merchant per model, from the receiving log; absent means unnamed. */
 const merchants = ref<ReadonlyMap<string, string>>(new Map());
+const receipts = ref<readonly ReceiptRow[]>([]);
 /** Authoritative shelf cost per model (`stock_levels.total_cost_minor`). */
 const totalCostByProduct = ref<ReadonlyMap<string, number | null>>(new Map());
 const warrantyMonths = ref<{ new?: string | undefined; used?: string | undefined }>({});
@@ -118,12 +118,12 @@ async function load(): Promise<void> {
     // Merchant, warranty and (without a prop) the operator's role are
     // decoration on top of the shelves: if one read is refused, the shelf
     // still stands and that fact is simply not shown.
-    const [receipts, appearance, me] = await Promise.allSettled([
+    const [receiptRows, appearance, me] = await Promise.allSettled([
       listReceipts(500),
       readAppearance(),
       props.session ? Promise.resolve(null) : whoami(),
     ]);
-    if (receipts.status === 'fulfilled') merchants.value = latestMerchantByProduct(receipts.value);
+    if (receiptRows.status === 'fulfilled') { merchants.value = latestMerchantByProduct(receiptRows.value); receipts.value = receiptRows.value; }
     if (appearance.status === 'fulfilled') {
       warrantyMonths.value = { new: appearance.value.warrantyNew, used: appearance.value.warrantyUsed };
     }
@@ -148,6 +148,8 @@ onMounted(load);
 /** The handset whose stand-in number is being replaced by the real one. */
 const editingImei = ref<PhoneHandset | null>(null);
 const editingUnit = ref<ProductUnit | null>(null);
+const editingModelId = ref<string | null>(null);
+const editingModelNonce = ref(0);
 
 function openImeiEdit(handset: PhoneHandset): void {
   editingImei.value = handset;
@@ -219,11 +221,9 @@ const handsets = computed<PhoneHandset[]>(() =>
 /** The two shelves, each built from its own kind only. */
 const newCards = computed(() => buildShelfCards(models.value, handsets.value, 'new'));
 const usedCards = computed(() => buildShelfCards(models.value, handsets.value, 'used'));
-const unknownCards = computed(() => buildShelfCards(models.value, handsets.value, 'unknown'));
 
 const newTotals = computed(() => cardsTotals(newCards.value));
 const usedTotals = computed(() => cardsTotals(usedCards.value));
-const unknownTotals = computed(() => cardsTotals(unknownCards.value));
 
 /** The count switch. Same shelf, read the other way. */
 const countMode = ref<'number' | 'money'>('number');
@@ -233,6 +233,7 @@ const countMode = ref<'number' | 'money'>('number');
  * الشركة وتصنيف ب زراير او سمارت». Both narrow the same two shelves — they never
  * mix جديد with مستعمل.
  */
+const conditionFilter = ref<'new' | 'used'>('new');
 const brandFilter = ref<string>('all');
 const typeFilter = ref<'all' | 'touch' | 'keypad'>('all');
 const categoryFilter = ref<string>('all');
@@ -252,13 +253,12 @@ const expansion = ref<PhoneExpansion>({ opened: new Set(), searchClosed: new Set
 watch(query, () => {
   expansion.value = { opened: expansion.value.opened, searchClosed: new Set() };
 });
-const moneyOpen = ref(false);
-const companyOpen = ref<Record<'new' | 'used' | 'unknown', boolean>>({ new: false, used: false, unknown: false });
+const companyOpen = ref<Record<'new' | 'used', boolean>>({ new: false, used: false });
 
 /** Every company on both shelves, with how many models it has — the chips. */
 const companyChips = computed(() => {
   const counts = new Map<string, number>();
-  for (const card of [...newCards.value, ...usedCards.value, ...unknownCards.value]) {
+  for (const card of [...newCards.value, ...usedCards.value]) {
     if (!card.brand) continue;
     counts.set(card.brand, (counts.get(card.brand) ?? 0) + 1);
   }
@@ -267,13 +267,13 @@ const companyChips = computed(() => {
     .sort((a, b) => b.models - a.models || a.name.localeCompare(b.name, 'ar'));
 });
 
-const kindTotals = computed(() => kindCounts([...newCards.value, ...usedCards.value, ...unknownCards.value]));
+const kindTotals = computed(() => kindCounts([...newCards.value, ...usedCards.value]));
 
 /** Categories actually holding phones — a filter only when there is a choice. */
 const categoryChips = computed(() => {
   const byId = new Map(categories.value.map((c) => [c.id, c.name]));
   const counts = new Map<string, number>();
-  for (const card of [...newCards.value, ...usedCards.value, ...unknownCards.value]) {
+  for (const card of [...newCards.value, ...usedCards.value]) {
     if (card.categoryId) counts.set(card.categoryId, (counts.get(card.categoryId) ?? 0) + 1);
   }
   return [...counts.entries()]
@@ -282,21 +282,6 @@ const categoryChips = computed(() => {
 });
 const categoryName = (id: string | null): string =>
   id ? (categories.value.find((c) => c.id === id)?.name ?? '') : '';
-
-/** سطر تأكيد تحت مربعات الفلاتر: إيه الشغال دلوقتي فعلًا (طلب المالك 2026-12-31). */
-const activeFiltersText = computed(() => {
-  const bits = [
-    `العرض ${countMode.value === 'money' ? 'بالفلوس' : 'بالعدد'}`,
-    `الشركة ${brandFilter.value === 'all' ? 'الكل' : brandFilter.value}`,
-    `النوع ${typeFilter.value === 'all' ? 'الكل' : typeFilter.value === 'touch' ? 'سمارت' : 'زراير'}`,
-  ];
-  if (categoryChips.value.length > 1) {
-    bits.push(`التصنيف ${categoryFilter.value === 'all' ? 'الكل' : categoryName(categoryFilter.value)}`);
-  }
-  bits.push(`الفرز ${PHONE_SORT_LABELS[sortMode.value]}`);
-  if (query.value.trim()) bits.push(`البحث «${query.value.trim()}»`);
-  return bits.join(' · ');
-});
 
 function matchesFilters(card: {
   brand: string;
@@ -313,9 +298,9 @@ function matchesFilters(card: {
  * Rendered cards per shelf, capped like the sales list; search and filters
  * still run over every card, and «اعرض … كمان» widens the window.
  */
-const shelfLimits = ref<Record<'new' | 'used' | 'unknown', number>>({ new: LIST_PAGE, used: LIST_PAGE, unknown: LIST_PAGE });
-watch([query, brandFilter, typeFilter, categoryFilter, sortMode], () => {
-  shelfLimits.value = { new: LIST_PAGE, used: LIST_PAGE, unknown: LIST_PAGE };
+const shelfLimits = ref<Record<'new' | 'used', number>>({ new: LIST_PAGE, used: LIST_PAGE });
+watch([query, conditionFilter, brandFilter, typeFilter, categoryFilter, sortMode], () => {
+  shelfLimits.value = { new: LIST_PAGE, used: LIST_PAGE };
 });
 
 const shelves = computed(() =>
@@ -323,9 +308,10 @@ const shelves = computed(() =>
     [
       { kind: 'new', label: 'جديد', icon: 'sparkles', cards: newCards.value, totals: newTotals.value },
       { kind: 'used', label: 'مستعمل', icon: 'recycle', cards: usedCards.value, totals: usedTotals.value },
-      { kind: 'unknown', label: 'بالعدد من غير IMEI', icon: 'info', cards: unknownCards.value, totals: unknownTotals.value },
     ] as const
-  ).map((shelf) => {
+  )
+    .filter((shelf) => shelf.kind === conditionFilter.value)
+    .map((shelf) => {
     const allCards = sortShelfCards(
       shelf.cards.filter(matchesFilters).flatMap((card) => {
         const view = searchShelfCard(card, query.value);
@@ -343,6 +329,7 @@ const shelves = computed(() =>
             key,
             expanded: isCardExpanded(key, expansion.value, view.autoExpand),
             merchant: merchants.value.get(card.productId) ?? '',
+            purchases: receipts.value.filter((r) => r.productId === card.productId).slice(0, 10),
             categoryName: categoryName(card.categoryId),
             age: shelfAgeDays(card, now),
           },
@@ -361,21 +348,51 @@ const shelves = computed(() =>
   }),
 );
 
-const visibleModels = computed(() => shelves.value.reduce((n, sh) => n + sh.totalCards, 0));
+/** «باقي التفاصيل» opens a popup card, not rows under the model (owner, 2027-01-01). */
+const detailKey = ref<string | null>(null);
+const detail = computed(() => {
+  if (detailKey.value === null) return null;
+  for (const shelf of shelves.value) {
+    const card = shelf.cards.find((c) => `${shelf.kind}:${c.productId}` === detailKey.value);
+    if (card) return { shelf, card };
+  }
+  return null;
+});
+const valueKind = ref<'new' | 'used' | null>(null);
+const valueStats = computed(() => {
+  if (valueKind.value === null) return null;
+  const cards = valueKind.value === 'new' ? newCards.value : usedCards.value;
+  const totals = valueKind.value === 'new' ? newTotals.value : usedTotals.value;
+  const other = valueKind.value === 'new' ? usedTotals.value : newTotals.value;
+  const byType = (t: 'touch' | 'keypad') => {
+    const mine = cards.filter((c) => phoneKindOf(c.deviceType) === t);
+    return {
+      units: mine.reduce((n, c) => n + c.count, 0),
+      models: mine.length,
+      costMinor: mine.reduce((n, c) => n + c.costMinor, 0),
+      saleMinor: mine.some((c) => c.saleMinor === null) ? null : mine.reduce((n, c) => n + (c.saleMinor ?? 0), 0),
+    };
+  };
+  const allUnits = totals.units + other.units;
+  return {
+    label: valueKind.value === 'new' ? 'جديد' : 'مستعمل',
+    totals,
+    sharePct: allUnits === 0 ? 0 : Math.round((totals.units / allUnits) * 100),
+    gainMinor: totals.saleMinor === null ? null : totals.saleMinor - totals.costMinor,
+    touch: byType('touch'),
+    keypad: byType('keypad'),
+    companies: companyCounts(cards),
+  };
+});
+const addingImei = ref<{ productId: string; name: string; avgCostMinor: number } | null>(null);
 
-/** Table width, for the full-width rows under a model. */
-const colCount = computed(
-  () => 5 + (canSeeCost.value ? 1 : 0) + (countMode.value === 'money' ? (canSeeCost.value ? 2 : 1) : 0),
-);
-
-function toggleDetails(key: string, autoExpand: boolean): void {
-  expansion.value = toggleCardExpansion(key, expansion.value, autoExpand);
-}
-function setAllDetails(keys: readonly string[], open: boolean): void {
-  expansion.value = open ? expandAllCards(keys, expansion.value) : collapseAllCards(keys, expansion.value);
-}
 
 /** A handset's subtitle on the used shelf: grade and battery, when they exist. */
+const dayFmt = new Intl.DateTimeFormat('ar-EG', { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' });
+function boughtDay(ms: number): string {
+  return ms > 0 ? dayFmt.format(new Date(ms)) : 'مش متسجل';
+}
+
 function conditionText(handset: PhoneHandset): string {
   const bits: string[] = [];
   if (handset.conditionGrade) bits.push(`فئة ${handset.conditionGrade}`);
@@ -383,12 +400,6 @@ function conditionText(handset: PhoneHandset): string {
     bits.push(`بطارية ${num(handset.batteryHealthPct)}%`);
   }
   return bits.join(' · ');
-}
-
-/** Jump to a shelf without turning the two into tabs. */
-function scrollToShelf(kind: 'new' | 'used' | 'unknown'): void {
-  const el = document.querySelector(`[data-phone-shelf="${kind}"]`);
-  if (el instanceof HTMLElement) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
 }
 
 /** Phone settings live in الإعدادات; this screen sends the owner there. */
@@ -434,11 +445,6 @@ function receiveMore(productId: string): void {
 
 <template>
   <div class="page phones-page" data-phones-screen>
-    <div class="page-h">
-      <h2>الهواتف</h2>
-      <span class="sub">الجديد لوحده، والمستعمل لوحده — كل جهاز بIMEIه وتكلفته وسعره</span>
-    </div>
-
     <!-- اللي بيخص الجهاز نفسه هنا: استلام المستعمل، وفحص الآيمي -->
     <div class="phone-actions" data-phone-actions>
       <button
@@ -483,43 +489,6 @@ function receiveMore(productId: string): void {
         مستني على فاتورة البيع.
       </span>
     </p>
-
-    <!-- the split in one line; the money is behind a toggle, not two big cards -->
-    <div class="money-strip" data-phone-split>
-      <button
-        v-for="shelf in shelves"
-        :key="`pick-${shelf.kind}`"
-        type="button"
-        class="strip-pick"
-        :class="`pick-${shelf.kind}`"
-        :data-shelf-jump="shelf.kind"
-        @click="scrollToShelf(shelf.kind)"
-      >
-        <Icon :name="shelf.icon" />
-        <span>{{ shelf.label }}</span>
-        <b class="num">{{ pcsText(shelf.totals.units) }}</b>
-      </button>
-      <button
-        type="button"
-        class="btn ghost sm strip-toggle"
-        data-phone-money-toggle
-        :aria-expanded="moneyOpen"
-        @click="moneyOpen = !moneyOpen"
-      >
-        <Icon name="banknote" :size="12" /> الفلوس {{ moneyOpen ? '▴' : '▾' }}
-      </button>
-      <span v-if="moneyOpen" class="strip-money" data-phone-money>
-        <template v-for="shelf in shelves" :key="`money-${shelf.kind}`">
-          <span>
-            {{ shelf.label }}:
-            <template v-if="canSeeCost">
-              شراء {{ shelf.totals.costMinor === 0 && shelf.totals.units > 0 ? 'من غير تكلفة' : money(shelf.totals.costMinor) }} ·
-            </template>
-            بيع {{ shelf.totals.saleMinor === null ? 'فيه موديل من غير سعر' : money(shelf.totals.saleMinor) }}
-          </span>
-        </template>
-      </span>
-    </div>
 
     <!-- كل الفلاتر مربعات قوائم في سطر البحث نفسه (طلب المالك 2026-12-31):
          العدد/الفلوس، الشركة، النوع، التصنيف، الفرز — تدوس يظهر الاختيار،
@@ -577,14 +546,21 @@ function receiveMore(productId: string): void {
         </select>
       </label>
     </div>
-    <p class="filters-confirm" data-phone-filters-confirm>
-      <Icon name="check" :size="14" />
-      <span>شغال دلوقتي: {{ activeFiltersText }}</span>
-      <b>— {{ num(visibleModels) }} موديل ظاهر</b>
-    </p>
 
     <div v-if="loadState === 'error'" class="note warn">
       <Icon name="triangle-alert" /><span>{{ loadError }}</span>
+    </div>
+
+    <!-- جديد ومستعمل تبويبات فوق الرف: المختار خلفيته نفس خلفية الأجهزة تحته -->
+    <div class="shelf-tabs" role="tablist" aria-label="جديد أو مستعمل">
+      <button type="button" role="tab" class="shelf-tab" :class="{ active: conditionFilter === 'new' }"
+        :aria-selected="conditionFilter === 'new'" data-shelf-tab="new" @click="conditionFilter = 'new'">
+        <Icon name="sparkles" /> جديد <b class="num">{{ pcsText(newTotals.units) }}</b>
+      </button>
+      <button type="button" role="tab" class="shelf-tab" :class="{ active: conditionFilter === 'used' }"
+        :aria-selected="conditionFilter === 'used'" data-shelf-tab="used" @click="conditionFilter = 'used'">
+        <Icon name="recycle" /> مستعمل <b class="num">{{ pcsText(usedTotals.units) }}</b>
+      </button>
     </div>
 
     <!-- two shelves: never one table with the used phones mixed in ---------- -->
@@ -597,20 +573,13 @@ function receiveMore(productId: string): void {
     >
       <header class="shelf-h">
         <div class="shelf-name">
-          <Icon :name="shelf.icon" />
-          <b>{{ shelf.label }}</b>
-          <span class="pill" :class="shelf.kind === 'used' ? 'warn' : 'ok'">
-            {{ pcsText(shelf.totals.units) }}
-          </span>
+          <button type="button" class="btn ghost sm" :data-shelf-value="shelf.kind"
+            @click="valueKind = shelf.kind">
+            <Icon name="banknote" :size="12" /> قيمة الرف
+          </button>
         </div>
         <div class="shelf-tools">
           <span class="muted">{{ num(shelf.totals.models) }} موديل · مرتبة: {{ PHONE_SORT_LABELS[sortMode] }}</span>
-          <button type="button" class="btn ghost sm" :data-expand-all="shelf.kind" @click="setAllDetails(shelf.allKeys, true)">
-            افتح الكل
-          </button>
-          <button type="button" class="btn ghost sm" :data-collapse-all="shelf.kind" @click="setAllDetails(shelf.allKeys, false)">
-            اقفل الكل
-          </button>
         </div>
       </header>
 
@@ -686,85 +655,23 @@ function receiveMore(productId: string): void {
                 <button
                   type="button"
                   class="btn ghost sm"
-                  :data-phone-details="card.productId"
-                  :aria-expanded="card.expanded"
-                  @click="toggleDetails(card.key, card.view.autoExpand)"
+                  :data-phone-model-edit="card.productId"
+                  title="عدّل العدد وسعر الجملة وسعر البيع والتاجر"
+                  @click="editingModelId = card.productId; editingModelNonce += 1"
                 >
-                  باقي التفاصيل {{ card.expanded ? '▴' : '▾' }}
+                  <Icon name="pencil" :size="12" /> تعديل الموديل
+                </button>
+                <button
+                  type="button"
+                  class="btn ghost sm"
+                  :data-phone-details="card.productId"
+                  @click="detailKey = `${shelf.kind}:${card.productId}`"
+                >
+                  باقي التفاصيل
                 </button>
               </td>
             </tr>
 
-            <!-- the handsets themselves, only when the details are open -->
-            <template v-if="card.expanded">
-              <tr
-                v-for="handset in card.handsets"
-                :key="handset.id"
-                class="unit-row"
-                :class="{ 'unit-match': card.view.narrowed && isImeiQuery(query) }"
-                :data-phone-unit="handset.id"
-              >
-                <td>
-                  <span class="unit-name">
-                    <span class="mono">
-                      <bdi v-if="imeiLabel(handset.imei) !== 'بدون IMEI'" dir="ltr">IMEI {{ handset.imei }}</bdi>
-                      <b v-else class="no-imei">بدون IMEI</b>
-                    </span>
-                    <span v-if="handset.imei2" class="mono unit-imei2">
-                      <bdi dir="ltr">IMEI2 {{ handset.imei2 }}</bdi>
-                    </span>
-                    <span v-if="card.view.narrowed && isImeiQuery(query)" class="search-pill">مطابق للبحث</span>
-                    <button
-                      v-if="isPlaceholderImei(handset.imei)"
-                      type="button"
-                      class="btn ghost sm imei-fix"
-                      :data-imei-fix="handset.id"
-                      @click="openImeiEdit(handset)"
-                    >
-                      <Icon name="key-round" /> اكتب الـIMEI
-                    </button>
-                    <span v-if="handset.color" class="unit-color">{{ handset.color }}</span>
-                    <span v-if="conditionText(handset)" class="unit-cond">{{ conditionText(handset) }}</span>
-                    <span v-if="handset.sellerName" class="unit-cond">البائع: {{ handset.sellerName }}</span>
-                  </span>
-                </td>
-                <td class="ta-n num"></td>
-                <td v-if="canSeeCost" class="ta-n num">{{ money(handset.costMinor) }}</td>
-                <td v-if="countMode === 'money' && canSeeCost" class="ta-n num">{{ money(handset.costMinor) }}</td>
-                <td class="ta-n num">
-                  {{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}
-                </td>
-                <td v-if="countMode === 'money'" class="ta-n num">
-                  {{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}
-                </td>
-                <td class="ta-n num">{{ num(daysInStock(handset.createdAt, now)) }} يوم</td>
-                <td class="unit-actions">
-                  <button
-                    type="button"
-                    class="btn ghost sm"
-                    :data-phone-unit-edit="handset.id"
-                    :aria-label="`تعديل بيانات ${handset.name}, IMEI ${handset.imei}`"
-                    @click="openUnitEdit(handset.id)"
-                  >
-                    <Icon name="pencil" :size="12" /> تعديل الجهاز
-                  </button>
-                </td>
-              </tr>
-
-              <tr v-if="card.handsetsHidden > 0" :key="`${card.productId}-more`" class="gap-row">
-                <td :colspan="colCount">
-                  <Icon name="info" />
-                  وفي {{ num(card.handsetsHidden) }} جهاز كمان من الموديل ده مش معروضين هنا — ابحث برقم الـIMEI عشان توصله على طول.
-                </td>
-              </tr>
-              <tr v-if="card.unregistered > 0" :key="`${card.productId}-gap`" class="gap-row">
-                <td :colspan="colCount">
-                  <Icon name="info" />
-                  {{ pcsText(card.unregistered) }} من الموديل ده بالعدد من غير IMEI —
-                  البيع شغال بالعدد، وتسجيل الرقم للمراجعة بس.
-                </td>
-              </tr>
-            </template>
           </template>
         </tbody>
       </table>
@@ -818,6 +725,149 @@ function receiveMore(productId: string): void {
       </div>
     </section>
 
+
+    <Modal v-if="valueStats !== null" :title="`قيمة رف ${valueStats.label}`" size="wide"
+      @close="valueKind = null">
+      <div class="detail-figures value-figures">
+        <span><small>الأجهزة</small><b class="num">{{ pcsText(valueStats.totals.units) }}</b></span>
+        <span><small>الموديلات</small><b class="num">{{ num(valueStats.totals.models) }}</b></span>
+        <span><small>نسبته من كل الهواتف</small><b class="num">{{ num(valueStats.sharePct) }}%</b></span>
+        <span v-if="valueStats.totals.unregistered > 0"><small>بالعدد من غير IMEI</small><b class="num">{{ pcsText(valueStats.totals.unregistered) }}</b></span>
+        <span v-if="canSeeCost"><small>قيمة الشراء</small><b class="num">{{ money(valueStats.totals.costMinor) }}</b></span>
+        <span><small>قيمة البيع المتوقعة</small><b class="num">{{ valueStats.totals.saleMinor === null ? 'فيه موديل من غير سعر' : money(valueStats.totals.saleMinor) }}</b></span>
+        <span v-if="canSeeCost && valueStats.gainMinor !== null"><small>المكسب المتوقع</small><b class="num">{{ money(valueStats.gainMinor) }}</b></span>
+      </div>
+
+      <h4 class="detail-title">سمارت وزراير</h4>
+      <table class="detail-table">
+        <thead><tr><th>النوع</th><th>الأجهزة</th><th>النسبة</th><th>الموديلات</th>
+          <th v-if="canSeeCost">قيمة الشراء</th><th>قيمة البيع</th><th></th></tr></thead>
+        <tbody>
+          <tr v-for="row in [{ label: 'سمارت', v: valueStats.touch }, { label: 'زراير', v: valueStats.keypad }]" :key="row.label">
+            <td>{{ row.label }}</td>
+            <td class="num">{{ pcsText(row.v.units) }}</td>
+            <td class="num">{{ num(valueStats.totals.units === 0 ? 0 : Math.round((row.v.units / valueStats.totals.units) * 100)) }}%</td>
+            <td class="num">{{ num(row.v.models) }}</td>
+            <td v-if="canSeeCost" class="num">{{ money(row.v.costMinor) }}</td>
+            <td class="num">{{ row.v.saleMinor === null ? 'فيه موديل من غير سعر' : money(row.v.saleMinor) }}</td>
+            <td class="bar-cell"><span class="bar"><i :style="{ width: `${valueStats.totals.units === 0 ? 0 : (row.v.units / valueStats.totals.units) * 100}%` }"></i></span></td>
+          </tr>
+        </tbody>
+      </table>
+
+      <h4 class="detail-title">حسب الشركة</h4>
+      <table class="detail-table">
+        <thead><tr><th>الشركة</th><th>الأجهزة</th><th>النسبة</th>
+          <th v-if="canSeeCost">قيمة الشراء</th><th>قيمة البيع</th><th></th></tr></thead>
+        <tbody>
+          <tr v-for="c in valueStats.companies" :key="c.name">
+            <td>{{ c.name }}</td>
+            <td class="num">{{ pcsText(c.units) }}</td>
+            <td class="num">{{ num(c.sharePct) }}%</td>
+            <td v-if="canSeeCost" class="num">{{ money(c.costMinor) }}</td>
+            <td class="num">{{ c.saleMinor === null ? 'فيه موديل من غير سعر' : money(c.saleMinor) }}</td>
+            <td class="bar-cell"><span class="bar"><i :style="{ width: `${c.sharePct}%` }"></i></span></td>
+          </tr>
+        </tbody>
+      </table>
+    </Modal>
+
+    <Modal v-if="detail !== null" :title="detail.card.name" :sub="detail.shelf.label" size="wide"
+      @close="detailKey = null">
+<div class="detail-card" :data-phone-detail-card="detail.card.productId">
+                  <div class="detail-head">
+                    <div>
+                      <b class="detail-name">{{ detail.card.name }}</b>
+                      <span class="detail-sub">
+                        {{ detail.shelf.label }}<template v-if="detail.card.brand"> · {{ detail.card.brand }}</template>
+                        · {{ phoneKindWord(detail.card.deviceType) }}
+                        <template v-if="detail.card.categoryName"> · {{ detail.card.categoryName }}</template>
+                        <template v-if="detail.shelf.warranty"> · {{ detail.shelf.warranty }}</template>
+                      </span>
+                    </div>
+                    <div class="detail-figures">
+                      <span><small>العدد</small><b class="num">{{ num(detail.card.count) }}</b></span>
+                      <span><small>برقم IMEI</small><b class="num">{{ num(detail.card.registered) }}</b></span>
+                      <span v-if="detail.card.unregistered > 0"><small>بالعدد</small><b class="num">{{ num(detail.card.unregistered) }}</b></span>
+                      <span v-if="canSeeCost"><small>متوسط التكلفة</small><b class="num">{{ detail.card.avgCostMinor === 0 ? '—' : money(detail.card.avgCostMinor) }}</b></span>
+                      <span><small>سعر البيع</small><b class="num">{{ detail.card.salePriceMinor === null ? 'من غير سعر' : money(detail.card.salePriceMinor) }}</b></span>
+                      <span v-if="detail.card.merchant"><small>آخر تاجر</small><b>{{ detail.card.merchant }}</b></span>
+                    </div>
+                  </div>
+
+                  <h4 class="detail-title">الأجهزة ({{ num(detail.card.count) }})</h4>
+                  <table class="detail-table">
+                    <thead><tr>
+                      <th>الـIMEI</th><th>اللون والحالة</th><th>تاريخ التسجيل</th>
+                      <th v-if="canSeeCost">سعر الشراء</th><th>سعر البيع</th><th>التاجر / البائع</th><th></th>
+                    </tr></thead>
+                    <tbody>
+                      <tr v-for="handset in detail.card.handsets" :key="handset.id"
+                        :class="{ 'unit-match': detail.card.view.narrowed && isImeiQuery(query) }"
+                        :data-phone-unit="handset.id">
+                        <td class="mono">
+                          <bdi v-if="imeiLabel(handset.imei) !== 'بدون IMEI'" dir="ltr">{{ handset.imei }}</bdi>
+                          <b v-else class="no-imei">بدون IMEI</b>
+                          <small v-if="handset.imei2" class="cell-sub"><bdi dir="ltr">IMEI2 {{ handset.imei2 }}</bdi></small>
+                          <span v-if="detail.card.view.narrowed && isImeiQuery(query)" class="search-pill">مطابق للبحث</span>
+                        </td>
+                        <td>{{ [handset.color, conditionText(handset)].filter(Boolean).join(' · ') || '—' }}</td>
+                        <td>{{ boughtDay(handset.createdAt) }}<small class="cell-sub">من {{ num(daysInStock(handset.createdAt, now)) }} يوم</small></td>
+                        <td v-if="canSeeCost" class="num">{{ money(handset.costMinor) }}</td>
+                        <td class="num">{{ handset.salePriceMinor === null ? '—' : money(handset.salePriceMinor) }}</td>
+                        <td>{{ handset.sellerName || detail.card.merchant || 'مش متسجل' }}</td>
+                        <td class="device-actions">
+                          <button v-if="isPlaceholderImei(handset.imei)" type="button" class="btn ghost sm"
+                            :data-imei-fix="handset.id" @click="openImeiEdit(handset)">
+                            <Icon name="key-round" /> اكتب الـIMEI
+                          </button>
+                          <button type="button" class="btn ghost sm" :data-phone-unit-edit="handset.id"
+                            :aria-label="`تعديل بيانات ${handset.name}, IMEI ${handset.imei}`"
+                            @click="openUnitEdit(handset.id)">
+                            <Icon name="pencil" :size="12" /> تعديل الجهاز
+                          </button>
+                        </td>
+                      </tr>
+                      <tr v-for="n in Math.min(detail.card.unregistered, 50)" :key="`unreg-${n}`">
+                        <td><b class="no-imei">بالعدد من غير IMEI</b></td>
+                        <td>—</td>
+                        <td>مش متسجل لكل جهاز</td>
+                        <td v-if="canSeeCost" class="num">{{ detail.card.avgCostMinor === 0 ? '—' : money(detail.card.avgCostMinor) }}</td>
+                        <td class="num">{{ detail.card.salePriceMinor === null ? '—' : money(detail.card.salePriceMinor) }}</td>
+                        <td>{{ detail.card.merchant || 'مش متسجل' }}</td>
+                        <td class="device-actions">
+                          <button type="button" class="btn ghost sm" :data-add-imei="detail.card.productId"
+                            @click="addingImei = detail.card">
+                            <Icon name="key-round" /> ضيف الـIMEI
+                          </button>
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                  <p v-if="detail.card.handsetsHidden > 0" class="detail-note">
+                    وفي {{ num(detail.card.handsetsHidden) }} جهاز كمان من الموديل ده مش معروضين هنا — ابحث برقم الـIMEI عشان توصله على طول.
+                  </p>
+
+                  <template v-if="detail.card.purchases.length > 0">
+                    <h4 class="detail-title">المشتريات</h4>
+                    <table class="detail-table">
+                      <thead><tr>
+                        <th>يوم الشراء</th><th>الكمية</th><th v-if="canSeeCost">سعر الوحدة</th>
+                        <th>التاجر</th><th>رقم الفاتورة</th>
+                      </tr></thead>
+                      <tbody>
+                        <tr v-for="buy in detail.card.purchases" :key="buy.id">
+                          <td>{{ boughtDay(buy.occurredAt) }}</td>
+                          <td class="num">{{ num(buy.quantity) }}</td>
+                          <td v-if="canSeeCost" class="num">{{ money(buy.unitCostMinor) }}</td>
+                          <td>{{ buy.supplierName || 'مش متسجل' }}</td>
+                          <td>{{ buy.documentRef || '—' }}</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </template>
+                </div>
+    </Modal>
     <ImeiEditModal
       v-if="editingImei !== null"
       :unit-id="editingImei.id"
@@ -825,6 +875,22 @@ function receiveMore(productId: string): void {
       :cost-minor="editingImei.costMinor"
       @close="editingImei = null"
       @saved="onImeiSaved"
+    />
+    <ImeiEditModal
+      v-if="addingImei !== null"
+      :product-id="addingImei.productId"
+      :device-name="addingImei.name"
+      :cost-minor="addingImei.avgCostMinor"
+      @close="addingImei = null"
+      @saved="addingImei = null; void load()"
+    />
+    <CatalogPanel
+      v-if="editingModelId !== null"
+      edit-only
+      :open-edit-id="editingModelId"
+      :open-edit-nonce="editingModelNonce"
+      @edit-closed="editingModelId = null"
+      @changed="() => void load()"
     />
     <UnitEditModal
       v-if="editingUnit !== null"
@@ -878,6 +944,26 @@ function receiveMore(productId: string): void {
 </template>
 
 <style scoped>
+.detail-card { border: 1px solid var(--border); border-radius: var(--r-m); background: var(--surface-2, var(--surface)); padding: 14px 16px; margin: 6px 0 10px; }
+.detail-head { display: flex; justify-content: space-between; gap: 18px; flex-wrap: wrap; padding-bottom: 10px; border-bottom: 1px solid var(--border); }
+.detail-name { font-size: 1.1rem; display: block; }
+.detail-sub { color: var(--text-2, var(--text)); font-size: .88rem; }
+.detail-figures { display: flex; gap: 22px; flex-wrap: wrap; }
+.detail-figures span, .device-cell { display: flex; flex-direction: column; gap: 1px; }
+.detail-figures small, .device-cell small, .device-imei small { color: var(--text-2, var(--text)); font-size: .78rem; }
+.detail-title { margin: 14px 0 6px; font-size: .95rem; }
+.detail-table { width: 100%; border-collapse: collapse; }
+.detail-table th { text-align: start; color: var(--text); font-size: .82rem; font-weight: 700; padding: 8px 10px; border-bottom: 2px solid var(--border-strong, var(--border)); background: var(--surface); }
+.detail-table td { padding: 9px 10px; border-bottom: 1px solid color-mix(in srgb, var(--border) 55%, transparent); vertical-align: middle; }
+.detail-table tbody tr:last-child td { border-bottom: 0; }
+.detail-table th + th, .detail-table td + td { border-inline-start: 2px solid var(--border-strong, var(--border)); }
+.cell-sub { display: block; color: var(--text-2, var(--text)); font-size: .78rem; }
+.device-actions { display: flex; gap: 6px; }
+.value-figures { padding-bottom: 12px; border-bottom: 1px solid var(--border); }
+.bar-cell { width: 180px; }
+.bar { display: block; height: 10px; border-radius: 999px; background: var(--surface-2, var(--border)); overflow: hidden; }
+.bar i { display: block; height: 100%; background: var(--accent); border-radius: 999px; }
+.detail-note { color: var(--text-2, var(--text)); margin: 8px 0 0; font-size: .88rem; }
 /* `.page` is a column flex box: without this the shelves are squeezed to a bar. */
 .phone-bar,
 .money-strip,
@@ -903,18 +989,11 @@ function receiveMore(productId: string): void {
   gap: 6px;
   padding: 4px 10px;
   border: 1px solid var(--border);
-  border-inline-start: 4px solid var(--border-strong);
   border-radius: 999px;
   background: var(--surface);
   color: inherit;
   cursor: pointer;
   font-size: 0.9rem;
-}
-.pick-new {
-  border-inline-start-color: var(--ok);
-}
-.pick-used {
-  border-inline-start-color: var(--warn);
 }
 .strip-money {
   display: inline-flex;
@@ -957,6 +1036,9 @@ function receiveMore(productId: string): void {
 }
 
 /* each shelf is its own block, with its own colour and its own totals */
+.shelf-tabs { display: flex; gap: 6px; padding-inline-start: 0; margin-bottom: -11px; position: relative; z-index: 1; flex-shrink: 0; }
+.shelf-tab { display: inline-flex; align-items: center; gap: 7px; padding: 9px 18px; border: 1px solid transparent; border-bottom: 0; border-radius: 12px 12px 0 0; background: transparent; color: var(--text-2, var(--text)); font-size: 1.05rem; font-weight: 600; cursor: pointer; }
+.shelf-tab.active { background: var(--surface); border-color: var(--border); color: var(--text); }
 .shelf {
   display: grid;
   gap: 10px;
@@ -964,10 +1046,6 @@ function receiveMore(productId: string): void {
   border: 1px solid var(--border);
   border-radius: var(--r-l, 14px);
   background: var(--surface);
-  border-inline-start: 5px solid var(--border-strong);
-}
-.shelf-new {
-  border-inline-start-color: var(--ok);
 }
 .shelf-used {
   border-inline-start-color: var(--warn);

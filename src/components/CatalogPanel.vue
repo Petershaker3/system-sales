@@ -60,6 +60,8 @@ const props = defineProps<{
   /** A product another tab asked to edit (the phones shelf's «تعديل»). */
   openEditId?: string | null;
   openEditNonce?: number;
+  /** Only the edit window, no catalog list (phones shelf «تعديل الموديل»). */
+  editOnly?: boolean;
 }>();
 
 const emit = defineEmits<{
@@ -74,6 +76,7 @@ const emit = defineEmits<{
    * product, so it hands it over and the delivery form opens on it (`0035`).
    */
   receive: [productId: string];
+  'edit-closed': [];
 }>();
 
 const error = ref<string>('');
@@ -213,19 +216,6 @@ function priceLabel(product: Product): string {
   return money(product.salePriceMinor);
 }
 
-function dispositionLabel(disposition: Disposition): string {
-  // Three classes, not two. `one_off` is a product sold once as an individual
-  // occurrence with no stock balance, so it must not be shown as either of the
-  // other two.
-  if (disposition === 'quantity') return 'كمّي';
-  if (disposition === 'serialized') return 'مسلسّل';
-  return 'قطعة تُباع مرة واحدة';
-}
-
-function statusLabel(status: ProductStatus): string {
-  return status === 'active' ? 'نشط' : 'مؤرشف';
-}
-
 async function load(): Promise<void> {
   busy.value = true;
   try {
@@ -316,7 +306,9 @@ function parsePrice(): number | null {
 }
 
 function resetForm(): void {
+  const wasEditing = editingId.value !== null;
   editingId.value = null;
+  if (wasEditing) emit('edit-closed');
   formName.value = '';
   formDisposition.value = 'quantity';
   formBarcode.value = '';
@@ -582,15 +574,7 @@ watch([search, categoryFilter, sortBy, filter], () => {
 const visibleProducts = computed(() => windowOf(shownProducts.value, productLimit.value));
 
 /** What the list is doing right now, said out loud above it. */
-const sortAnnouncement = computed(() => {
-  const category =
-    categoryFilter.value === ''
-      ? ''
-      : categoryFilter.value === 'none'
-        ? ' · من غير تصنيف بس'
-        : ` · تصنيف ${categoryOptions.value.find((c) => c.id === categoryFilter.value)?.label ?? ''} بس`;
-  return `الترتيب الحالي: ${CATALOG_SORT_LABELS[sortBy.value]}${category} · ${shownProducts.value.length} صنف`;
-});
+
 
 /**
  * Enter: لو مفيش نتيجة محلية، اسأل السيرفر عن باركود مطابق بالظبط.
@@ -647,32 +631,11 @@ onMounted(() => {
 </script>
 
 <template>
-  <section class="catalog">
-    <h2 class="catalog-title">المنتجات</h2>
+  <section class="catalog" :class="{ 'catalog-edit-only': editOnly }">
 
-    <!-- Filter -->
-    <div class="row">
-      <button
-        type="button"
-        :class="{ active: filter === 'active' }"
-        @click="changeFilter('active')"
-      >
-        النشطة
-      </button>
-      <button
-        type="button"
-        :class="{ active: filter === 'archived' }"
-        @click="changeFilter('archived')"
-      >
-        المؤرشفة
-      </button>
-    </div>
-
-    <!-- شيء واحد للبحث: الاسم، الكود، أو السيريال — فوري مع كل حرف -->
-    <form class="row" data-catalog-search @submit.prevent="searchNow">
+    <form class="catalog-search-row" data-catalog-search @submit.prevent="searchNow">
       <input
         v-model="search"
-        class="grow"
         type="search"
         placeholder="ابحث بالاسم أو الكود/الباركود أو سيريال الجهاز"
         autocomplete="off"
@@ -682,44 +645,31 @@ onMounted(() => {
       <CameraScanButton :compact="true" data-catalog-search-scan @scan="onSearchScan" />
       <button type="submit" :disabled="busy" data-catalog-search-go>بحث</button>
       <button type="button" data-catalog-search-clear @click="clearSearch">مسح</button>
-    </form>
-
-    <!-- ترتيب المخزن وفلترته: شرائح واضحة بضغطة واحدة، والترتيب الحالي معلن -->
-    <div class="sort-bar" data-catalog-sort-bar>
-      <span class="sort-label">رتّب المخزن:</span>
-      <div class="chips" role="group" aria-label="ترتيب المخزن">
-        <button
-          v-for="[value, label] in sortOptions"
-          :key="value"
-          type="button"
-          class="chip"
-          :class="{ on: sortBy === value }"
-          :aria-pressed="sortBy === value"
-          :data-catalog-sort="value"
-          @click="sortBy = value"
-        >
-          {{ label }}
-        </button>
-      </div>
-      <label class="sort-label">
-        التصنيف:
+    <div class="catalog-filter-row" data-catalog-sort-bar>
+      <label class="sort-label">الترتيب
+        <select v-model="sortBy" data-catalog-sort-select aria-label="ترتيب المخزن">
+          <option v-for="[value, label] in sortOptions" :key="value" :value="value">{{ label }}</option>
+        </select>
+      </label>
+      <label class="sort-label">التصنيف
         <select v-model="categoryFilter" data-catalog-category-filter aria-label="فلترة حسب التصنيف">
           <option value="">الكل</option>
           <option v-for="cat in categoryOptions" :key="cat.id" :value="cat.id">{{ cat.label }}</option>
           <option value="none">من غير تصنيف</option>
         </select>
       </label>
+      <label class="sort-label">الحالة
+        <select :value="filter" data-catalog-status-filter aria-label="حالة الأصناف" @change="changeFilter(($event.target as HTMLSelectElement).value as ProductStatus)">
+          <option value="active">النشطة</option>
+          <option value="archived">المؤرشفة</option>
+        </select>
+      </label>
+      <span v-if="search.trim() !== ''" class="hint" data-catalog-search-count>{{ shownProducts.length === 0 ? 'مفيش نتايج مطابقة.' : `${shownProducts.length} من ${products.length}` }}</span>
     </div>
-    <p class="hint" aria-live="polite" data-catalog-sort-announce>{{ sortAnnouncement }}</p>
-    <p v-if="search.trim() !== ''" class="hint" data-catalog-search-count>
-      {{ shownProducts.length === 0 ? 'مفيش نتايج مطابقة.' : `${shownProducts.length} من ${products.length}` }}
-    </p>
+    </form>
 
     <!-- التعديل في نافذة: الفورم كان بيتفتح فوق الجدول وبرّه الشاشة، فكان بيبان
          كأن زر «تعديل» مش شغّال. -->
-    <p v-if="editingId === null" class="hint">
-      الإضافة من «صنف جديد» أو «استلام فاتورة». ودوس «تعديل» على أي صنف عشان تغيّر كميته أو سعر جملته أو تاجره أو سعر بيعه.
-    </p>
 
     <Modal
       v-if="editingId !== null"
@@ -903,11 +853,10 @@ onMounted(() => {
           <div class="item-main">
             <span class="item-name">{{ product.name }}</span>
             <span class="hint">
-              {{ dispositionLabel(product.disposition) }} · {{ categoryLabel(product) }} ·
-              {{ priceLabel(product) }} · {{ statusLabel(product.status) }}
+              {{ categoryLabel(product) }} · {{ priceLabel(product) }}
             </span>
             <span class="hint qty-line" :data-product-qty="product.id">
-              الكمية: <b class="num">{{ num(onHandById.get(product.id) ?? 0) }}</b> قطعة
+              <b class="num">{{ num(onHandById.get(product.id) ?? 0) }}</b> قطعة
             </span>
             <span v-if="product.barcode" class="hint">{{ product.barcode }}</span>
           </div>
@@ -987,6 +936,7 @@ onMounted(() => {
 </template>
 
 <style scoped>
+.catalog-edit-only > :not(.overlay) { display: none !important; }
 /* Minimal on purpose, matching App.vue. Visual design is a later slice. */
 .catalog {
   margin-top: 1.5rem;
@@ -1095,4 +1045,8 @@ onMounted(() => {
   outline: 2px solid currentColor;
   outline-offset: 2px;
 }
+
+.catalog-search-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.catalog-search-row input[type='search'] { flex: 1 1 260px; min-width: 0; height: 44px; }
+.catalog-filter-row { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
 </style>

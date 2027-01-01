@@ -1213,7 +1213,8 @@ async function submitBillOp(): Promise<void> {
 .svc-more-chip:hover { border-color: var(--accent-text); color: var(--accent-text); }
 .svc-summary { gap: 4px; padding: 14px 16px; }
 .svc-summary-line {
-  display: flex; align-items: baseline; gap: 12px; font-weight: 600;
+  display: grid; grid-template-columns: 230px 160px; align-items: baseline;
+  gap: 12px; font-weight: 600; justify-content: start;
 }
 .svc-summary-line b { font-size: 1.35rem; }
 @media (max-width: 760px) {

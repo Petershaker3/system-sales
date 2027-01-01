@@ -33,6 +33,8 @@ import { isDummyPhone } from '../../ui/phone';
 import { openWhatsAppChat } from '../../ui/whatsapp';
 import { updateCustomerContact } from '../../api/customer';
 import Icon from '../../ui/Icon.vue';
+import PeriodBar from '../../components/PeriodBar.vue';
+import type { PeriodSelection } from '../../ui/period';
 import Modal from '../../ui/Modal.vue';
 import CustomerPhoneField from '../../components/CustomerPhoneField.vue';
 import ReturnModal from '../pos/ReturnModal.vue';
@@ -54,7 +56,6 @@ import {
   addDays,
   byCategory,
   byDay,
-  byMonth,
   byProduct,
   comparePeriod,
   dayStart,
@@ -64,7 +65,6 @@ import {
   firstSaleDay,
   isoDay,
   monthEnd,
-  monthKey,
   monthStart,
   moreItemsLabel,
   parseIsoDay,
@@ -171,8 +171,6 @@ const isTodayRange = computed(
   () => state.range === 'today' || (len.value === 1 && state.from.getTime() === today.value.getTime()),
 );
 const isMonth = computed(() => state.range === 'month' || state.range === 'month-x');
-const atToday = computed(() => state.to.getTime() >= today.value.getTime());
-const atFirst = computed(() => state.from.getTime() <= firstDay.value.getTime());
 
 const isFiltered = computed(
   () => !!(state.q.trim() || state.cat || state.seller || state.method)
@@ -187,6 +185,28 @@ const periodLabel = computed(() => {
   }
   return `من ${fmtDate(state.from)} لحد ${fmtDate(state.to)}`;
 });
+
+const periodSelection = computed<PeriodSelection>(() => {
+  if (state.range === 'today' || state.range === 'yesterday' || state.range === 'week' || state.range === 'month') {
+    return { kind: state.range };
+  }
+  if (state.range === 'month-x') {
+    return { kind: 'month-x', monthKey: `${state.from.getFullYear()}-${String(state.from.getMonth() + 1).padStart(2, '0')}` };
+  }
+  return { kind: 'day', dayIso: isoDay(state.from) };
+});
+
+function onPeriodSelect(sel: PeriodSelection): void {
+  if (sel.kind === 'today' || sel.kind === 'yesterday' || sel.kind === 'week' || sel.kind === 'month') {
+    selectRange(sel.kind);
+  } else if (sel.kind === 'day') {
+    const parsed = parseIsoDay(sel.dayIso);
+    if (parsed) setSingleDay(parsed);
+  } else if (sel.kind === 'month-x') {
+    const m = /^(\d{4})-(\d{2})$/.exec(sel.monthKey);
+    if (m) setMonthRange(new Date(Number(m[1]), Number(m[2]) - 1, 1));
+  }
+}
 
 const rows = computed(() =>
   filterSalesRows(
@@ -248,8 +268,6 @@ const vsWhat = computed(() => {
   }
   return 'الفترة اللي قبلها';
 });
-
-const monthsDesc = computed(() => [...byMonth(history.value)].reverse());
 
 const mainCategories = computed(() =>
   categories.value.filter((c) => c.parentId === null)
@@ -374,27 +392,6 @@ function shiftPeriod(dir: -1 | 1): void {
   state.to = nextTo;
   state.range = nextTo.getTime() === t.getTime() && span === 7 ? 'week' : '';
   state.limit = 150;
-}
-
-function onDatePick(event: Event): void {
-  const raw = (event.target as HTMLInputElement).value;
-  const parsed = parseIsoDay(raw);
-  if (parsed) {
-    setSingleDay(parsed);
-  }
-}
-
-function onMonthPick(event: Event): void {
-  const select = event.target as HTMLSelectElement;
-  const val = select.value;
-  select.value = '';
-  const m = /^(\d{4})-(\d{2})$/.exec(val);
-  if (!m) return;
-  const y = Number(m[1]);
-  const mo = Number(m[2]);
-  if (y && mo) {
-    setMonthRange(new Date(y, mo - 1, 1));
-  }
 }
 
 function clearFilters(): void {
@@ -571,7 +568,7 @@ function exportCsv(): void {
     'الأصناف',
     'الدفع',
     'الإجمالي (ج.م)',
-    ...(canSeeCost.value ? ['الربح (ج.م)'] : []),
+    ...(canSeeCost.value ? ['مكسب البضاعة (ج.م)'] : []),
   ];
   const csvLines = [
     headers.join(','),
@@ -722,97 +719,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="sv-bar">
-      <div class="day-nav">
-        <button
-          type="button"
-          class="icon-btn"
-          data-sales-shift="-1"
-          :disabled="atFirst"
-          :title="`${len === 1 ? 'اليوم اللي قبله' : 'الفترة اللي قبلها'} (السهم يمين)`"
-          :aria-label="len === 1 ? 'اليوم اللي قبله' : 'الفترة اللي قبلها'"
-          @click="shiftPeriod(-1)"
-        >
-          <Icon name="chevron-right" />
-        </button>
-
-        <label class="day-pick" title="اختار يوم" data-sales-day-pick>
-          <Icon name="calendar" />
-          <span class="dl" data-sales-period-label>{{ periodLabel }}</span>
-          <input
-            type="date"
-            data-sales-date-input
-            :value="isoDay(state.to)"
-            :min="isoDay(firstDay)"
-            :max="isoDay(today)"
-            aria-label="اختار يوم"
-            @change="onDatePick"
-          />
-        </label>
-
-        <button
-          type="button"
-          class="icon-btn"
-          data-sales-shift="1"
-          :disabled="atToday"
-          :title="`${len === 1 ? 'اليوم اللي بعده' : 'الفترة اللي بعدها'} (السهم شمال)`"
-          :aria-label="len === 1 ? 'اليوم اللي بعده' : 'الفترة اللي بعدها'"
-          @click="shiftPeriod(1)"
-        >
-          <Icon name="chevron-left" />
-        </button>
-      </div>
-
-      <div class="seg" role="group" aria-label="الفترة">
-        <button
-          type="button"
-          :class="{ on: state.range === 'today' }"
-          data-sales-range="today"
-          @click="selectRange('today')"
-        >
-          النهارده
-        </button>
-        <button
-          type="button"
-          :class="{ on: state.range === 'yesterday' }"
-          data-sales-range="yesterday"
-          @click="selectRange('yesterday')"
-        >
-          امبارح
-        </button>
-        <button
-          type="button"
-          :class="{ on: state.range === 'week' }"
-          data-sales-range="week"
-          @click="selectRange('week')"
-        >
-          آخر 7 أيام
-        </button>
-        <button
-          type="button"
-          :class="{ on: state.range === 'month' }"
-          data-sales-range="month"
-          @click="selectRange('month')"
-        >
-          الشهر ده
-        </button>
-      </div>
-
-      <select
-        class="sv-sel sv-month"
-        data-sales-month
-        aria-label="اختار شهر"
-        :value="''"
-        @change="onMonthPick"
-      >
-        <option value="" selected>اختار شهر</option>
-        <option
-          v-for="m in monthsDesc"
-          :key="m.key"
-          :value="m.key"
-        >
-          {{ fmtMonth(m.from) }}{{ isMonth && monthKey(state.from) === m.key ? ' (المعروض)' : '' }}
-        </option>
-      </select>
+      <PeriodBar :selection="periodSelection" :label="periodLabel" data-prefix="sales" @select="onPeriodSelect" />
     </div>
 
     <div class="sv-filters">
@@ -942,12 +849,12 @@ onBeforeUnmount(() => {
         class="card kpi"
         data-sales-kpi="profit"
       >
-        <div class="label">الربح</div>
+        <div class="label">مكسب البضاعة</div>
         <div class="value num" data-sales-kpi-profit-value>
           {{ money(T.profitMinor) }}
         </div>
         <div class="sub muted">
-          هامش {{ num(T.salesMinor ? Math.round((T.profitMinor / T.salesMinor) * 100) : 0) }}%
+          هامش البضاعة {{ num(T.salesMinor ? Math.round((T.profitMinor / T.salesMinor) * 100) : 0) }}%
         </div>
       </div>
     </div>
@@ -1018,7 +925,7 @@ onBeforeUnmount(() => {
             <th class="ta-n">القطع</th>
             <th class="ta-n">المبيعات</th>
             <th aria-hidden="true" />
-            <th v-if="canSeeCost" class="ta-n">الربح</th>
+            <th v-if="canSeeCost" class="ta-n">مكسب البضاعة</th>
           </tr>
         </thead>
         <tbody>
@@ -1074,7 +981,7 @@ onBeforeUnmount(() => {
             <th>التصنيف</th>
             <th class="ta-n">القطع</th>
             <th class="ta-n">المبيعات</th>
-            <th v-if="canSeeCost" class="ta-n">الربح</th>
+            <th v-if="canSeeCost" class="ta-n">مكسب البضاعة</th>
           </tr>
         </thead>
         <tbody>
@@ -1112,7 +1019,7 @@ onBeforeUnmount(() => {
             <th class="ta-n">القطع</th>
             <th class="ta-n">المبيعات</th>
             <th>النسبة</th>
-            <th v-if="canSeeCost" class="ta-n">الربح</th>
+            <th v-if="canSeeCost" class="ta-n">مكسب البضاعة</th>
           </tr>
         </thead>
         <tbody>
@@ -1362,7 +1269,7 @@ onBeforeUnmount(() => {
             class="r muted"
             data-sales-detail-profit
           >
-            <span>الربح</span>
+            <span>مكسب الفاتورة</span>
             <span class="num">{{ money(selectedSale.profitMinor) }}</span>
           </div>
         </div>

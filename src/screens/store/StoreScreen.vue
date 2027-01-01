@@ -370,6 +370,15 @@ function usedSaved(_registered: RegisteredUsedPhone, keepOpen: boolean): void {
   }
 }
 
+function onStoreTool(ev: Event): void {
+  const select = ev.target as HTMLSelectElement;
+  const value = select.value;
+  select.value = '';
+  if (value === 'used') { newUsedMode.value = 'catalog'; newUsed.value = true; }
+  else if (value === 'labels') openLabelsModal();
+  else if (value === 'imei') showImeiCheck.value = true;
+}
+
 function openLabelsModal(productId?: string | null, unitId?: string | null): void {
   labelsInitialProductId.value = productId ?? null;
   labelsInitialUnitId.value = unitId ?? null;
@@ -380,8 +389,6 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
 <template>
   <div class="page">
     <div class="page-h">
-      <h2>المخزن</h2>
-      <span class="sub">الكميات وسعر الجملة والتجار وفواتير الشراء.</span>
       <span class="sp"></span>
       <!-- فعل واحد أساسي، والباقي صغير جنبه: الاستلام هو شغل المخزن اليومي -->
       <div class="store-head-actions">
@@ -397,23 +404,12 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
         <button type="button" class="btn soft sm" data-open-new-item @click="kind = true">
           <Icon name="package-plus" :size="14" /> صنف جديد
         </button>
-        <button
-          type="button"
-          class="btn ghost sm"
-          data-open-used-phone
-          @click="
-            newUsedMode = 'catalog';
-            newUsed = true;
-          "
-        >
-          <Icon name="recycle" :size="14" /> شراء مستعمل
-        </button>
-        <button type="button" class="btn ghost sm" data-open-labels @click="openLabelsModal()">
-          <Icon name="tag" :size="14" /> ملصقات
-        </button>
-        <button type="button" class="btn ghost sm" data-open-imei-check @click="showImeiCheck = true">
-          <Icon name="search" :size="14" /> فحص IMEI
-        </button>
+        <select class="store-tools" data-store-tools aria-label="أدوات المخزن" @change="onStoreTool">
+          <option value="">أدوات</option>
+          <option value="used">شراء مستعمل</option>
+          <option value="labels">ملصقات</option>
+          <option value="imei">فحص IMEI</option>
+        </select>
         <button
           type="button"
           class="btn soft sm"
@@ -427,7 +423,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
     </div>
 
     <!-- ملخص سطر واحد: الأرقام اللي تهم، من غير أربع كروت كبار -->
-    <p class="store-strip" data-store-figs>
+    <div class="store-figs-card" data-store-figs>
       <span title="قيمة كل اللي على الرف بسعر الجملة، مش بسعر البيع">
         قيمة المخزن بالجملة
         <b class="num" data-store-fig-value>{{ stockValueMinor === null ? '—' : money(stockValueMinor) }}</b>
@@ -445,7 +441,7 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
         موديلات بلا سعر بيع
         <b class="num" data-store-fig-noprice>{{ num(figures.noPriceModels) }}</b>
       </span>
-    </p>
+    </div>
 
     <div class="inv-seg" role="tablist" aria-label="تبويبات المخزن" data-store-tabs style="align-self: flex-start">
       <button
@@ -1004,4 +1000,9 @@ function openLabelsModal(productId?: string | null, unitId?: string | null): voi
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
+
+.store-tools { height: 36px; }
+.store-figs-card { display: flex; flex-wrap: wrap; gap: 10px; margin: 10px 0; }
+.store-figs-card > span { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 8px 14px; display: inline-flex; gap: 8px; align-items: center; }
+.store-figs-card .dot { display: none; }
 </style>

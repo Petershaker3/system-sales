@@ -100,23 +100,17 @@ export function setBusinessDayStartHour(hour: number): void {
 }
 
 /**
- * Where a day's expenses are taken from (`ui.expenses_deduct`).
- *
- * `day` — the default — is what every screen has always shown: «صافي النهارده»
- * is the day's profit minus what left the shop that day. `month` keeps the day
- * about selling and serving only; the expenses are still counted, once, in the
- * monthly total. `applyAppearance` sets the owner's choice on boot.
+ * Daily net always deducts that day's recorded expenses, exactly like the
+ * monthly net (owner definition, 2027-01-01). The legacy
+ * `ui.expenses_deduct` value may still exist in old settings; it no longer
+ * changes the meaning of «صافي اليوم».
  */
-let expensesDeductMode: 'day' | 'month' = 'day';
-
-/** Set where the day's expenses are taken from. Anything else keeps the day. */
-export function setExpensesDeductMode(mode: string): void {
-  expensesDeductMode = mode === 'month' ? 'month' : 'day';
+export function setExpensesDeductMode(_mode: string): void {
+  // Legacy no-op: daily expenses are always deducted from daily net.
 }
 
-/** The mode currently in force, for a label that has to say which one it is. */
-export function expensesDeductModeValue(): 'day' | 'month' {
-  return expensesDeductMode;
+export function expensesDeductModeValue(): 'day' {
+  return 'day';
 }
 
 /** The hour currently in force, for callers that need to say it out loud. */
@@ -1596,9 +1590,7 @@ const DAY_RATING_TONES: Record<DayRatingKey, DayRating['tone']> = {
 export function rateDay(input: DayRatingInput): DayRating {
   const servicesProfit = input.servicesProfitMinor ?? 0;
   const grossMinor = input.goodsProfitMinor + servicesProfit + input.walletFeesMinor;
-  // `month`: the day stays a figure about selling and serving; its expenses land
-  // once, in the monthly summary, instead of shrinking every day on their own.
-  const netMinor = expensesDeductMode === 'month' ? grossMinor : grossMinor - input.expensesMinor;
+  const netMinor = grossMinor - input.expensesMinor;
   const idle =
     input.salesMinor === 0 &&
     servicesProfit === 0 &&
@@ -1630,20 +1622,20 @@ export function rateDay(input: DayRatingInput): DayRating {
   if (marginPct !== null) {
     if (marginPct >= 15) {
       score += 1;
-      reasons.push(`هامش الربح ${num(marginPct)}% — صحي`);
+      reasons.push(`هامش المكسب ${num(marginPct)}% — صحي`);
     } else if (marginPct < 5) {
       score -= 1;
-      reasons.push(`هامش الربح ${num(marginPct)}% بس — البيع بيخرج بربح ضعيف`);
+      reasons.push(`هامش المكسب ${num(marginPct)}% بس — البيع بيخرج بمكسب ضعيف`);
     }
   }
 
   if (input.expensesMinor > 0) {
     if (input.expensesMinor > grossMinor) {
       score -= 1;
-      reasons.push(`مصاريف النهارده ${money(input.expensesMinor)} أكبر من ربح اليوم كله`);
+      reasons.push(`مصاريف النهارده ${money(input.expensesMinor)} أكبر من مكسب اليوم كله`);
     } else if (grossMinor > 0 && input.expensesMinor * 4 <= grossMinor) {
       score += 1;
-      reasons.push(`مصاريف النهارده ${money(input.expensesMinor)} — أقل من ربع الربح`);
+      reasons.push(`مصاريف النهارده ${money(input.expensesMinor)} — أقل من ربع المكسب`);
     } else {
       reasons.push(`مصاريف النهارده ${money(input.expensesMinor)}`);
     }

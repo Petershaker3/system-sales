@@ -476,7 +476,7 @@ export async function cancelRepair(
   });
 }
 
-export type RepairPartDisposition = 'sellable_return' | 'damaged' | 'consumed';
+export type RepairPartDisposition = 'sellable_return' | 'damaged' | 'consumed' | 'merchant_return';
 
 export interface RepairPartIssue {
   id: string;
@@ -496,6 +496,7 @@ export interface RepairPartProduct {
 }
 
 export interface RepairDamagedStockEntry {
+  readonly disposition: RepairPartDisposition;
   readonly dispositionId: string;
   readonly repairId: string;
   readonly ticketNo: string;
@@ -503,6 +504,7 @@ export interface RepairDamagedStockEntry {
   readonly productName: string;
   readonly quantity: number;
   readonly unitCostMinor: number;
+  readonly refundMinor: number | null;
   readonly evidence: string;
   readonly recordedByName: string;
   readonly recordedAt: number;
@@ -532,8 +534,9 @@ export async function recordRepairPartDisposition(
   issueId: string,
   disposition: RepairPartDisposition,
   evidence: string,
+  refundMinor: number | null = null,
 ): Promise<RepairPartIssue[]> {
-  return invoke<RepairPartIssue[]>('record_repair_part_disposition', { issueId, disposition, evidence });
+  return invoke<RepairPartIssue[]>('record_repair_part_disposition', { issueId, disposition, evidence, refundMinor });
 }
 
 export async function acknowledgeLegacyRepairPartsUsed(repairId: string): Promise<void> {

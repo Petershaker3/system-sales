@@ -235,6 +235,7 @@ pub enum RepairPartDisposition {
     SellableReturn,
     Damaged,
     Consumed,
+    MerchantReturn,
 }
 
 fn is_iso_calendar_date(value: &str) -> bool {
@@ -267,6 +268,7 @@ impl RepairPartDisposition {
             Self::SellableReturn => "sellable_return",
             Self::Damaged => "damaged",
             Self::Consumed => "consumed",
+            Self::MerchantReturn => "merchant_return",
         }
     }
 }
@@ -449,6 +451,7 @@ pub async fn record_repair_part_disposition(
     issue_id: &str,
     disposition: RepairPartDisposition,
     evidence: &str,
+    refund_minor: Option<i64>,
 ) -> Result<Vec<repair_repo::RepairPartIssue>, RepairServiceError> {
     let evidence = evidence.trim();
     if evidence.is_empty() || evidence.chars().count() > 1000 {
@@ -475,6 +478,14 @@ pub async fn record_repair_part_disposition(
     if repair.status.as_str() != "cancelled" {
         return Err(RepairError::AmountInvalid.into());
     }
+    if disposition == RepairPartDisposition::MerchantReturn {
+        match refund_minor {
+            Some(amount) if (0..=issue.unit_cost_minor).contains(&amount) => {}
+            _ => return Err(RepairError::AmountInvalid.into()),
+        }
+    } else if refund_minor.is_some() {
+        return Err(RepairError::AmountInvalid.into());
+    }
     let returned_movement = if disposition == RepairPartDisposition::SellableReturn {
         Some(inventory_stock::restore_repair_part_in_tx(&mut tx, &actor, &issue.product_id,
             &issue.stock_movement_id, issue.unit_cost_minor, now).await
@@ -482,7 +493,7 @@ pub async fn record_repair_part_disposition(
     } else { None };
     let disposition_id = uuid::Uuid::now_v7().to_string();
     repair_repo::insert_repair_part_disposition(&mut tx, &disposition_id, issue_id,
-        disposition.as_str(), evidence, issue.unit_cost_minor, returned_movement.as_deref(),
+        disposition.as_str(), evidence, issue.unit_cost_minor, returned_movement.as_deref(), refund_minor,
         &actor.as_str(), now.as_millis()).await.map_err(|_| DomainError::StorageUnavailable)?;
     let settled_cost = repair_repo::settle_cancelled_repair_parts_if_complete(&mut tx, &issue.repair_id)
         .await.map_err(|_| DomainError::StorageUnavailable)?;

@@ -59,7 +59,7 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .ticket .note-s svg.i { width: 14px; height: 14px; margin-top: 2px; }
 .money-row { display: flex; flex-wrap: wrap; gap: 4px 10px; font-size: .8rem; color: var(--text-2); }
 .tk-f { display: flex; justify-content: space-between; align-items: flex-end; gap: 6px; margin-top: 4px; flex-wrap: wrap; }
-.k-empty { color: var(--muted); text-align: center; padding: 14px; font-size: .8rem; }
+.k-empty { color: var(--muted); text-align: center; padding: 14px; font-size: .76rem; }
 .kb { display: grid; gap: 8px; }
 .ticket .device { font-weight: 700; overflow-wrap: anywhere; }
 .ticket .issue { color: var(--text-2); overflow-wrap: anywhere; }
@@ -172,7 +172,7 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .ni-var { border: 1px solid var(--border); border-radius: var(--r-m); max-height: 220px; overflow: auto; }
 .ni-var .rc-in { width: 88px; }
 .ni-var .rc-in.ni-sku { width: 150px; text-align: start; }
-.ni-var-f { margin-top: 6px; font-size: .8rem; }
+.ni-var-f { margin-top: 6px; font-size: .76rem; }
 .vr-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(170px, 1fr)); gap: 8px; max-height: 360px; overflow: auto; }
 .vr {
   display: grid; gap: 4px; padding: 10px 12px; border: 1px solid var(--border-strong); border-radius: var(--r-m);
@@ -186,9 +186,9 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 /* ===== المحافظ (دفتر أرصدة المحل وحركاتها — Plan 1.10 / ADR-025) ===== */
 /* الكروت مدمجة (طلب صاحب المحل، 2026-11-02): مسافات وحشو أقل، وخط أخف للملخصات
    مع تباعد أسطر أوسع — الكارت بيقول أرقام كتير من غير ما يبقى مزحوم. */
-.wl-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 10px; }
+.wl-cards { display: grid; grid-template-columns: repeat(auto-fill, minmax(235px, 1fr)); gap: 12px; }
 .wl-card {
-  display: flex; flex-direction: column; gap: 4px; padding: 10px 12px; border-radius: var(--r-m);
+  display: flex; flex-direction: column; gap: 6px; padding: 14px; border-radius: var(--r-m);
   border: 1px solid var(--border); background: var(--surface); text-align: start; cursor: pointer;
 }
 .wl-card:hover { border-color: var(--border-strong); background: var(--surface-2); }
@@ -202,8 +202,34 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .wl-meter { height: 5px; border-radius: 99px; background: var(--surface-3); overflow: hidden; }
 .wl-meter i { display: block; height: 100%; border-radius: 99px; }
 .wl-num { font-size: .75rem; line-height: 1.5; }
-.wl-stats { display: flex; flex-direction: column; gap: 2px; font-size: .74rem; font-weight: 400; color: var(--muted); line-height: 1.7; padding-top: 5px; border-top: 1px solid var(--border); }
-.wl-stats b { font-weight: 500; }
+.wl-period-row { display: grid; gap: 10px; justify-items: start; }
+.wl-periods { display: inline-flex; width: fit-content; max-width: 100%; }
+.wl-periods > button { flex: none; white-space: nowrap; }
+.wl-stats { display: grid; gap: 6px; font-size: .82rem; font-weight: 400; color: var(--muted); line-height: 1.45; padding-top: 8px; border-top: 1px solid var(--border); }
+.wl-stat-head { color: var(--text); font-weight: 700; font-size: .85rem; margin-top: 4px; }
+.wl-stat-head:first-child { margin-top: 0; }
+.wl-stat { display: grid; grid-template-columns: 108px minmax(0, 1fr); align-items: baseline; gap: 10px; min-width: 0; }
+.wl-stat > span { overflow-wrap: normal; word-break: normal; }
+.wl-stat > b { color: var(--text); white-space: nowrap; text-align: start; font-size: .82rem; }
+.wl-stat small { color: var(--muted); font-weight: 500; }
+.wl-limit { display: grid; gap: 4px; }
+.wl-limit .wl-stat { grid-template-columns: 1fr; gap: 1px; }
+.wl-limit .wl-stat > b { white-space: normal; }
+.wl-log-layout { display: grid; grid-template-columns: minmax(0, 1fr); gap: 12px; align-items: start; }
+.wl-log-layout.has-commissions { grid-template-columns: minmax(0, 1fr) 300px; }
+.wl-log-card { padding: 0; overflow: hidden; min-width: 0; }
+.wl-log-head { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 14px 16px; flex-wrap: wrap; }
+.wl-log-title { display: flex; align-items: baseline; gap: 8px; white-space: nowrap; }
+.wl-log-title .muted { font-size: .82rem; }
+.wl-log-head .in { flex: 1 1 320px; max-width: 520px; }
+.wl-commissions { display: grid; gap: 12px; align-content: start; }
+.wl-commission { display: grid; gap: 5px; padding-top: 10px; border-top: 1px solid var(--border); }
+.wl-commission:first-of-type { padding-top: 0; border-top: 0; }
+@media (max-width: 1100px) {
+  .wl-log-layout.has-commissions { grid-template-columns: minmax(0, 1fr); }
+  .wl-periods { overflow-x: auto; }
+}
+.wl-stats b { font-weight: 650; }
 /* ملخص المحافظ: خط أخف وتباعد أوسع، عشان الأرقام تتقري بسرعة. */
 .wl-summary td, .wl-summary th { padding: 6px 10px; font-weight: 400; line-height: 1.55; }
 .wl-summary td b, .wl-summary tfoot td b { font-weight: 500; }
@@ -217,12 +243,12 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .wl-summary tbody tr { cursor: pointer; }
 .wl-summary tbody tr.on td { background: var(--accent-weak); }
 .wl-summary tfoot td { border-top: 1.5px solid var(--border-strong); background: var(--surface-2); }
+.wl-log th, .wl-log td { padding: 11px 12px; vertical-align: middle; }
 .wl-log tr.void td { color: var(--muted); }
 .wl-log tr.void td:not(:last-child) { text-decoration: line-through; }
 .wl-kind { display: flex; align-items: center; gap: 8px; }
 .wl-kind svg.i { color: var(--muted); flex: none; }
 .wl-kind b { display: block; font-size: .88rem; line-height: 1.2; }
-.wl-kind small { display: block; font-size: .76rem; }
 .wl-pay-to {
   display: flex; align-items: center; gap: 8px; padding: 9px 12px; border-radius: var(--r-m);
   background: var(--accent-weak); color: var(--accent-text); font-size: .9rem;
@@ -246,7 +272,8 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 
 
 /* ===== المبيعات: الأيام والفلترة والعرض (docs/ui/SALES-SHORTAGES.md, Plan 1.14 / ADR-029) ===== */
-.sv-bar, .sv-filters, .sv-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.sv-bar, .sv-filters, .sv-head, .period-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.period-bar .sv-month { height: 44px; }
 .day-nav { display: inline-flex; align-items: center; gap: 6px; }
 .day-nav .icon-btn { width: 44px; height: 44px; }
 /* اليوم: الكلام ظاهر، وحقل التاريخ بتاع المتصفح شفاف فوقه — الدوسة بتفتح التقويم */
@@ -263,7 +290,7 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .sv-sel:focus-visible { outline: 2px solid var(--accent-text); outline-offset: 2px; }
 .sv-note { font-size: .85rem; }
 .sv-t th.ta-n, .sv-t td.ta-n, .modal .t th.ta-n, .modal .t td.ta-n { text-align: end; }
-.sv-t td small { display: block; font-size: .8rem; }
+.sv-t td small { display: block; font-size: .76rem; }
 .sv-t tr.click { cursor: pointer; }
 .sv-t tr.sub td:first-child { padding-inline-start: 30px; color: var(--text-2); }
 .sv-t tr.on td { background: var(--accent-weak); }
@@ -362,7 +389,7 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .btn.ok-soft { background: color-mix(in srgb, var(--ok) 15%, var(--surface)); color: var(--ok); border-color: color-mix(in srgb, var(--ok) 40%, var(--border)); }
 .sh-sug-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 9px 11px; border: 1px solid var(--border); border-radius: var(--r-m); background: var(--surface-2); }
 .sh-sug-info { flex: 1; min-width: 0; display: grid; gap: 2px; }
-.sh-sug-info small { font-size: .8rem; }
+.sh-sug-info small { font-size: .76rem; }
 .empty-state { display: grid; justify-items: center; gap: 6px; padding: 32px 16px; text-align: center; color: var(--muted); border: 1px dashed var(--border-strong); border-radius: var(--r-m); }
 .empty-state.sm { padding: 20px 12px; }
 .empty-state p { margin: 0; color: var(--text); font-weight: 600; }
@@ -394,12 +421,12 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .ph-list { display: grid; gap: 6px; }
 .ph-item { display: flex; align-items: center; gap: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-m); padding: 8px 10px; font-size: .82rem; }
 .ph-total .big { font-size: 1.55rem; line-height: 1.2; }
-.ph-total .r { font-size: .8rem; }
+.ph-total .r { font-size: .76rem; }
 .ph-total .r svg.i { width: 14px; height: 14px; vertical-align: -2px; }
-.seller-bar { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 8px; align-items: center; font-size: .8rem; }
+.seller-bar { display: grid; grid-template-columns: 44px minmax(0, 1fr) auto; gap: 8px; align-items: center; font-size: .76rem; }
 .bar-track { height: 8px; background: var(--surface-3); border-radius: var(--r-s); overflow: hidden; }
 .bar-track i { display: block; height: 100%; border-radius: var(--r-s); }
-.ph-sale { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-m); padding: 7px 10px; display: grid; gap: 2px; font-size: .8rem; }
+.ph-sale { background: var(--surface); border: 1px solid var(--border); border-radius: var(--r-m); padding: 7px 10px; display: grid; gap: 2px; font-size: .76rem; }
 .ph-sale .r { display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
 .ph-sale.fresh { border-color: var(--accent-text); background: var(--accent-weak); }
 .ph-seg { display: grid; grid-template-columns: 1fr 1fr; flex: none; }
@@ -437,3 +464,8 @@ table.t tr.sub td { background: var(--surface-2); font-size: .82rem; padding: 7p
 .card.today-frame::before { top: -11px; }
 html[data-theme="dark"] .today-frame { outline-color: #35c48a; }
 html[data-theme="dark"] .today-frame::before { background: #2a9e70; color: #04140d; }
+
+.repairs-head { flex-direction: column; align-items: stretch; gap: 10px; }
+.repairs-top-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+.repairs-top-row .btn { height: 44px; }
+.repairs-top-row .day-pick { min-width: 210px; }

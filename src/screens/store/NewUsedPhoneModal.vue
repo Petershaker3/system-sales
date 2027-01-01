@@ -800,7 +800,7 @@ onMounted(load);
       <span>تكلفة دخول المخزن: <b>{{ money(costMinorPreview) }}</b></span>
       <span>سعر البيع المستهدف: <b>{{ money(saleMinorPreview) }}</b></span>
       <span :class="marginMinorPreview >= 0 ? 'ok-txt' : 'err-txt'">
-        الربح المتوقع عند البيع: <b>{{ money(marginMinorPreview) }}</b>
+        المكسب المتوقع عند البيع: <b>{{ money(marginMinorPreview) }}</b>
       </span>
     </div>
 

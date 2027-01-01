@@ -23,7 +23,7 @@ async function choose(unit: 'egp' | 'piastre'): Promise<void> {
     await setAppearance({ moneyUnit: unit });
     toast(
       unit === 'egp'
-        ? 'الفلوس بقت بالجنيه: اكتب 150 واقرا 150 ج.م'
+        ? 'الفلوس بقت بالجنيه: اكتب 150 واقرا ج.م 150'
         : 'الفلوس بقت بالقرش: اكتب 15000 واقرا 15,000 قرش',
       'info'
     );

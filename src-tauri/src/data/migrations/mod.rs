@@ -8,7 +8,7 @@
 /// Newest migration this build applies. A backup whose database records a
 /// higher version came from a newer build and must not be restored here;
 /// an older one is fine — pending migrations run on the next start.
-pub const CURRENT_SCHEMA_VERSION: i64 = 76;
+pub const CURRENT_SCHEMA_VERSION: i64 = 77;
 
 /// Identity: accounts, sessions and the audit trail.
 pub const IDENTITY: &str = include_str!("0001_identity.sql");
@@ -361,3 +361,8 @@ pub const UNIT_OWNERSHIP_CYCLES: &str = include_str!("0075_unit_ownership_cycles
 /// grants nothing until the owner approves the handset on the PC.
 pub const COMPANION_LINK_APPROVAL: &str =
     include_str!("0076_companion_link_approval.sql");
+
+/// `0077`: a returned repair part may go back to the merchant for a refund
+/// of its recorded cost, with no drawer movement (the drawer is optional).
+pub const REPAIR_PART_MERCHANT_RETURN: &str =
+    include_str!("0077_repair_part_merchant_return.sql");
